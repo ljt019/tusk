@@ -29,12 +29,8 @@ unsafe extern "C" {
     pub fn cudaFree(dev_ptr: *mut c_void) -> CudaError;
     pub fn cudaMallocHost(ptr: *mut *mut c_void, size: usize) -> CudaError;
     pub fn cudaFreeHost(ptr: *mut c_void) -> CudaError;
-    pub fn cudaMemcpy(
-        dst: *mut c_void,
-        src: *const c_void,
-        count: usize,
-        kind: c_int,
-    ) -> CudaError;
+    pub fn cudaMemcpy(dst: *mut c_void, src: *const c_void, count: usize, kind: c_int)
+    -> CudaError;
     pub fn cudaMemcpyAsync(
         dst: *mut c_void,
         src: *const c_void,

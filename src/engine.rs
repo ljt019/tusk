@@ -1,6 +1,8 @@
 use crate::cache::{CacheStats, PrefixCache, PrefixState};
 use crate::config::{FullAttentionMode, ModelConfig};
-use crate::cuda::{CublasContext, CudaStream, DeviceBuffer, GpuInfo, PinnedBuffer, cuda_check, ffi, init_device};
+use crate::cuda::{
+    CublasContext, CudaStream, DeviceBuffer, GpuInfo, PinnedBuffer, cuda_check, ffi, init_device,
+};
 use crate::media::{
     PreprocessedImage, VisionBatchMeta, build_vision_batch_meta, compute_prefix_mrope_positions,
     load_image_bytes, preprocess_image_bytes,
@@ -161,7 +163,8 @@ impl ScratchBuffers {
         self.normed.ensure_capacity(t_pad * h * 2)?;
         if quant != QuantMode::Bf16 {
             self.act_q.ensure_capacity(t_pad * h.max(inter))?;
-            self.act_scales.ensure_capacity(t_pad * std::mem::size_of::<f32>())?;
+            self.act_scales
+                .ensure_capacity(t_pad * std::mem::size_of::<f32>())?;
         }
         self.mixer_out.ensure_capacity(t_pad * h * 2)?;
 
@@ -213,7 +216,8 @@ impl ScratchBuffers {
         self.off_attn_v_suf = off_attn_v_suf;
         self.off_mlp_mid = off_mlp_mid;
 
-        self.token_ids_gpu.ensure_capacity(t_pad * std::mem::size_of::<u32>())?;
+        self.token_ids_gpu
+            .ensure_capacity(t_pad * std::mem::size_of::<u32>())?;
         self.pinned_embeds.ensure_capacity(t_pad * h * 2)?;
 
         self.cap_tokens = t_pad;
@@ -228,16 +232,22 @@ impl ScratchBuffers {
         h: usize,
         n_slots: usize,
     ) -> Result<()> {
-        self.d_cu.ensure_capacity((num_branches + 1) * std::mem::size_of::<i32>())?;
-        self.d_tok2br.ensure_capacity(total_t * std::mem::size_of::<i32>())?;
-        self.d_prefix_lens.ensure_capacity(num_branches * std::mem::size_of::<i32>())?;
-        self.d_pos.ensure_capacity(total_t * std::mem::size_of::<i32>())?;
-        self.d_ends.ensure_capacity(num_branches * std::mem::size_of::<i32>())?;
-        self.d_ptr_table.ensure_capacity(
-            n_ptr_tables * num_branches * std::mem::size_of::<*const c_void>(),
-        )?;
-        self.d_h_readout.ensure_capacity(num_branches * h * std::mem::size_of::<f32>())?;
-        self.d_logits.ensure_capacity(num_branches * n_slots * std::mem::size_of::<f32>())?;
+        self.d_cu
+            .ensure_capacity((num_branches + 1) * std::mem::size_of::<i32>())?;
+        self.d_tok2br
+            .ensure_capacity(total_t * std::mem::size_of::<i32>())?;
+        self.d_prefix_lens
+            .ensure_capacity(num_branches * std::mem::size_of::<i32>())?;
+        self.d_pos
+            .ensure_capacity(total_t * std::mem::size_of::<i32>())?;
+        self.d_ends
+            .ensure_capacity(num_branches * std::mem::size_of::<i32>())?;
+        self.d_ptr_table
+            .ensure_capacity(n_ptr_tables * num_branches * std::mem::size_of::<*const c_void>())?;
+        self.d_h_readout
+            .ensure_capacity(num_branches * h * std::mem::size_of::<f32>())?;
+        self.d_logits
+            .ensure_capacity(num_branches * n_slots * std::mem::size_of::<f32>())?;
         Ok(())
     }
 
@@ -251,40 +261,136 @@ impl ScratchBuffers {
         unsafe { (self.work_arena.as_mut_ptr() as *mut u8).add(off) as *mut c_void }
     }
 
-    #[inline] fn gdn_qkvz_ptr(&self) -> *const c_void { self.arena_ptr(0) }
-    #[inline] fn gdn_qkvz_mut(&self) -> *mut c_void { self.arena_mut(0) }
-    #[inline] fn gdn_core_ptr(&self) -> *const c_void { self.arena_ptr(0) }
-    #[inline] fn gdn_core_mut(&self) -> *mut c_void { self.arena_mut(0) }
-    #[inline] fn gdn_q_ptr(&self) -> *const c_void { self.arena_ptr(self.off_gdn_q) }
-    #[inline] fn gdn_q_mut(&self) -> *mut c_void { self.arena_mut(self.off_gdn_q) }
-    #[inline] fn gdn_k_ptr(&self) -> *const c_void { self.arena_ptr(self.off_gdn_k) }
-    #[inline] fn gdn_k_mut(&self) -> *mut c_void { self.arena_mut(self.off_gdn_k) }
-    #[inline] fn gdn_v_ptr(&self) -> *const c_void { self.arena_ptr(self.off_gdn_v) }
-    #[inline] fn gdn_v_mut(&self) -> *mut c_void { self.arena_mut(self.off_gdn_v) }
-    #[inline] fn gdn_z_ptr(&self) -> *const c_void { self.arena_ptr(self.off_gdn_z) }
-    #[inline] fn gdn_z_mut(&self) -> *mut c_void { self.arena_mut(self.off_gdn_z) }
-    #[inline] fn gdn_a_ptr(&self) -> *const c_void { self.arena_ptr(self.off_gdn_a) }
-    #[inline] fn gdn_a_mut(&self) -> *mut c_void { self.arena_mut(self.off_gdn_a) }
-    #[inline] fn gdn_b_ptr(&self) -> *const c_void { self.arena_ptr(self.off_gdn_b) }
-    #[inline] fn gdn_b_mut(&self) -> *mut c_void { self.arena_mut(self.off_gdn_b) }
+    #[inline]
+    fn gdn_qkvz_ptr(&self) -> *const c_void {
+        self.arena_ptr(0)
+    }
+    #[inline]
+    fn gdn_qkvz_mut(&self) -> *mut c_void {
+        self.arena_mut(0)
+    }
+    #[inline]
+    fn gdn_core_ptr(&self) -> *const c_void {
+        self.arena_ptr(0)
+    }
+    #[inline]
+    fn gdn_core_mut(&self) -> *mut c_void {
+        self.arena_mut(0)
+    }
+    #[inline]
+    fn gdn_q_ptr(&self) -> *const c_void {
+        self.arena_ptr(self.off_gdn_q)
+    }
+    #[inline]
+    fn gdn_q_mut(&self) -> *mut c_void {
+        self.arena_mut(self.off_gdn_q)
+    }
+    #[inline]
+    fn gdn_k_ptr(&self) -> *const c_void {
+        self.arena_ptr(self.off_gdn_k)
+    }
+    #[inline]
+    fn gdn_k_mut(&self) -> *mut c_void {
+        self.arena_mut(self.off_gdn_k)
+    }
+    #[inline]
+    fn gdn_v_ptr(&self) -> *const c_void {
+        self.arena_ptr(self.off_gdn_v)
+    }
+    #[inline]
+    fn gdn_v_mut(&self) -> *mut c_void {
+        self.arena_mut(self.off_gdn_v)
+    }
+    #[inline]
+    fn gdn_z_ptr(&self) -> *const c_void {
+        self.arena_ptr(self.off_gdn_z)
+    }
+    #[inline]
+    fn gdn_z_mut(&self) -> *mut c_void {
+        self.arena_mut(self.off_gdn_z)
+    }
+    #[inline]
+    fn gdn_a_ptr(&self) -> *const c_void {
+        self.arena_ptr(self.off_gdn_a)
+    }
+    #[inline]
+    fn gdn_a_mut(&self) -> *mut c_void {
+        self.arena_mut(self.off_gdn_a)
+    }
+    #[inline]
+    fn gdn_b_ptr(&self) -> *const c_void {
+        self.arena_ptr(self.off_gdn_b)
+    }
+    #[inline]
+    fn gdn_b_mut(&self) -> *mut c_void {
+        self.arena_mut(self.off_gdn_b)
+    }
 
-    #[inline] fn attn_qkv_raw_ptr(&self) -> *const c_void { self.arena_ptr(0) }
-    #[inline] fn attn_qkv_raw_mut(&self) -> *mut c_void { self.arena_mut(0) }
-    #[inline] fn attn_out_ptr(&self) -> *const c_void { self.arena_ptr(0) }
-    #[inline] fn attn_out_mut(&self) -> *mut c_void { self.arena_mut(0) }
-    #[inline] fn attn_q_ptr(&self) -> *const c_void { self.arena_ptr(self.off_attn_q) }
-    #[inline] fn attn_q_mut(&self) -> *mut c_void { self.arena_mut(self.off_attn_q) }
-    #[inline] fn attn_gate_ptr(&self) -> *const c_void { self.arena_ptr(self.off_attn_gate) }
-    #[inline] fn attn_gate_mut(&self) -> *mut c_void { self.arena_mut(self.off_attn_gate) }
-    #[inline] fn attn_k_suf_ptr(&self) -> *const c_void { self.arena_ptr(self.off_attn_k_suf) }
-    #[inline] fn attn_k_suf_mut(&self) -> *mut c_void { self.arena_mut(self.off_attn_k_suf) }
-    #[inline] fn attn_v_suf_ptr(&self) -> *const c_void { self.arena_ptr(self.off_attn_v_suf) }
-    #[inline] fn attn_v_suf_mut(&self) -> *mut c_void { self.arena_mut(self.off_attn_v_suf) }
+    #[inline]
+    fn attn_qkv_raw_ptr(&self) -> *const c_void {
+        self.arena_ptr(0)
+    }
+    #[inline]
+    fn attn_qkv_raw_mut(&self) -> *mut c_void {
+        self.arena_mut(0)
+    }
+    #[inline]
+    fn attn_out_ptr(&self) -> *const c_void {
+        self.arena_ptr(0)
+    }
+    #[inline]
+    fn attn_out_mut(&self) -> *mut c_void {
+        self.arena_mut(0)
+    }
+    #[inline]
+    fn attn_q_ptr(&self) -> *const c_void {
+        self.arena_ptr(self.off_attn_q)
+    }
+    #[inline]
+    fn attn_q_mut(&self) -> *mut c_void {
+        self.arena_mut(self.off_attn_q)
+    }
+    #[inline]
+    fn attn_gate_ptr(&self) -> *const c_void {
+        self.arena_ptr(self.off_attn_gate)
+    }
+    #[inline]
+    fn attn_gate_mut(&self) -> *mut c_void {
+        self.arena_mut(self.off_attn_gate)
+    }
+    #[inline]
+    fn attn_k_suf_ptr(&self) -> *const c_void {
+        self.arena_ptr(self.off_attn_k_suf)
+    }
+    #[inline]
+    fn attn_k_suf_mut(&self) -> *mut c_void {
+        self.arena_mut(self.off_attn_k_suf)
+    }
+    #[inline]
+    fn attn_v_suf_ptr(&self) -> *const c_void {
+        self.arena_ptr(self.off_attn_v_suf)
+    }
+    #[inline]
+    fn attn_v_suf_mut(&self) -> *mut c_void {
+        self.arena_mut(self.off_attn_v_suf)
+    }
 
-    #[inline] fn mlp_gate_up_ptr(&self) -> *const c_void { self.arena_ptr(0) }
-    #[inline] fn mlp_gate_up_mut(&self) -> *mut c_void { self.arena_mut(0) }
-    #[inline] fn mlp_mid_ptr(&self) -> *const c_void { self.arena_ptr(self.off_mlp_mid) }
-    #[inline] fn mlp_mid_mut(&self) -> *mut c_void { self.arena_mut(self.off_mlp_mid) }
+    #[inline]
+    fn mlp_gate_up_ptr(&self) -> *const c_void {
+        self.arena_ptr(0)
+    }
+    #[inline]
+    fn mlp_gate_up_mut(&self) -> *mut c_void {
+        self.arena_mut(0)
+    }
+    #[inline]
+    fn mlp_mid_ptr(&self) -> *const c_void {
+        self.arena_ptr(self.off_mlp_mid)
+    }
+    #[inline]
+    fn mlp_mid_mut(&self) -> *mut c_void {
+        self.arena_mut(self.off_mlp_mid)
+    }
 }
 
 /// One prepared branch (suffix) to evaluate off a shared read-only `PrefixState`.
@@ -508,7 +614,8 @@ impl ElephantEngine {
             }
         }
 
-        let enforce_noncausal = self.cfg.full_attention_mode == FullAttentionMode::BlockBidirectional;
+        let enforce_noncausal =
+            self.cfg.full_attention_mode == FullAttentionMode::BlockBidirectional;
         let tok = self.tokenizer.split_prefix_and_suffixes(
             &req.state,
             &rendered,
@@ -576,7 +683,13 @@ impl ElephantEngine {
             .collect();
         let (slot_logits, hidden_opt) = self.run_suffixes_batch(&branches, debug)?;
         let forward_s = t_fwd.elapsed().as_secs_f64();
-        self.assemble_response(&prep, &slot_logits, hidden_opt.as_deref(), cache_hit, forward_s)
+        self.assemble_response(
+            &prep,
+            &slot_logits,
+            hidden_opt.as_deref(),
+            cache_hit,
+            forward_s,
+        )
     }
 
     pub fn get_or_prefill_prefix(
@@ -607,11 +720,8 @@ impl ElephantEngine {
             }
         }
 
-        let state = self.prefill_prefix(
-            &prep.prefix_ids,
-            &prep.mm_token_type_ids,
-            vis_meta.as_ref(),
-        )?;
+        let state =
+            self.prefill_prefix(&prep.prefix_ids, &prep.mm_token_type_ids, vis_meta.as_ref())?;
         let arc = Arc::new(state);
         self.prefix_cache.insert(prep.cache_key, arc.clone());
         Ok((arc, false))
@@ -624,7 +734,9 @@ impl ElephantEngine {
         let h = self.cfg.text.hidden_size;
         match &self.weights.embed_tokens {
             EmbedStorage::Gpu(table) => {
-                self.scratch.token_ids_gpu.copy_from_host_async(token_ids, &self.stream)?;
+                self.scratch
+                    .token_ids_gpu
+                    .copy_from_host_async(token_ids, &self.stream)?;
                 unsafe {
                     cuda_check(
                         ffi::tusk_embed_gather_bf16(
@@ -664,9 +776,10 @@ impl ElephantEngine {
                         );
                     }
                 }
-                self.scratch
-                    .hidden
-                    .copy_from_host_async(self.scratch.pinned_embeds.as_slice(total_bytes), &self.stream)?;
+                self.scratch.hidden.copy_from_host_async(
+                    self.scratch.pinned_embeds.as_slice(total_bytes),
+                    &self.stream,
+                )?;
             }
         }
         Ok(())
@@ -791,7 +904,8 @@ impl ElephantEngine {
     ) -> Result<PrefixState> {
         let p_len = prefix_ids.len();
         let p_pad = align16(p_len);
-        self.scratch.ensure(p_len, &self.cfg, self.weights.quant_mode)?;
+        self.scratch
+            .ensure(p_len, &self.cfg, self.weights.quant_mode)?;
 
         // 1. Token embeddings
         self.embed_tokens_into_hidden(prefix_ids)?;
@@ -887,7 +1001,8 @@ impl ElephantEngine {
         // 4. Decoder layers (32 for elephant-1)
         for (li, layer) in self.weights.layers.iter().enumerate() {
             // Fused residual add of previous layer's MLP down_proj (li > 0) + input RMSNorm + quant!
-            let need_bf16_norm = matches!(layer.mixer, TokenMixerWeights::Gdn(_)) || qmode == QuantMode::Bf16;
+            let need_bf16_norm =
+                matches!(layer.mixer, TokenMixerWeights::Gdn(_)) || qmode == QuantMode::Bf16;
             let prev_mlp_delta = if li > 0 {
                 self.scratch.mixer_out.as_ptr()
             } else {
@@ -899,7 +1014,11 @@ impl ElephantEngine {
                         self.scratch.hidden.as_mut_ptr(),
                         prev_mlp_delta,
                         layer.input_layernorm_w.as_ptr(),
-                        if need_bf16_norm { self.scratch.normed.as_mut_ptr() } else { std::ptr::null_mut() },
+                        if need_bf16_norm {
+                            self.scratch.normed.as_mut_ptr()
+                        } else {
+                            std::ptr::null_mut()
+                        },
                         self.scratch.act_q.as_mut_ptr(),
                         self.scratch.act_scales.as_mut_ptr() as *mut f32,
                         p_len as i32,
@@ -948,7 +1067,8 @@ impl ElephantEngine {
 
                     // Allocate prefix conv state [conv_dim, 3] bf16 & recurrent state [vh, 128, 128] fp32
                     let conv_state = DeviceBuffer::alloc(cd * 3 * 2)?;
-                    let rec_state = DeviceBuffer::alloc(vh_gdn * 128 * 128 * std::mem::size_of::<f32>())?;
+                    let rec_state =
+                        DeviceBuffer::alloc(vh_gdn * 128 * 128 * std::mem::size_of::<f32>())?;
                     cache_bytes += conv_state.len_bytes() + rec_state.len_bytes();
 
                     unsafe {
@@ -993,7 +1113,11 @@ impl ElephantEngine {
                                 self.scratch.gdn_core_ptr(),
                                 self.scratch.gdn_z_ptr(),
                                 gdn.norm_w.as_ptr(),
-                                if qmode == QuantMode::Bf16 { self.scratch.normed.as_mut_ptr() } else { std::ptr::null_mut() },
+                                if qmode == QuantMode::Bf16 {
+                                    self.scratch.normed.as_mut_ptr()
+                                } else {
+                                    std::ptr::null_mut()
+                                },
                                 self.scratch.act_q.as_mut_ptr(),
                                 self.scratch.act_scales.as_mut_ptr() as *mut f32,
                                 p_len as i32,
@@ -1122,7 +1246,11 @@ impl ElephantEngine {
                         self.scratch.hidden.as_mut_ptr(),
                         self.scratch.mixer_out.as_ptr(),
                         layer.post_attention_layernorm_w.as_ptr(),
-                        if qmode == QuantMode::Bf16 { self.scratch.normed.as_mut_ptr() } else { std::ptr::null_mut() },
+                        if qmode == QuantMode::Bf16 {
+                            self.scratch.normed.as_mut_ptr()
+                        } else {
+                            std::ptr::null_mut()
+                        },
                         self.scratch.act_q.as_mut_ptr(),
                         self.scratch.act_scales.as_mut_ptr() as *mut f32,
                         p_len as i32,
@@ -1153,7 +1281,11 @@ impl ElephantEngine {
                 cuda_check(
                     ffi::tusk_swiglu_quant(
                         self.scratch.mlp_gate_up_ptr(),
-                        if qmode == QuantMode::Bf16 { self.scratch.mlp_mid_mut() } else { std::ptr::null_mut() },
+                        if qmode == QuantMode::Bf16 {
+                            self.scratch.mlp_mid_mut()
+                        } else {
+                            std::ptr::null_mut()
+                        },
                         self.scratch.act_q.as_mut_ptr(),
                         self.scratch.act_scales.as_mut_ptr() as *mut f32,
                         p_len as i32,
@@ -1211,14 +1343,19 @@ impl ElephantEngine {
         let num_branches = branches.len();
         let total_t: usize = branches.iter().map(|b| b.suffix_ids.len()).sum();
         let t_pad = align16(total_t);
-        let max_branch_len: usize = branches.iter().map(|b| b.suffix_ids.len()).max().unwrap_or(0);
+        let max_branch_len: usize = branches
+            .iter()
+            .map(|b| b.suffix_ids.len())
+            .max()
+            .unwrap_or(0);
         let h = self.cfg.text.hidden_size;
         let n_slots_all = self.tokenizer.slot_ids.len();
         let n_full = self.cfg.text.num_full_attention_layers();
         let n_gdn = self.cfg.text.num_linear_attention_layers();
         let n_ptr_tables = 2 * n_full + 2 * n_gdn;
 
-        self.scratch.ensure(total_t, &self.cfg, self.weights.quant_mode)?;
+        self.scratch
+            .ensure(total_t, &self.cfg, self.weights.quant_mode)?;
         self.scratch
             .ensure_suffix_meta(num_branches, total_t, n_ptr_tables, h, n_slots_all)?;
 
@@ -1269,17 +1406,28 @@ impl ElephantEngine {
             }
         }
 
-        self.scratch.d_cu.copy_from_host_async(&cu_seqlens, &self.stream)?;
-        self.scratch.d_tok2br.copy_from_host_async(&token_to_branch, &self.stream)?;
-        self.scratch.d_prefix_lens.copy_from_host_async(&prefix_lens, &self.stream)?;
-        self.scratch.d_pos.copy_from_host_async(&pos_1d, &self.stream)?;
-        self.scratch.d_ends.copy_from_host_async(&end_indices, &self.stream)?;
-        self.scratch.d_ptr_table.copy_from_host_async(&host_ptrs, &self.stream)?;
+        self.scratch
+            .d_cu
+            .copy_from_host_async(&cu_seqlens, &self.stream)?;
+        self.scratch
+            .d_tok2br
+            .copy_from_host_async(&token_to_branch, &self.stream)?;
+        self.scratch
+            .d_prefix_lens
+            .copy_from_host_async(&prefix_lens, &self.stream)?;
+        self.scratch
+            .d_pos
+            .copy_from_host_async(&pos_1d, &self.stream)?;
+        self.scratch
+            .d_ends
+            .copy_from_host_async(&end_indices, &self.stream)?;
+        self.scratch
+            .d_ptr_table
+            .copy_from_host_async(&host_ptrs, &self.stream)?;
 
         let ptr_base = self.scratch.d_ptr_table.as_ptr() as *const *const c_void;
-        let ptr_table = |slot: usize| -> *const *const c_void {
-            unsafe { ptr_base.add(slot * num_branches) }
-        };
+        let ptr_table =
+            |slot: usize| -> *const *const c_void { unsafe { ptr_base.add(slot * num_branches) } };
 
         let inter = self.cfg.text.intermediate_size;
         let eps = self.cfg.text.rms_norm_eps;
@@ -1321,7 +1469,11 @@ impl ElephantEngine {
                         self.scratch.hidden.as_mut_ptr(),
                         prev_mlp_delta,
                         layer.input_layernorm_w.as_ptr(),
-                        if need_bf16_norm { self.scratch.normed.as_mut_ptr() } else { std::ptr::null_mut() },
+                        if need_bf16_norm {
+                            self.scratch.normed.as_mut_ptr()
+                        } else {
+                            std::ptr::null_mut()
+                        },
                         self.scratch.act_q.as_mut_ptr(),
                         self.scratch.act_scales.as_mut_ptr() as *mut f32,
                         total_t as i32,
@@ -1415,7 +1567,11 @@ impl ElephantEngine {
                                 self.scratch.gdn_core_ptr(),
                                 self.scratch.gdn_z_ptr(),
                                 gdn.norm_w.as_ptr(),
-                                if qmode == QuantMode::Bf16 { self.scratch.normed.as_mut_ptr() } else { std::ptr::null_mut() },
+                                if qmode == QuantMode::Bf16 {
+                                    self.scratch.normed.as_mut_ptr()
+                                } else {
+                                    std::ptr::null_mut()
+                                },
                                 self.scratch.act_q.as_mut_ptr(),
                                 self.scratch.act_scales.as_mut_ptr() as *mut f32,
                                 total_t as i32,
@@ -1541,7 +1697,11 @@ impl ElephantEngine {
                         self.scratch.hidden.as_mut_ptr(),
                         self.scratch.mixer_out.as_ptr(),
                         layer.post_attention_layernorm_w.as_ptr(),
-                        if qmode == QuantMode::Bf16 { self.scratch.normed.as_mut_ptr() } else { std::ptr::null_mut() },
+                        if qmode == QuantMode::Bf16 {
+                            self.scratch.normed.as_mut_ptr()
+                        } else {
+                            std::ptr::null_mut()
+                        },
                         self.scratch.act_q.as_mut_ptr(),
                         self.scratch.act_scales.as_mut_ptr() as *mut f32,
                         total_t as i32,
@@ -1572,7 +1732,11 @@ impl ElephantEngine {
                 cuda_check(
                     ffi::tusk_swiglu_quant(
                         self.scratch.mlp_gate_up_ptr(),
-                        if qmode == QuantMode::Bf16 { self.scratch.mlp_mid_mut() } else { std::ptr::null_mut() },
+                        if qmode == QuantMode::Bf16 {
+                            self.scratch.mlp_mid_mut()
+                        } else {
+                            std::ptr::null_mut()
+                        },
                         self.scratch.act_q.as_mut_ptr(),
                         self.scratch.act_scales.as_mut_ptr() as *mut f32,
                         total_t as i32,
@@ -1652,7 +1816,14 @@ impl ElephantEngine {
 
         // Synchronize BEFORE dropping stack-allocated H2D source Vecs (cu_seqlens, host_ptrs, etc.)
         self.stream.synchronize()?;
-        drop((cu_seqlens, token_to_branch, prefix_lens, pos_1d, end_indices, host_ptrs));
+        drop((
+            cu_seqlens,
+            token_to_branch,
+            prefix_lens,
+            pos_1d,
+            end_indices,
+            host_ptrs,
+        ));
 
         let mut out_logits = Vec::with_capacity(num_branches);
         for (bi, br) in branches.iter().enumerate() {
@@ -1692,7 +1863,9 @@ impl ElephantEngine {
             let probs = softmax(logits, temp);
             let mass = if prep.debug {
                 if let Some(hs) = branch_hidden_f32 {
-                    self.weights.cpu_lm_head.compute_allowed_mass(&hs[bi], logits)
+                    self.weights
+                        .cpu_lm_head
+                        .compute_allowed_mass(&hs[bi], logits)
                 } else {
                     f64::NAN
                 }

@@ -211,7 +211,8 @@ fn with_headers(mut resp: Response, req_id: &str, t0: Instant) -> Response {
         resp.headers_mut().insert("x-typesafe-request-id", v);
     }
     if let Ok(v) = HeaderValue::from_str(&ms) {
-        resp.headers_mut().insert("x-tusk-server-time-ms", v.clone());
+        resp.headers_mut()
+            .insert("x-tusk-server-time-ms", v.clone());
         resp.headers_mut().insert("x-qev-server-time-ms", v);
     }
     resp

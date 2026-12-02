@@ -95,10 +95,10 @@ pub struct VisionBlockWeights {
     pub proj_b: DeviceBuffer, // [1152] bf16
     pub norm2_w: DeviceBuffer,
     pub norm2_b: DeviceBuffer,
-    pub fc1_w: DeviceBuffer,  // [4304, 1152] bf16
-    pub fc1_b: DeviceBuffer,  // [4304] bf16
-    pub fc2_w: DeviceBuffer,  // [1152, 4304] bf16
-    pub fc2_b: DeviceBuffer,  // [1152] bf16
+    pub fc1_w: DeviceBuffer, // [4304, 1152] bf16
+    pub fc1_b: DeviceBuffer, // [4304] bf16
+    pub fc2_w: DeviceBuffer, // [1152, 4304] bf16
+    pub fc2_b: DeviceBuffer, // [1152] bf16
 }
 
 pub struct VisionWeights {
@@ -249,8 +249,8 @@ impl SafetensorsStore {
         let mut index = HashMap::new();
 
         for (shard_idx, path) in shard_paths.iter().enumerate() {
-            let f = File::open(path)
-                .with_context(|| format!("failed to open {}", path.display()))?;
+            let f =
+                File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
             let mmap = unsafe { Mmap::map(&f)? };
             // Parse safetensors header to record exact raw byte slices into the mmap
             let header_len = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
@@ -261,7 +261,10 @@ impl SafetensorsStore {
                 let base_ptr = mmap.as_ptr() as usize;
                 let offset = raw_ptr - base_ptr;
                 debug_assert!(offset >= data_base);
-                index.insert(name, (shard_idx, offset, view.data().len(), view.shape().to_vec()));
+                index.insert(
+                    name,
+                    (shard_idx, offset, view.data().len(), view.shape().to_vec()),
+                );
             }
             mmaps.push(mmap);
         }
@@ -625,12 +628,16 @@ impl ModelWeights {
         drop(staging);
 
         // 5. Frozen Vision Tower (BF16)
-        let vision = if opts.load_vision && cfg.vision.is_some() && store.has("model.visual.patch_embed.proj.weight") {
+        let vision = if opts.load_vision
+            && cfg.vision.is_some()
+            && store.has("model.visual.patch_embed.proj.weight")
+        {
             let vcfg = cfg.vision.as_ref().unwrap();
             let patch_embed_w = store.upload_bf16("model.visual.patch_embed.proj.weight")?;
             let patch_embed_b = store.upload_bf16("model.visual.patch_embed.proj.bias")?;
             let pos_embed = store.upload_bf16("model.visual.pos_embed.weight")?;
-            resident += patch_embed_w.len_bytes() + patch_embed_b.len_bytes() + pos_embed.len_bytes();
+            resident +=
+                patch_embed_w.len_bytes() + patch_embed_b.len_bytes() + pos_embed.len_bytes();
 
             let mut blocks = Vec::with_capacity(vcfg.depth);
             for b in 0..vcfg.depth {

@@ -131,7 +131,10 @@ fn resize_rgb_bicubic(
             }
         }
         let inv = if wsum != 0.0 { 1.0 / wsum } else { 1.0 };
-        let norm_w: Vec<(usize, f32)> = weights.into_iter().map(|(i, w)| (i, (w * inv) as f32)).collect();
+        let norm_w: Vec<(usize, f32)> = weights
+            .into_iter()
+            .map(|(i, w)| (i, (w * inv) as f32))
+            .collect();
         x_taps.push((dx, norm_w));
     }
 
@@ -211,7 +214,9 @@ pub fn load_image_bytes(
     allow_local_paths: bool,
 ) -> Result<Vec<u8>> {
     match item {
-        MediaItem::Video { .. } => bail!("video inputs are not yet supported in tusk v1 (use images)"),
+        MediaItem::Video { .. } => {
+            bail!("video inputs are not yet supported in tusk v1 (use images)")
+        }
         MediaItem::Image { path, url, data } => {
             if let Some(d) = data {
                 return decode_base64_data(d);
@@ -345,9 +350,15 @@ pub fn build_vision_batch_meta(
     spatial_merge_size: usize,
     num_grid_per_side: usize,
 ) -> VisionBatchMeta {
-    let total_patches: usize = images.iter().map(|im| im.grid_thw[0] * im.grid_thw[1] * im.grid_thw[2]).sum();
+    let total_patches: usize = images
+        .iter()
+        .map(|im| im.grid_thw[0] * im.grid_thw[1] * im.grid_thw[2])
+        .sum();
     let total_llm_tokens: usize = images.iter().map(|im| im.num_llm_tokens).sum();
-    let patch_dim = images.first().map(|im| im.pixel_values.len() / (im.grid_thw[0] * im.grid_thw[1] * im.grid_thw[2])).unwrap_or(1536);
+    let patch_dim = images
+        .first()
+        .map(|im| im.pixel_values.len() / (im.grid_thw[0] * im.grid_thw[1] * im.grid_thw[2]))
+        .unwrap_or(1536);
 
     let mut pixel_values = Vec::with_capacity(total_patches * patch_dim);
     let mut cu_seqlens = vec![0i32];

@@ -292,7 +292,9 @@ mod tests {
     fn test_choice_confidence_exact() {
         assert!((choice_confidence(&[0.25, 0.25, 0.25, 0.25]) - 0.0).abs() < 1e-12);
         assert!((choice_confidence(&[1.0, 0.0, 0.0, 0.0]) - 1.0).abs() < 1e-12);
-        assert!((choice_confidence(&[0.86, 0.01, 0.04, 0.09]) - (0.86 - 0.25) / 0.75).abs() < 1e-12);
+        assert!(
+            (choice_confidence(&[0.86, 0.01, 0.04, 0.09]) - (0.86 - 0.25) / 0.75).abs() < 1e-12
+        );
         assert_eq!(choice_confidence(&[1.0]), 1.0);
     }
 
@@ -309,21 +311,30 @@ mod tests {
 
     #[test]
     fn test_make_answers() {
-        let a = make_choice(
-            &["billing".into(), "tech".into()],
-            &[0.9, 0.1],
-        );
+        let a = make_choice(&["billing".into(), "tech".into()], &[0.9, 0.1]);
         match a {
-            Answer::Choice { choice, confidence, probabilities } => {
+            Answer::Choice {
+                choice,
+                confidence,
+                probabilities,
+            } => {
                 assert_eq!(choice, "billing");
                 assert_eq!(confidence, 0.8);
                 assert_eq!(probabilities["billing"], 0.9);
             }
             _ => panic!("expected choice"),
         }
-        let s = make_score(&[json!("low"), json!("mid"), json!("high")], &[0.1, 0.7, 0.2]);
+        let s = make_score(
+            &[json!("low"), json!("mid"), json!("high")],
+            &[0.1, 0.7, 0.2],
+        );
         match s {
-            Answer::Score { score, confidence, legend, .. } => {
+            Answer::Score {
+                score,
+                confidence,
+                legend,
+                ..
+            } => {
                 assert_eq!(score, 1.1);
                 assert_eq!(confidence, 0.55);
                 assert_eq!(legend["2"], json!("high"));

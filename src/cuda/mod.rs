@@ -48,15 +48,27 @@ pub fn init_device(device_id: i32) -> Result<GpuInfo> {
         let mut minor = 0;
         let mut sms = 0;
         cuda_check(
-            ffi::cudaDeviceGetAttribute(&mut major, ffi::CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR, device_id),
+            ffi::cudaDeviceGetAttribute(
+                &mut major,
+                ffi::CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR,
+                device_id,
+            ),
             "cudaDeviceGetAttribute(major)",
         )?;
         cuda_check(
-            ffi::cudaDeviceGetAttribute(&mut minor, ffi::CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR, device_id),
+            ffi::cudaDeviceGetAttribute(
+                &mut minor,
+                ffi::CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR,
+                device_id,
+            ),
             "cudaDeviceGetAttribute(minor)",
         )?;
         cuda_check(
-            ffi::cudaDeviceGetAttribute(&mut sms, ffi::CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT, device_id),
+            ffi::cudaDeviceGetAttribute(
+                &mut sms,
+                ffi::CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT,
+                device_id,
+            ),
             "cudaDeviceGetAttribute(sms)",
         )?;
         let mut free = 0usize;
@@ -168,7 +180,11 @@ impl DeviceBuffer {
 
     pub fn copy_from_host_async<T: Copy>(&self, data: &[T], stream: &CudaStream) -> Result<()> {
         let bytes = std::mem::size_of_val(data);
-        assert!(bytes <= self.bytes, "H2D overflow: {bytes} > {}", self.bytes);
+        assert!(
+            bytes <= self.bytes,
+            "H2D overflow: {bytes} > {}",
+            self.bytes
+        );
         if bytes > 0 {
             unsafe {
                 cuda_check(
@@ -188,7 +204,11 @@ impl DeviceBuffer {
 
     pub fn copy_to_host<T: Copy>(&self, dst: &mut [T]) -> Result<()> {
         let bytes = std::mem::size_of_val(dst);
-        assert!(bytes <= self.bytes, "D2H overflow: {bytes} > {}", self.bytes);
+        assert!(
+            bytes <= self.bytes,
+            "D2H overflow: {bytes} > {}",
+            self.bytes
+        );
         if bytes > 0 {
             unsafe {
                 cuda_check(
@@ -207,7 +227,11 @@ impl DeviceBuffer {
 
     pub fn copy_to_host_async<T: Copy>(&self, dst: &mut [T], stream: &CudaStream) -> Result<()> {
         let bytes = std::mem::size_of_val(dst);
-        assert!(bytes <= self.bytes, "D2H overflow: {bytes} > {}", self.bytes);
+        assert!(
+            bytes <= self.bytes,
+            "D2H overflow: {bytes} > {}",
+            self.bytes
+        );
         if bytes > 0 {
             unsafe {
                 cuda_check(
@@ -339,7 +363,12 @@ impl CudaStream {
     }
 
     pub fn synchronize(&self) -> Result<()> {
-        unsafe { cuda_check(ffi::cudaStreamSynchronize(self.raw), "cudaStreamSynchronize") }
+        unsafe {
+            cuda_check(
+                ffi::cudaStreamSynchronize(self.raw),
+                "cudaStreamSynchronize",
+            )
+        }
     }
 }
 
@@ -369,8 +398,7 @@ impl CublasContext {
         if raw.is_null() {
             bail!("failed to create cuBLASLt context on device {device_id}");
         }
-        let fp8_outer_vec_supported =
-            unsafe { ffi::tusk_cublas_fp8_outer_vec_supported(raw) != 0 };
+        let fp8_outer_vec_supported = unsafe { ffi::tusk_cublas_fp8_outer_vec_supported(raw) != 0 };
         Ok(Self {
             raw,
             fp8_outer_vec_supported,

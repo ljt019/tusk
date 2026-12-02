@@ -363,37 +363,40 @@ impl ModelConfig {
             None
         };
 
-        let (full_attention_mode, readout_kind, n_slots) = match (&raw.modeling_overrides, &readout_json) {
-            (Some(ov), rj) => {
-                let mode = match ov.attention.full_attention.as_str() {
-                    "block_bidirectional" => FullAttentionMode::BlockBidirectional,
-                    "causal" => FullAttentionMode::Causal,
-                    other => bail!("unsupported modeling_overrides.attention.full_attention={other:?}"),
-                };
-                if ov.attention.linear_attention != "causal" {
-                    bail!(
-                        "unsupported linear_attention mask {:?} (expected 'causal')",
-                        ov.attention.linear_attention
-                    );
-                }
-                let rk = rj
-                    .as_ref()
-                    .map(|r| r.readout.clone())
-                    .unwrap_or_else(|| ov.readout.clone());
-                let ns = rj.as_ref().map(|r| r.n_slots).unwrap_or(ov.n_slots);
-                (mode, rk, ns)
-            }
-            (None, Some(rj)) => {
-                let mode = match rj.attention.as_deref() {
-                    Some("noncausal") | Some("block_bidirectional") => {
-                        FullAttentionMode::BlockBidirectional
+        let (full_attention_mode, readout_kind, n_slots) =
+            match (&raw.modeling_overrides, &readout_json) {
+                (Some(ov), rj) => {
+                    let mode = match ov.attention.full_attention.as_str() {
+                        "block_bidirectional" => FullAttentionMode::BlockBidirectional,
+                        "causal" => FullAttentionMode::Causal,
+                        other => bail!(
+                            "unsupported modeling_overrides.attention.full_attention={other:?}"
+                        ),
+                    };
+                    if ov.attention.linear_attention != "causal" {
+                        bail!(
+                            "unsupported linear_attention mask {:?} (expected 'causal')",
+                            ov.attention.linear_attention
+                        );
                     }
-                    _ => FullAttentionMode::Causal,
-                };
-                (mode, rj.readout.clone(), rj.n_slots)
-            }
-            (None, None) => (FullAttentionMode::Causal, "slot_lm".to_string(), 256),
-        };
+                    let rk = rj
+                        .as_ref()
+                        .map(|r| r.readout.clone())
+                        .unwrap_or_else(|| ov.readout.clone());
+                    let ns = rj.as_ref().map(|r| r.n_slots).unwrap_or(ov.n_slots);
+                    (mode, rk, ns)
+                }
+                (None, Some(rj)) => {
+                    let mode = match rj.attention.as_deref() {
+                        Some("noncausal") | Some("block_bidirectional") => {
+                            FullAttentionMode::BlockBidirectional
+                        }
+                        _ => FullAttentionMode::Causal,
+                    };
+                    (mode, rj.readout.clone(), rj.n_slots)
+                }
+                (None, None) => (FullAttentionMode::Causal, "slot_lm".to_string(), 256),
+            };
 
         if readout_kind != "slot_lm" {
             bail!("tusk supports slot_lm readout (elephant-1), got {readout_kind:?}");
@@ -407,7 +410,11 @@ impl ModelConfig {
             ImageProcessorConfig {
                 image_mean: default_mean(),
                 image_std: default_std(),
-                patch_size: raw.vision_config.as_ref().map(|v| v.patch_size).unwrap_or(16),
+                patch_size: raw
+                    .vision_config
+                    .as_ref()
+                    .map(|v| v.patch_size)
+                    .unwrap_or(16),
                 merge_size: raw
                     .vision_config
                     .as_ref()
@@ -438,7 +445,9 @@ impl ModelConfig {
         };
 
         if !raw.text_config.rope_parameters.mrope_interleaved {
-            bail!("mrope_interleaved=false is not supported; tusk kernels require Qwen3.5 interleaved M-RoPE");
+            bail!(
+                "mrope_interleaved=false is not supported; tusk kernels require Qwen3.5 interleaved M-RoPE"
+            );
         }
         if raw.text_config.head_dim != 256 {
             bail!(

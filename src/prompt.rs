@@ -249,14 +249,19 @@ pub fn expand_media_placeholders(user_text: &str, media: &[MediaItem]) -> Result
             if let Some((kind, n, end)) = matched {
                 out.push_str(&user_text[pos..start]);
                 if n < 1 || n > media.len() {
-                    bail!("placeholder <{kind}:{n}> does not match media {n} of {}", media.len());
+                    bail!(
+                        "placeholder <{kind}:{n}> does not match media {n} of {}",
+                        media.len()
+                    );
                 }
                 let expected_kind = match &media[n - 1] {
                     MediaItem::Image { .. } => "image",
                     MediaItem::Video { .. } => "video",
                 };
                 if expected_kind != kind {
-                    bail!("placeholder <{kind}:{n}> does not match media[{n}] type {expected_kind}");
+                    bail!(
+                        "placeholder <{kind}:{n}> does not match media[{n}] type {expected_kind}"
+                    );
                 }
                 if kind == "image" {
                     out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
@@ -347,7 +352,10 @@ impl ElephantTokenizer {
                 .map_err(|e| anyhow::anyhow!("failed to encode slot {label:?}: {e}"))?;
             let ids = enc.get_ids();
             if ids.len() != 1 {
-                bail!("answer slot {label:?} encodes to {} tokens (expected 1)", ids.len());
+                bail!(
+                    "answer slot {label:?} encodes to {} tokens (expected 1)",
+                    ids.len()
+                );
             }
             let decoded = inner
                 .decode(ids, false)
@@ -415,7 +423,11 @@ impl ElephantTokenizer {
             .context("prefix marker missing from prompt")?;
         let prefix_unexpanded_raw = self.encode(&mark_prompt[..cut])?;
         let mut n = prefix_unexpanded_raw.len();
-        while n > 0 && !full_ids.iter().all(|ids| ids.len() >= n && ids[..n] == prefix_unexpanded_raw[..n]) {
+        while n > 0
+            && !full_ids
+                .iter()
+                .all(|ids| ids.len() >= n && ids[..n] == prefix_unexpanded_raw[..n])
+        {
             n -= 1;
         }
         let prefix_unexpanded = prefix_unexpanded_raw[..n].to_vec();
@@ -458,9 +470,8 @@ impl ElephantTokenizer {
         }
 
         // Expand `<|image_pad|>` tokens in the prefix to match each image's merged visual token count
-        let mut prefix_ids = Vec::with_capacity(
-            prefix_unexpanded.len() + image_token_counts.iter().sum::<usize>(),
-        );
+        let mut prefix_ids =
+            Vec::with_capacity(prefix_unexpanded.len() + image_token_counts.iter().sum::<usize>());
         let mut mm_token_type_ids = Vec::with_capacity(prefix_ids.capacity());
         let mut img_idx = 0usize;
         for &tok in &prefix_unexpanded {

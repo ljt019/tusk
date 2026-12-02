@@ -52,10 +52,22 @@ fn sample_text_request() -> SystemOneRequest {
         },
     );
     let mut route_crit = IndexMap::new();
-    route_crit.insert("billing".to_string(), json!("Charges, invoices, refunds, or payment methods"));
-    route_crit.insert("technical".to_string(), json!("Bugs, crashes, login failures, or API errors"));
-    route_crit.insert("shipping".to_string(), json!("Delivery delays, tracking, or damaged packages"));
-    route_crit.insert("other".to_string(), json!("General inquiry not covered above"));
+    route_crit.insert(
+        "billing".to_string(),
+        json!("Charges, invoices, refunds, or payment methods"),
+    );
+    route_crit.insert(
+        "technical".to_string(),
+        json!("Bugs, crashes, login failures, or API errors"),
+    );
+    route_crit.insert(
+        "shipping".to_string(),
+        json!("Delivery delays, tracking, or damaged packages"),
+    );
+    route_crit.insert(
+        "other".to_string(),
+        json!("General inquiry not covered above"),
+    );
     questions.insert(
         "route".to_string(),
         Question::Choice {
@@ -109,7 +121,9 @@ fn sample_large_choice_request(num_options: usize) -> SystemOneRequest {
         },
     );
     SystemOneRequest {
-        state: json!("My credit card was billed twice for the same subscription and I need the duplicate charge refunded."),
+        state: json!(
+            "My credit card was billed twice for the same subscription and I need the duplicate charge refunded."
+        ),
         model: "elephant-1".to_string(),
         questions,
         media: None,
@@ -152,7 +166,9 @@ pub fn run_verify(
     );
 
     // 1. Cold vs Warm prefix cache determinism (exact 0.0 diff)
-    println!("\n[1/4] Prefix cache cold vs warm determinism (3 questions: noul + choice + score)...");
+    println!(
+        "\n[1/4] Prefix cache cold vs warm determinism (3 questions: noul + choice + score)..."
+    );
     let req = sample_text_request();
     let (resp_cold, meta_cold) = engine.decide(req.clone(), 1, true)?;
     let (_resp_warm, meta_warm) = engine.decide(req.clone(), 1, true)?;
@@ -174,7 +190,10 @@ pub fn run_verify(
             }
         }
     }
-    println!("  cold answers: {}", serde_json::to_string(&resp_cold.answers)?);
+    println!(
+        "  cold answers: {}",
+        serde_json::to_string(&resp_cold.answers)?
+    );
     println!(
         "  allowed_token_mass: refund={:.4}, route={:.4}, urgency={:.4}",
         meta_cold["diagnostics"]["refund_needed"]["allowed_token_mass"]
@@ -187,7 +206,10 @@ pub fn run_verify(
             .as_f64()
             .unwrap_or(f64::NAN),
     );
-    println!("  cold vs warm max |Δlogit| = {:.3e} (cache_hit_warm={hit_warm})", max_cache_diff);
+    println!(
+        "  cold vs warm max |Δlogit| = {:.3e} (cache_hit_warm={hit_warm})",
+        max_cache_diff
+    );
     if max_cache_diff > 1e-6 {
         bail!("prefix cache cold vs warm mismatch: {max_cache_diff}");
     }
@@ -228,7 +250,10 @@ pub fn run_verify(
         );
         max_batch_diff = max_batch_diff.max(br_diff);
     }
-    println!("  packed(3) vs solo(1) max |Δlogit| = {:.3e}", max_batch_diff);
+    println!(
+        "  packed(3) vs solo(1) max |Δlogit| = {:.3e}",
+        max_batch_diff
+    );
     if max_batch_diff > 5e-2 {
         bail!("ragged multi-branch batching diverged from solo forward: {max_batch_diff}");
     }
@@ -241,9 +266,7 @@ pub fn run_verify(
         .as_f64()
         .unwrap_or(f64::NAN);
     if let Some(Answer::Choice {
-        choice,
-        confidence,
-        ..
+        choice, confidence, ..
     }) = resp30.answers.get("fine_route")
     {
         println!(
@@ -256,9 +279,18 @@ pub fn run_verify(
         println!("\n[4/4] Multimodal ViT + 3D M-RoPE smoke & cache determinism...");
         let red_png = make_solid_png_data_uri(224, 224, [235, 25, 25])?;
         let mut color_crit = IndexMap::new();
-        color_crit.insert("red".to_string(), json!("The image is predominantly bright red"));
-        color_crit.insert("blue".to_string(), json!("The image is predominantly bright blue"));
-        color_crit.insert("green".to_string(), json!("The image is predominantly bright green"));
+        color_crit.insert(
+            "red".to_string(),
+            json!("The image is predominantly bright red"),
+        );
+        color_crit.insert(
+            "blue".to_string(),
+            json!("The image is predominantly bright blue"),
+        );
+        color_crit.insert(
+            "green".to_string(),
+            json!("The image is predominantly bright green"),
+        );
         let mut qs = IndexMap::new();
         qs.insert(
             "color".to_string(),
@@ -306,7 +338,10 @@ pub fn run_verify(
 
     // 5. Optional oracle parity verification
     if let Some(path) = oracle_path {
-        println!("\n[Oracle] Checking reference parity against {}...", path.display());
+        println!(
+            "\n[Oracle] Checking reference parity against {}...",
+            path.display()
+        );
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read oracle file {}", path.display()))?;
         let cases: Vec<OracleCase> = serde_json::from_str(&text)
@@ -373,7 +408,8 @@ pub fn run_verify(
             worst_logit_err = worst_logit_err.max(case_logit_err);
             worst_prob_err = worst_prob_err.max(case_prob_err);
 
-            let ok = case_logit_err <= max_logit_tol && case_prob_err <= max_prob_tol && argmax_match;
+            let ok =
+                case_logit_err <= max_logit_tol && case_prob_err <= max_prob_tol && argmax_match;
             if !ok {
                 failures += 1;
             }
@@ -420,12 +456,20 @@ fn answer_prob_diff(a: &Answer, b: &Answer) -> f64 {
     match (a, b) {
         (Answer::Noul { noul: x }, Answer::Noul { noul: y }) => (x - y).abs(),
         (
-            Answer::Choice { probabilities: pa, .. },
-            Answer::Choice { probabilities: pb, .. },
+            Answer::Choice {
+                probabilities: pa, ..
+            },
+            Answer::Choice {
+                probabilities: pb, ..
+            },
         )
         | (
-            Answer::Score { probabilities: pa, .. },
-            Answer::Score { probabilities: pb, .. },
+            Answer::Score {
+                probabilities: pa, ..
+            },
+            Answer::Score {
+                probabilities: pb, ..
+            },
         ) => {
             let mut m = 0.0_f64;
             for (k, &va) in pa {
@@ -465,7 +509,9 @@ fn build_n_questions(n: usize) -> IndexMap<String, Question> {
             qs.insert(
                 format!("q_noul_{i}"),
                 Question::Noul {
-                    instructions: Some(json!(format!("Check #{i}: Is the customer requesting a refund?"))),
+                    instructions: Some(json!(format!(
+                        "Check #{i}: Is the customer requesting a refund?"
+                    ))),
                     criteria: None,
                 },
             );
@@ -600,7 +646,8 @@ pub fn run_bench(
         let mut p_tok_mm = 0u64;
         for i in 0..iters.min(5).max(1) {
             let mut r = mm_req.clone();
-            r.state = json!({"id": i, "prompt": "Analyze image <image:1> for customer support routing."});
+            r.state =
+                json!({"id": i, "prompt": "Analyze image <image:1> for customer support routing."});
             let t0 = Instant::now();
             let (_, m) = engine.decide(r, 1, false)?;
             cold_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -771,8 +818,14 @@ mod gpu_tests {
                     max_i8_err = max_i8_err.max((gi - acc).abs());
                 }
             }
-            assert!(max_bf16_err < 0.08, "BF16 GEMM error too large for M={m}: {max_bf16_err}");
-            assert!(max_i8_err < 0.25, "INT8 W8A8 GEMM error too large for M={m}: {max_i8_err}");
+            assert!(
+                max_bf16_err < 0.08,
+                "BF16 GEMM error too large for M={m}: {max_bf16_err}"
+            );
+            assert!(
+                max_i8_err < 0.25,
+                "INT8 W8A8 GEMM error too large for M={m}: {max_i8_err}"
+            );
 
             // If Ada/Blackwell (sm >= 89), also test FP8 W8A8!
             if gpu.supports_native_fp8() {
@@ -842,7 +895,10 @@ mod gpu_tests {
                     let mut h_fp8_b = vec![bf16::ZERO; m * n];
                     d_y_fp8.copy_to_host(&mut h_fp8_a).unwrap();
                     d_y_fp8_unpad.copy_to_host(&mut h_fp8_b).unwrap();
-                    assert_eq!(h_fp8_a, h_fp8_b, "FP8 zero-copy vs unpadded mismatch for M={m}");
+                    assert_eq!(
+                        h_fp8_a, h_fp8_b,
+                        "FP8 zero-copy vs unpadded mismatch for M={m}"
+                    );
                 }
                 let mut h_fp8 = vec![bf16::ZERO; m * n];
                 d_y_fp8.copy_to_host(&mut h_fp8).unwrap();
@@ -851,7 +907,10 @@ mod gpu_tests {
                     let diff = (h_fp8[idx].to_f32() - h_bf16[idx].to_f32()).abs() as f64;
                     max_fp8_err = max_fp8_err.max(diff);
                 }
-                assert!(max_fp8_err < 0.6, "FP8 W8A8 GEMM error too large for M={m}: {max_fp8_err}");
+                assert!(
+                    max_fp8_err < 0.6,
+                    "FP8 W8A8 GEMM error too large for M={m}: {max_fp8_err}"
+                );
             }
         }
     }
@@ -909,7 +968,10 @@ mod gpu_tests {
             for c in 0..h {
                 let exp = sum_row[c] * rstd * (1.0 + w[c].to_f32() as f64);
                 let g = got[r * h + c].to_f32() as f64;
-                assert!((g - exp).abs() < 2e-2, "rmsnorm_zc mismatch at ({r},{c}): got={g} exp={exp}");
+                assert!(
+                    (g - exp).abs() < 2e-2,
+                    "rmsnorm_zc mismatch at ({r},{c}): got={g} exp={exp}"
+                );
             }
         }
 
@@ -964,7 +1026,10 @@ mod gpu_tests {
                     let silu = zv / (1.0 + (-zv).exp());
                     let exp = xv * rstd * (gw[c].to_f32() as f64) * silu;
                     let g = ggot[base + c].to_f32() as f64;
-                    assert!((g - exp).abs() < 2e-2, "rmsnorm_gated mismatch: got={g} exp={exp}");
+                    assert!(
+                        (g - exp).abs() < 2e-2,
+                        "rmsnorm_gated mismatch: got={g} exp={exp}"
+                    );
                 }
             }
         }
@@ -1167,7 +1232,10 @@ mod gpu_tests {
             let b = h_suf[i].to_f32();
             max_diff = max_diff.max((a - b).abs());
         }
-        assert!(max_diff < 1e-4, "GDN split prefix+suffix vs full mismatch: {max_diff}");
+        assert!(
+            max_diff < 1e-4,
+            "GDN split prefix+suffix vs full mismatch: {max_diff}"
+        );
     }
 
     #[test]
@@ -1285,7 +1353,8 @@ mod gpu_tests {
                     for d in 0..hd {
                         let mut acc = 0.0_f64;
                         for j in 0..kv_limit {
-                            acc += (scores[j] / l) * (vp[(kvh_i * p_len + j) * hd + d].to_f32() as f64);
+                            acc += (scores[j] / l)
+                                * (vp[(kvh_i * p_len + j) * hd + d].to_f32() as f64);
                         }
                         let gval = gp[(t * qh + h) * hd + d].to_f32() as f64;
                         let sig = 1.0 / (1.0 + (-gval).exp());
@@ -1295,7 +1364,10 @@ mod gpu_tests {
                     }
                 }
             }
-            assert!(max_p_err < 1.5e-2, "attn prefill error (is_causal={is_causal}): {max_p_err}");
+            assert!(
+                max_p_err < 1.5e-2,
+                "attn prefill error (is_causal={is_causal}): {max_p_err}"
+            );
 
             // Verify suffix output (attending to ALL prefix + (bidirectional or causal) suffix)
             let mut max_s_err = 0.0_f64;
@@ -1333,7 +1405,8 @@ mod gpu_tests {
                     for d in 0..hd {
                         let mut acc = 0.0_f64;
                         for j in 0..p_len {
-                            acc += (scores[j] / l) * (vp[(kvh_i * p_len + j) * hd + d].to_f32() as f64);
+                            acc += (scores[j] / l)
+                                * (vp[(kvh_i * p_len + j) * hd + d].to_f32() as f64);
                         }
                         for j in 0..suf_limit {
                             acc += (scores[p_len + j] / l)
@@ -1347,7 +1420,10 @@ mod gpu_tests {
                     }
                 }
             }
-            assert!(max_s_err < 1.5e-2, "attn suffix splitkv error (is_causal={is_causal}): {max_s_err}");
+            assert!(
+                max_s_err < 1.5e-2,
+                "attn suffix splitkv error (is_causal={is_causal}): {max_s_err}"
+            );
         }
     }
 
@@ -1371,7 +1447,18 @@ mod gpu_tests {
             let d_wi8 = DeviceBuffer::alloc(n * k).unwrap();
             let d_sw = DeviceBuffer::alloc(n * 4).unwrap();
             unsafe {
-                cuda_check(ffi::tusk_quantize_rows_int8(d_w.as_ptr(), d_wi8.as_mut_ptr(), d_sw.as_mut_ptr() as *mut f32, n as i32, k as i32, stream.raw()), "qw").unwrap();
+                cuda_check(
+                    ffi::tusk_quantize_rows_int8(
+                        d_w.as_ptr(),
+                        d_wi8.as_mut_ptr(),
+                        d_sw.as_mut_ptr() as *mut f32,
+                        n as i32,
+                        k as i32,
+                        stream.raw(),
+                    ),
+                    "qw",
+                )
+                .unwrap();
             }
 
             let d_x_all = DeviceBuffer::from_slice(&x_bf16).unwrap();
@@ -1379,8 +1466,35 @@ mod gpu_tests {
             let d_sx_all = DeviceBuffer::alloc(total_t * 4).unwrap();
             let d_y_all = DeviceBuffer::alloc(total_t * n * 2).unwrap();
             unsafe {
-                cuda_check(ffi::tusk_quantize_tokens_int8(d_x_all.as_ptr(), d_xi8_all.as_mut_ptr(), d_sx_all.as_mut_ptr() as *mut f32, total_t as i32, total_t as i32, k as i32, stream.raw()), "qx_all").unwrap();
-                assert_eq!(ffi::tusk_gemm_int8_w8a8(cublas.raw(), d_xi8_all.as_ptr(), d_sx_all.as_ptr() as *const f32, d_wi8.as_ptr(), d_sw.as_ptr() as *const f32, d_y_all.as_mut_ptr(), total_t as i32, total_t as i32, n as i32, k as i32, stream.raw()), 0);
+                cuda_check(
+                    ffi::tusk_quantize_tokens_int8(
+                        d_x_all.as_ptr(),
+                        d_xi8_all.as_mut_ptr(),
+                        d_sx_all.as_mut_ptr() as *mut f32,
+                        total_t as i32,
+                        total_t as i32,
+                        k as i32,
+                        stream.raw(),
+                    ),
+                    "qx_all",
+                )
+                .unwrap();
+                assert_eq!(
+                    ffi::tusk_gemm_int8_w8a8(
+                        cublas.raw(),
+                        d_xi8_all.as_ptr(),
+                        d_sx_all.as_ptr() as *const f32,
+                        d_wi8.as_ptr(),
+                        d_sw.as_ptr() as *const f32,
+                        d_y_all.as_mut_ptr(),
+                        total_t as i32,
+                        total_t as i32,
+                        n as i32,
+                        k as i32,
+                        stream.raw()
+                    ),
+                    0
+                );
             }
             stream.synchronize().unwrap();
             let mut hy_all = vec![bf16::ZERO; total_t * n];
@@ -1393,8 +1507,35 @@ mod gpu_tests {
                 let d_sxb = DeviceBuffer::alloc(blen * 4).unwrap();
                 let d_yb = DeviceBuffer::alloc(blen * n * 2).unwrap();
                 unsafe {
-                    cuda_check(ffi::tusk_quantize_tokens_int8(d_xb.as_ptr(), d_xi8.as_mut_ptr(), d_sxb.as_mut_ptr() as *mut f32, blen as i32, blen as i32, k as i32, stream.raw()), "qxb").unwrap();
-                    assert_eq!(ffi::tusk_gemm_int8_w8a8(cublas.raw(), d_xi8.as_ptr(), d_sxb.as_ptr() as *const f32, d_wi8.as_ptr(), d_sw.as_ptr() as *const f32, d_yb.as_mut_ptr(), blen as i32, blen as i32, n as i32, k as i32, stream.raw()), 0);
+                    cuda_check(
+                        ffi::tusk_quantize_tokens_int8(
+                            d_xb.as_ptr(),
+                            d_xi8.as_mut_ptr(),
+                            d_sxb.as_mut_ptr() as *mut f32,
+                            blen as i32,
+                            blen as i32,
+                            k as i32,
+                            stream.raw(),
+                        ),
+                        "qxb",
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        ffi::tusk_gemm_int8_w8a8(
+                            cublas.raw(),
+                            d_xi8.as_ptr(),
+                            d_sxb.as_ptr() as *const f32,
+                            d_wi8.as_ptr(),
+                            d_sw.as_ptr() as *const f32,
+                            d_yb.as_mut_ptr(),
+                            blen as i32,
+                            blen as i32,
+                            n as i32,
+                            k as i32,
+                            stream.raw()
+                        ),
+                        0
+                    );
                 }
                 stream.synchronize().unwrap();
                 let mut hyb = vec![bf16::ZERO; blen * n];
@@ -1419,7 +1560,19 @@ mod gpu_tests {
             let d_x_all = DeviceBuffer::from_slice(&x_bf16).unwrap();
             let d_y_all = DeviceBuffer::alloc(total_t * n * 2).unwrap();
             unsafe {
-                assert_eq!(ffi::tusk_gemm_bf16(cublas.raw(), d_x_all.as_ptr(), d_w.as_ptr(), d_y_all.as_mut_ptr(), total_t as i32, n as i32, k as i32, stream.raw()), 0);
+                assert_eq!(
+                    ffi::tusk_gemm_bf16(
+                        cublas.raw(),
+                        d_x_all.as_ptr(),
+                        d_w.as_ptr(),
+                        d_y_all.as_mut_ptr(),
+                        total_t as i32,
+                        n as i32,
+                        k as i32,
+                        stream.raw()
+                    ),
+                    0
+                );
             }
             stream.synchronize().unwrap();
             let mut hy_all = vec![bf16::ZERO; total_t * n];
@@ -1430,7 +1583,19 @@ mod gpu_tests {
                 let d_xb = DeviceBuffer::from_slice(&x_bf16[off * k..(off + blen) * k]).unwrap();
                 let d_yb = DeviceBuffer::alloc(blen * n * 2).unwrap();
                 unsafe {
-                    assert_eq!(ffi::tusk_gemm_bf16(cublas.raw(), d_xb.as_ptr(), d_w.as_ptr(), d_yb.as_mut_ptr(), blen as i32, n as i32, k as i32, stream.raw()), 0);
+                    assert_eq!(
+                        ffi::tusk_gemm_bf16(
+                            cublas.raw(),
+                            d_xb.as_ptr(),
+                            d_w.as_ptr(),
+                            d_yb.as_mut_ptr(),
+                            blen as i32,
+                            n as i32,
+                            k as i32,
+                            stream.raw()
+                        ),
+                        0
+                    );
                 }
                 stream.synchronize().unwrap();
                 let mut hyb = vec![bf16::ZERO; blen * n];
@@ -1487,8 +1652,46 @@ mod gpu_tests {
             let d_out_all = DeviceBuffer::alloc(total_t * vd * 2).unwrap();
 
             unsafe {
-                cuda_check(ffi::tusk_gdn_conv1d_suffix_ragged(d_qkvz.as_ptr(), d_cw.as_ptr(), d_cu.as_ptr() as *const i32, d_t2b.as_ptr() as *const i32, d_cptrs.as_ptr() as *const *const c_void, d_q.as_mut_ptr(), d_k.as_mut_ptr(), d_v.as_mut_ptr(), d_z.as_mut_ptr(), total_t as i32, kd as i32, vd as i32, stream.raw()), "conv_all").unwrap();
-                cuda_check(ffi::tusk_gdn_recurrence(d_q.as_ptr(), d_k.as_ptr(), d_v.as_ptr(), d_a.as_ptr(), d_b.as_ptr(), d_alog.as_ptr(), d_dt.as_ptr(), d_cu.as_ptr() as *const i32, d_rptrs.as_ptr() as *const *const f32, std::ptr::null_mut(), d_out_all.as_mut_ptr(), 3, kh as i32, vh as i32, stream.raw()), "rec_all").unwrap();
+                cuda_check(
+                    ffi::tusk_gdn_conv1d_suffix_ragged(
+                        d_qkvz.as_ptr(),
+                        d_cw.as_ptr(),
+                        d_cu.as_ptr() as *const i32,
+                        d_t2b.as_ptr() as *const i32,
+                        d_cptrs.as_ptr() as *const *const c_void,
+                        d_q.as_mut_ptr(),
+                        d_k.as_mut_ptr(),
+                        d_v.as_mut_ptr(),
+                        d_z.as_mut_ptr(),
+                        total_t as i32,
+                        kd as i32,
+                        vd as i32,
+                        stream.raw(),
+                    ),
+                    "conv_all",
+                )
+                .unwrap();
+                cuda_check(
+                    ffi::tusk_gdn_recurrence(
+                        d_q.as_ptr(),
+                        d_k.as_ptr(),
+                        d_v.as_ptr(),
+                        d_a.as_ptr(),
+                        d_b.as_ptr(),
+                        d_alog.as_ptr(),
+                        d_dt.as_ptr(),
+                        d_cu.as_ptr() as *const i32,
+                        d_rptrs.as_ptr() as *const *const f32,
+                        std::ptr::null_mut(),
+                        d_out_all.as_mut_ptr(),
+                        3,
+                        kh as i32,
+                        vh as i32,
+                        stream.raw(),
+                    ),
+                    "rec_all",
+                )
+                .unwrap();
             }
             stream.synchronize().unwrap();
             let mut ho_all = vec![bf16::ZERO; total_t * vd];
@@ -1496,7 +1699,9 @@ mod gpu_tests {
 
             let mut off = 0usize;
             for (bi, &blen) in lens.iter().enumerate() {
-                let d_qb = DeviceBuffer::from_slice(&qkvz_all[off * (cd + vd)..(off + blen) * (cd + vd)]).unwrap();
+                let d_qb =
+                    DeviceBuffer::from_slice(&qkvz_all[off * (cd + vd)..(off + blen) * (cd + vd)])
+                        .unwrap();
                 let d_ab = DeviceBuffer::from_slice(&a_all[off * vh..(off + blen) * vh]).unwrap();
                 let d_bb = DeviceBuffer::from_slice(&b_all[off * vh..(off + blen) * vh]).unwrap();
                 let d_cub = DeviceBuffer::from_slice(&[0i32, blen as i32]).unwrap();
@@ -1505,8 +1710,46 @@ mod gpu_tests {
                 let d_rpb = DeviceBuffer::from_slice(&[d_rst.as_ptr() as *const f32]).unwrap();
                 let d_ob = DeviceBuffer::alloc(blen * vd * 2).unwrap();
                 unsafe {
-                    cuda_check(ffi::tusk_gdn_conv1d_suffix_ragged(d_qb.as_ptr(), d_cw.as_ptr(), d_cub.as_ptr() as *const i32, d_t2bb.as_ptr() as *const i32, d_cpb.as_ptr() as *const *const c_void, d_q.as_mut_ptr(), d_k.as_mut_ptr(), d_v.as_mut_ptr(), d_z.as_mut_ptr(), blen as i32, kd as i32, vd as i32, stream.raw()), "conv_b").unwrap();
-                    cuda_check(ffi::tusk_gdn_recurrence(d_q.as_ptr(), d_k.as_ptr(), d_v.as_ptr(), d_ab.as_ptr(), d_bb.as_ptr(), d_alog.as_ptr(), d_dt.as_ptr(), d_cub.as_ptr() as *const i32, d_rpb.as_ptr() as *const *const f32, std::ptr::null_mut(), d_ob.as_mut_ptr(), 1, kh as i32, vh as i32, stream.raw()), "rec_b").unwrap();
+                    cuda_check(
+                        ffi::tusk_gdn_conv1d_suffix_ragged(
+                            d_qb.as_ptr(),
+                            d_cw.as_ptr(),
+                            d_cub.as_ptr() as *const i32,
+                            d_t2bb.as_ptr() as *const i32,
+                            d_cpb.as_ptr() as *const *const c_void,
+                            d_q.as_mut_ptr(),
+                            d_k.as_mut_ptr(),
+                            d_v.as_mut_ptr(),
+                            d_z.as_mut_ptr(),
+                            blen as i32,
+                            kd as i32,
+                            vd as i32,
+                            stream.raw(),
+                        ),
+                        "conv_b",
+                    )
+                    .unwrap();
+                    cuda_check(
+                        ffi::tusk_gdn_recurrence(
+                            d_q.as_ptr(),
+                            d_k.as_ptr(),
+                            d_v.as_ptr(),
+                            d_ab.as_ptr(),
+                            d_bb.as_ptr(),
+                            d_alog.as_ptr(),
+                            d_dt.as_ptr(),
+                            d_cub.as_ptr() as *const i32,
+                            d_rpb.as_ptr() as *const *const f32,
+                            std::ptr::null_mut(),
+                            d_ob.as_mut_ptr(),
+                            1,
+                            kh as i32,
+                            vh as i32,
+                            stream.raw(),
+                        ),
+                        "rec_b",
+                    )
+                    .unwrap();
                 }
                 stream.synchronize().unwrap();
                 let mut hob = vec![bf16::ZERO; blen * vd];
@@ -1552,7 +1795,27 @@ mod gpu_tests {
             let max_blen = *lens.iter().max().unwrap();
 
             unsafe {
-                cuda_check(ffi::tusk_attn_suffix_splitkv_d256(d_qs.as_ptr(), d_gs.as_ptr(), d_ks.as_ptr(), d_vs.as_ptr(), d_cu.as_ptr() as *const i32, d_pl.as_ptr() as *const i32, d_kptrs.as_ptr() as *const *const c_void, d_vptrs.as_ptr() as *const *const c_void, d_out_all.as_mut_ptr(), 3, max_blen as i32, qh as i32, kvh as i32, 0, stream.raw()), "attn_all").unwrap();
+                cuda_check(
+                    ffi::tusk_attn_suffix_splitkv_d256(
+                        d_qs.as_ptr(),
+                        d_gs.as_ptr(),
+                        d_ks.as_ptr(),
+                        d_vs.as_ptr(),
+                        d_cu.as_ptr() as *const i32,
+                        d_pl.as_ptr() as *const i32,
+                        d_kptrs.as_ptr() as *const *const c_void,
+                        d_vptrs.as_ptr() as *const *const c_void,
+                        d_out_all.as_mut_ptr(),
+                        3,
+                        max_blen as i32,
+                        qh as i32,
+                        kvh as i32,
+                        0,
+                        stream.raw(),
+                    ),
+                    "attn_all",
+                )
+                .unwrap();
             }
             stream.synchronize().unwrap();
             let mut ho_all = vec![bf16::ZERO; total_t * qh * hd];
@@ -1560,17 +1823,41 @@ mod gpu_tests {
 
             let mut off = 0usize;
             for (bi, &blen) in lens.iter().enumerate() {
-                let d_qb = DeviceBuffer::from_slice(&qs[off * qh * hd..(off + blen) * qh * hd]).unwrap();
-                let d_gb = DeviceBuffer::from_slice(&gs[off * qh * hd..(off + blen) * qh * hd]).unwrap();
-                let d_kb = DeviceBuffer::from_slice(&ks[off * kvh * hd..(off + blen) * kvh * hd]).unwrap();
-                let d_vb = DeviceBuffer::from_slice(&vs[off * kvh * hd..(off + blen) * kvh * hd]).unwrap();
+                let d_qb =
+                    DeviceBuffer::from_slice(&qs[off * qh * hd..(off + blen) * qh * hd]).unwrap();
+                let d_gb =
+                    DeviceBuffer::from_slice(&gs[off * qh * hd..(off + blen) * qh * hd]).unwrap();
+                let d_kb =
+                    DeviceBuffer::from_slice(&ks[off * kvh * hd..(off + blen) * kvh * hd]).unwrap();
+                let d_vb =
+                    DeviceBuffer::from_slice(&vs[off * kvh * hd..(off + blen) * kvh * hd]).unwrap();
                 let d_cub = DeviceBuffer::from_slice(&[0i32, blen as i32]).unwrap();
                 let d_plb = DeviceBuffer::from_slice(&[p_len as i32]).unwrap();
                 let d_kpb = DeviceBuffer::from_slice(&[d_kp.as_ptr()]).unwrap();
                 let d_vpb = DeviceBuffer::from_slice(&[d_vp.as_ptr()]).unwrap();
                 let d_ob = DeviceBuffer::alloc(blen * qh * hd * 2).unwrap();
                 unsafe {
-                    cuda_check(ffi::tusk_attn_suffix_splitkv_d256(d_qb.as_ptr(), d_gb.as_ptr(), d_kb.as_ptr(), d_vb.as_ptr(), d_cub.as_ptr() as *const i32, d_plb.as_ptr() as *const i32, d_kpb.as_ptr() as *const *const c_void, d_vpb.as_ptr() as *const *const c_void, d_ob.as_mut_ptr(), 1, blen as i32, qh as i32, kvh as i32, 0, stream.raw()), "attn_b").unwrap();
+                    cuda_check(
+                        ffi::tusk_attn_suffix_splitkv_d256(
+                            d_qb.as_ptr(),
+                            d_gb.as_ptr(),
+                            d_kb.as_ptr(),
+                            d_vb.as_ptr(),
+                            d_cub.as_ptr() as *const i32,
+                            d_plb.as_ptr() as *const i32,
+                            d_kpb.as_ptr() as *const *const c_void,
+                            d_vpb.as_ptr() as *const *const c_void,
+                            d_ob.as_mut_ptr(),
+                            1,
+                            blen as i32,
+                            qh as i32,
+                            kvh as i32,
+                            0,
+                            stream.raw(),
+                        ),
+                        "attn_b",
+                    )
+                    .unwrap();
                 }
                 stream.synchronize().unwrap();
                 let mut hob = vec![bf16::ZERO; blen * qh * hd];
@@ -1636,13 +1923,19 @@ mod gpu_tests {
                 // Verify padding rows [m..m_pad) are zeroed!
                 for r in m..m_pad {
                     assert_eq!(got_s[r], 0.0, "padding scale row {r} not zeroed");
-                    assert!(got_q[r * h..(r + 1) * h].iter().all(|&v| v == 0), "padding q row {r} not zeroed");
+                    assert!(
+                        got_q[r * h..(r + 1) * h].iter().all(|&v| v == 0),
+                        "padding q row {r} not zeroed"
+                    );
                 }
                 ref_q = got_q;
                 ref_s = got_s;
             } else {
                 assert_eq!(got_q, ref_q, "rmsnorm WAR race detected at iter {iter}");
-                assert_eq!(got_s, ref_s, "rmsnorm scale WAR race detected at iter {iter}");
+                assert_eq!(
+                    got_s, ref_s,
+                    "rmsnorm scale WAR race detected at iter {iter}"
+                );
             }
         }
 
@@ -1733,7 +2026,11 @@ mod gpu_tests {
             stream.synchronize().unwrap();
             let mut hb = vec![0.0f32; n_slots];
             d_ob.copy_to_host(&mut hb).unwrap();
-            assert_eq!(&h_all[bi * n_slots..(bi + 1) * n_slots], &hb[..], "slot_readout branch {bi} drifted!");
+            assert_eq!(
+                &h_all[bi * n_slots..(bi + 1) * n_slots],
+                &hb[..],
+                "slot_readout branch {bi} drifted!"
+            );
         }
     }
 
@@ -1779,20 +2076,41 @@ mod gpu_tests {
             unsafe {
                 cuda_check(
                     ffi::tusk_attn_prefill_d256(
-                        d_qp.as_ptr(), d_gp.as_ptr(), d_kp.as_ptr(), d_vp.as_ptr(),
-                        d_op.as_mut_ptr(), p_len as i32, qh as i32, kvh as i32, is_causal, stream.raw(),
+                        d_qp.as_ptr(),
+                        d_gp.as_ptr(),
+                        d_kp.as_ptr(),
+                        d_vp.as_ptr(),
+                        d_op.as_mut_ptr(),
+                        p_len as i32,
+                        qh as i32,
+                        kvh as i32,
+                        is_causal,
+                        stream.raw(),
                     ),
                     "tc_prefill_multitile",
-                ).unwrap();
+                )
+                .unwrap();
                 cuda_check(
                     ffi::tusk_attn_suffix_splitkv_d256(
-                        d_qs.as_ptr(), d_gs.as_ptr(), d_ks.as_ptr(), d_vs.as_ptr(),
-                        d_cu.as_ptr() as *const i32, d_pl.as_ptr() as *const i32,
-                        d_kptrs.as_ptr() as *const *const c_void, d_vptrs.as_ptr() as *const *const c_void,
-                        d_os.as_mut_ptr(), 1, s_len as i32, qh as i32, kvh as i32, is_causal, stream.raw(),
+                        d_qs.as_ptr(),
+                        d_gs.as_ptr(),
+                        d_ks.as_ptr(),
+                        d_vs.as_ptr(),
+                        d_cu.as_ptr() as *const i32,
+                        d_pl.as_ptr() as *const i32,
+                        d_kptrs.as_ptr() as *const *const c_void,
+                        d_vptrs.as_ptr() as *const *const c_void,
+                        d_os.as_mut_ptr(),
+                        1,
+                        s_len as i32,
+                        qh as i32,
+                        kvh as i32,
+                        is_causal,
+                        stream.raw(),
                     ),
                     "tc_suffix_multitile",
-                ).unwrap();
+                )
+                .unwrap();
             }
             stream.synchronize().unwrap();
             let mut hop = vec![bf16::ZERO; p_len * qh * hd];
@@ -1818,7 +2136,10 @@ mod gpu_tests {
                         mx = mx.max(sc[j]);
                     }
                     let mut l = 0.0_f64;
-                    for v in &mut sc { *v = (*v - mx).exp(); l += *v; }
+                    for v in &mut sc {
+                        *v = (*v - mx).exp();
+                        l += *v;
+                    }
                     for d in 0..hd {
                         let mut acc = 0.0_f64;
                         for j in 0..lim {
@@ -1831,7 +2152,10 @@ mod gpu_tests {
                     }
                 }
             }
-            assert!(max_p_err < 1.5e-2, "multi-tile prefill err (is_causal={is_causal}): {max_p_err}");
+            assert!(
+                max_p_err < 1.5e-2,
+                "multi-tile prefill err (is_causal={is_causal}): {max_p_err}"
+            );
 
             // Check sampled boundary tokens (0, 7, 8, 31, 32, 44) in suffix
             let mut max_s_err = 0.0_f64;
@@ -1847,7 +2171,9 @@ mod gpu_tests {
                             dot += (qs[(t * qh + h) * hd + d].to_f32() as f64)
                                 * (kp[(kh * p_len + j) * hd + d].to_f32() as f64);
                         }
-                        let v = dot * scale; sc.push(v); mx = mx.max(v);
+                        let v = dot * scale;
+                        sc.push(v);
+                        mx = mx.max(v);
                     }
                     for j in 0..slim {
                         let mut dot = 0.0_f64;
@@ -1855,17 +2181,23 @@ mod gpu_tests {
                             dot += (qs[(t * qh + h) * hd + d].to_f32() as f64)
                                 * (ks[(j * kvh + kh) * hd + d].to_f32() as f64);
                         }
-                        let v = dot * scale; sc.push(v); mx = mx.max(v);
+                        let v = dot * scale;
+                        sc.push(v);
+                        mx = mx.max(v);
                     }
                     let mut l = 0.0_f64;
-                    for v in &mut sc { *v = (*v - mx).exp(); l += *v; }
+                    for v in &mut sc {
+                        *v = (*v - mx).exp();
+                        l += *v;
+                    }
                     for d in 0..hd {
                         let mut acc = 0.0_f64;
                         for j in 0..p_len {
                             acc += (sc[j] / l) * (vp[(kh * p_len + j) * hd + d].to_f32() as f64);
                         }
                         for j in 0..slim {
-                            acc += (sc[p_len + j] / l) * (vs[(j * kvh + kh) * hd + d].to_f32() as f64);
+                            acc +=
+                                (sc[p_len + j] / l) * (vs[(j * kvh + kh) * hd + d].to_f32() as f64);
                         }
                         let g = gs[(t * qh + h) * hd + d].to_f32() as f64;
                         let exp = acc / (1.0 + (-g).exp());
@@ -1874,7 +2206,10 @@ mod gpu_tests {
                     }
                 }
             }
-            assert!(max_s_err < 1.5e-2, "multi-tile suffix err (is_causal={is_causal}): {max_s_err}");
+            assert!(
+                max_s_err < 1.5e-2,
+                "multi-tile suffix err (is_causal={is_causal}): {max_s_err}"
+            );
         }
 
         // 2) Ragged multi-segment Vision D=72 Tensor Core attention (seg_lens=[17, 73] -> crosses BQ=64 & BK=32!)
@@ -1897,12 +2232,19 @@ mod gpu_tests {
         unsafe {
             cuda_check(
                 ffi::tusk_vision_attn_varlen_d72(
-                    d_vq.as_ptr(), d_vk.as_ptr(), d_vv.as_ptr(),
-                    d_cu_v.as_ptr() as *const i32, d_vo.as_mut_ptr(),
-                    seg_lens.len() as i32, 73, nh as i32, stream.raw(),
+                    d_vq.as_ptr(),
+                    d_vk.as_ptr(),
+                    d_vv.as_ptr(),
+                    d_cu_v.as_ptr() as *const i32,
+                    d_vo.as_mut_ptr(),
+                    seg_lens.len() as i32,
+                    73,
+                    nh as i32,
+                    stream.raw(),
                 ),
                 "tc_vision_attn_d72",
-            ).unwrap();
+            )
+            .unwrap();
         }
         stream.synchronize().unwrap();
         let mut hvo = vec![bf16::ZERO; total_v * nh * vd];
@@ -1925,7 +2267,10 @@ mod gpu_tests {
                         mx = mx.max(sc[j]);
                     }
                     let mut l = 0.0_f64;
-                    for v in &mut sc { *v = (*v - mx).exp(); l += *v; }
+                    for v in &mut sc {
+                        *v = (*v - mx).exp();
+                        l += *v;
+                    }
                     for d in 0..vd {
                         let mut acc = 0.0_f64;
                         for j in 0..slen {
@@ -1938,6 +2283,9 @@ mod gpu_tests {
             }
         }
         println!("Vision TC varlen D=72 max_err = {max_v_err:.6e}");
-        assert!(max_v_err < 1.5e-2, "vision D=72 TC attention error too large: {max_v_err}");
+        assert!(
+            max_v_err < 1.5e-2,
+            "vision D=72 TC attention error too large: {max_v_err}"
+        );
     }
 }

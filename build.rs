@@ -111,9 +111,9 @@ fn main() {
                         .arg(format!("arch=compute_{hi},code=compute_{hi}"));
                 }
 
-                let status = cmd
-                    .status()
-                    .unwrap_or_else(|e| panic!("failed to invoke nvcc ({nvcc}) for {cu_file}: {e}"));
+                let status = cmd.status().unwrap_or_else(|e| {
+                    panic!("failed to invoke nvcc ({nvcc}) for {cu_file}: {e}")
+                });
                 assert!(status.success(), "nvcc failed compiling {cu_file}");
                 obj
             })
