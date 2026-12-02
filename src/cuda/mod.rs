@@ -10,6 +10,12 @@ pub fn cuda_check(err: ffi::CudaError, ctx: &str) -> Result<()> {
     if err == ffi::CUDA_SUCCESS {
         return Ok(());
     }
+    // Reset the runtime's last-error slot. Kernel wrappers report `cudaGetLastError()`, so a
+    // handled failure (e.g. an out-of-memory cudaMalloc) would otherwise resurface as a bogus
+    // error from the next, unrelated kernel launch. Sticky errors cannot be cleared this way.
+    unsafe {
+        ffi::cudaGetLastError();
+    }
     let msg = unsafe {
         let p = ffi::cudaGetErrorString(err);
         if p.is_null() {
@@ -169,12 +175,23 @@ impl DeviceBuffer {
         Ok(buf)
     }
 
+    /// A buffer with no allocation.
+    pub fn empty() -> Self {
+        Self {
+            ptr: ptr::null_mut(),
+            bytes: 0,
+        }
+    }
+
+    /// Grows the buffer to at least `bytes`. Contents are not preserved. The old allocation is
+    /// freed first, so growing never needs old + new memory at once; if the new allocation
+    /// fails, the buffer is left empty.
     pub fn ensure_capacity(&mut self, bytes: usize) -> Result<()> {
         if bytes <= self.bytes {
             return Ok(());
         }
-        let next = Self::alloc(bytes)?;
-        *self = next;
+        *self = Self::empty();
+        *self = Self::alloc(bytes)?;
         Ok(())
     }
 

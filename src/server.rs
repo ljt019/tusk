@@ -38,9 +38,18 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn health(State(st): State<AppState>) -> impl IntoResponse {
+async fn health(State(st): State<AppState>) -> Response {
     let info = &st.scheduler.info;
-    let cache = st.scheduler.cache_stats().await.unwrap_or_default();
+    let cache = match st.scheduler.cache_stats().await {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "status": "unavailable", "error": format!("{e:#}") })),
+            )
+                .into_response();
+        }
+    };
     let total_lookups = cache.hits + cache.misses;
     let hit_rate = if total_lookups > 0 {
         cache.hits as f64 / total_lookups as f64
@@ -70,6 +79,7 @@ async fn health(State(st): State<AppState>) -> impl IntoResponse {
             "hit_rate": (hit_rate * 10000.0).round() / 10000.0,
         }
     }))
+    .into_response()
 }
 
 async fn list_models(State(st): State<AppState>) -> impl IntoResponse {

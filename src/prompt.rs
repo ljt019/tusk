@@ -418,8 +418,9 @@ impl ElephantTokenizer {
         // Longest common prefix up to the end of the state block (matching QEV_PREFIX_MARK)
         const MARK: &str = "QEV_PREFIX_MARK";
         let mark_prompt = render_chat_prompt(state, MARK, media)?;
+        // `rfind`: the marker is appended after the state, which may itself contain the text.
         let cut = mark_prompt
-            .find(MARK)
+            .rfind(MARK)
             .context("prefix marker missing from prompt")?;
         let prefix_unexpanded_raw = self.encode(&mark_prompt[..cut])?;
         let mut n = prefix_unexpanded_raw.len();

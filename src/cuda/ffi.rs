@@ -21,6 +21,7 @@ pub const TUSK_QUANT_INT8: i32 = 2;
 unsafe extern "C" {
     // --- CUDA Runtime (libcudart) ---
     pub fn cudaSetDevice(device: c_int) -> CudaError;
+    pub fn cudaGetLastError() -> CudaError;
     pub fn cudaGetDevice(device: *mut c_int) -> CudaError;
     pub fn cudaGetDeviceCount(count: *mut c_int) -> CudaError;
     pub fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> CudaError;

@@ -1,4 +1,5 @@
-use crate::cache::CacheStats;
+use crate::cache::{CacheStats, PrefixState};
+use crate::cuda::{cuda_check, ffi};
 use crate::engine::{ElephantEngine, EngineInfo, PreparedRequest, SuffixBranch};
 use crate::schema::{SystemOneRequest, SystemOneResponse};
 use anyhow::{Result, anyhow};
@@ -42,6 +43,15 @@ impl BatchScheduler {
         std::thread::Builder::new()
             .name("tusk-gpu-worker".to_string())
             .spawn(move || {
+                // The current CUDA device is per-thread and defaults to 0; select the engine's.
+                let device_id = engine.gpu.device_id;
+                if let Err(e) = cuda_check(
+                    unsafe { ffi::cudaSetDevice(device_id) },
+                    "cudaSetDevice(worker)",
+                ) {
+                    error!("GPU worker could not select device {device_id}: {e:#}");
+                    return;
+                }
                 info!(
                     "GPU continuous batcher started (max_batch_requests={max_batch_requests}, \
                      max_batch_suffix_tokens={max_batch_suffix_tokens})"
@@ -118,82 +128,110 @@ impl BatchScheduler {
     }
 }
 
+type Reply = oneshot::Sender<Result<(SystemOneResponse, Value)>>;
+
+/// A prepared request whose prefix state is resident on the GPU.
+struct Resolved {
+    prep: PreparedRequest,
+    reply: Reply,
+    prefix: Arc<PrefixState>,
+    cache_hit: bool,
+}
+
 fn run_coalesced_batch(
     engine: &mut ElephantEngine,
-    items: Vec<(
-        SystemOneRequest,
-        usize,
-        bool,
-        oneshot::Sender<Result<(SystemOneResponse, Value)>>,
-    )>,
+    items: Vec<(SystemOneRequest, usize, bool, Reply)>,
     max_batch_suffix_tokens: usize,
 ) {
-    // 1. Prepare every request independently; immediately return validation/media errors
-    let mut prepared: Vec<(
-        PreparedRequest,
-        oneshot::Sender<Result<(SystemOneResponse, Value)>>,
-    )> = Vec::with_capacity(items.len());
+    // 1. Prepare every request independently; immediately return validation/media errors.
+    //    Requests sharing a prefix are grouped so they always run together (one prefill).
+    let mut key_order: Vec<[u8; 32]> = Vec::new();
+    let mut by_key: HashMap<[u8; 32], Vec<(PreparedRequest, Reply)>> = HashMap::new();
     for (req, debias, debug, reply) in items {
         match engine.prepare_request(req, debias, debug) {
-            Ok(p) => prepared.push((p, reply)),
+            Ok(p) => {
+                let sharers = by_key.entry(p.cache_key).or_default();
+                if sharers.is_empty() {
+                    key_order.push(p.cache_key);
+                }
+                sharers.push((p, reply));
+            }
             Err(e) => {
                 let _ = reply.send(Err(e));
             }
         }
     }
-    if prepared.is_empty() {
-        return;
-    }
 
-    let t_fwd = Instant::now();
-
-    // 2. Resolve/prefill unique prefixes once (deduplicating identical states across concurrent requests!)
-    let mut resolved_prefixes = Vec::with_capacity(prepared.len());
-    let mut in_batch_prefixes: HashMap<[u8; 32], (Arc<crate::cache::PrefixState>, bool)> =
-        HashMap::new();
-
-    let mut active = Vec::with_capacity(prepared.len());
-    for (prep, reply) in prepared {
-        if let Some((st, _)) = in_batch_prefixes.get(&prep.cache_key) {
-            resolved_prefixes.push((st.clone(), true));
-            active.push((prep, reply));
-            continue;
+    // 2. Prefill unique prefixes into a group until the next one would not fit in free VRAM,
+    //    then run that group's suffixes and reply, releasing its prefix states before
+    //    continuing. Prefix states held by a running group cannot be evicted, so without this
+    //    a batch of long, distinct prefixes exhausts VRAM even when each request fits alone.
+    let mut group: Vec<Resolved> = Vec::new();
+    for key in key_order {
+        let sharers = by_key.remove(&key).expect("key recorded above");
+        let prefix_len = sharers[0].0.prefix_ids.len();
+        let suffix_tokens = |p: &PreparedRequest| p.suffixes.iter().map(Vec::len).sum::<usize>();
+        let group_suffix_tokens: usize =
+            group.iter().map(|r| suffix_tokens(&r.prep)).sum::<usize>()
+                + sharers.iter().map(|(p, _)| suffix_tokens(p)).sum::<usize>();
+        let suffix_chunk_tokens = group_suffix_tokens.min(max_batch_suffix_tokens);
+        if !group.is_empty() && !engine.prefix_fits(&key, prefix_len, suffix_chunk_tokens) {
+            run_group(engine, std::mem::take(&mut group), max_batch_suffix_tokens);
         }
-        match engine.get_or_prefill_prefix(&prep) {
-            Ok((st, hit)) => {
-                in_batch_prefixes.insert(prep.cache_key, (st.clone(), hit));
-                resolved_prefixes.push((st, hit));
-                active.push((prep, reply));
+
+        let mut resolved = engine.get_or_prefill_prefix(&sharers[0].0);
+        if resolved.is_err() && !group.is_empty() {
+            // The estimate was optimistic: finish the current group to free its prefixes, retry.
+            run_group(engine, std::mem::take(&mut group), max_batch_suffix_tokens);
+            resolved = engine.get_or_prefill_prefix(&sharers[0].0);
+        }
+        match resolved {
+            Ok((prefix, hit)) => {
+                for (i, (prep, reply)) in sharers.into_iter().enumerate() {
+                    group.push(Resolved {
+                        prep,
+                        reply,
+                        prefix: prefix.clone(),
+                        // Later sharers reuse the state prefilled for the first one.
+                        cache_hit: hit || i > 0,
+                    });
+                }
             }
             Err(e) => {
                 error!("prefix prefill failed: {e:#}");
-                let _ = reply.send(Err(e));
+                let msg = format!("{e:#}");
+                for (_, reply) in sharers {
+                    let _ = reply.send(Err(anyhow!("{msg}")));
+                }
             }
         }
     }
-    if active.is_empty() {
-        return;
+    if !group.is_empty() {
+        run_group(engine, group, max_batch_suffix_tokens);
     }
+}
 
-    // 3. Pack branches into suffix micro-batches bounded by `max_batch_suffix_tokens`
+/// Runs every branch of a group of resident-prefix requests in ragged suffix micro-batches
+/// bounded by `max_batch_suffix_tokens`, then replies to each request.
+fn run_group(engine: &mut ElephantEngine, group: Vec<Resolved>, max_batch_suffix_tokens: usize) {
+    let t_fwd = Instant::now();
+
     let mut all_branches: Vec<SuffixBranch> = Vec::new();
-    let mut req_slices: Vec<(usize, usize)> = Vec::with_capacity(active.len());
+    let mut req_slices: Vec<(usize, usize)> = Vec::with_capacity(group.len());
     let mut any_debug = false;
-
-    for ((prep, _), (pstate, _)) in active.iter().zip(resolved_prefixes.iter()) {
+    for r in &group {
         let start = all_branches.len();
-        any_debug |= prep.debug;
-        for (suf, r) in prep.suffixes.iter().zip(prep.rendered.iter()) {
+        any_debug |= r.prep.debug;
+        for (suf, rq) in r.prep.suffixes.iter().zip(r.prep.rendered.iter()) {
             all_branches.push(SuffixBranch {
-                prefix: pstate.clone(),
+                prefix: r.prefix.clone(),
                 suffix_ids: suf.clone(),
-                n_slots: r.n_slots,
+                n_slots: rq.n_slots,
             });
         }
         req_slices.push((start, all_branches.len()));
     }
 
-    // Execute packed ragged suffix chunks
     let mut all_logits: Vec<Vec<f64>> = Vec::with_capacity(all_branches.len());
     let mut all_hidden: Option<Vec<Vec<f32>>> = if any_debug {
         Some(Vec::with_capacity(all_branches.len()))
@@ -202,7 +240,6 @@ fn run_coalesced_batch(
     };
 
     let mut cursor = 0usize;
-    let mut batch_err: Option<anyhow::Error> = None;
     while cursor < all_branches.len() {
         let mut end = cursor;
         let mut tok_sum = 0usize;
@@ -223,31 +260,20 @@ fn run_coalesced_batch(
             }
             Err(e) => {
                 error!("suffix batch forward failed: {e:#}");
-                batch_err = Some(e);
-                break;
+                let msg = format!("{e:#}");
+                for r in group {
+                    let _ = r.reply.send(Err(anyhow!("{msg}")));
+                }
+                return;
             }
         }
         cursor = end;
     }
-
     let forward_s = t_fwd.elapsed().as_secs_f64();
-
-    if let Some(err) = batch_err {
-        let msg = format!("{err:#}");
-        for (_, reply) in active {
-            let _ = reply.send(Err(anyhow!("{msg}")));
-        }
-        return;
-    }
-
-    // 4. Assemble and dispatch each request's typed SystemOneResponse
-    for (((prep, reply), (_, cache_hit)), (s, e)) in active
-        .into_iter()
-        .zip(resolved_prefixes.into_iter())
-        .zip(req_slices.into_iter())
-    {
+    for (r, (s, e)) in group.into_iter().zip(req_slices) {
         let h_slice = all_hidden.as_deref().map(|v| &v[s..e]);
-        let res = engine.assemble_response(&prep, &all_logits[s..e], h_slice, cache_hit, forward_s);
-        let _ = reply.send(res);
+        let res =
+            engine.assemble_response(&r.prep, &all_logits[s..e], h_slice, r.cache_hit, forward_s);
+        let _ = r.reply.send(res);
     }
 }

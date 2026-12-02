@@ -82,6 +82,11 @@ impl PrefixCache {
         }
     }
 
+    /// Whether `key` is cached, without touching hit/miss stats or LRU order.
+    pub fn contains(&self, key: &[u8; 32]) -> bool {
+        self.entries.contains_key(key)
+    }
+
     pub fn insert(&mut self, key: [u8; 32], state: Arc<PrefixState>) {
         if self.max_bytes == 0 || state.vram_bytes > self.max_bytes {
             return;

@@ -89,6 +89,14 @@ struct CommonEngineArgs {
     /// Allow reading local image paths outside --media-root
     #[arg(long)]
     allow_local_paths: bool,
+
+    /// Allow fetching http(s) image URLs. Only public addresses are contacted, redirects included.
+    #[arg(long, env = "TUSK_ALLOW_REMOTE_MEDIA")]
+    allow_remote_media: bool,
+
+    /// Maximum encoded size of one image in bytes (URL downloads and base64 data)
+    #[arg(long, env = "TUSK_MAX_IMAGE_BYTES", default_value_t = 32 * 1024 * 1024)]
+    max_image_bytes: usize,
 }
 
 impl CommonEngineArgs {
@@ -111,6 +119,8 @@ impl CommonEngineArgs {
             prefix_cache_mb: self.prefix_cache_mb,
             media_root: self.media_root.clone(),
             allow_local_paths: self.allow_local_paths,
+            allow_remote_media: self.allow_remote_media,
+            max_image_bytes: self.max_image_bytes,
         }
     }
 }
@@ -221,13 +231,15 @@ fn init_tracing() {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
+        .with_writer(std::io::stderr)
         .with_target(false)
         .compact()
         .init();
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+// Not `#[tokio::main]`: only `serve` needs an async runtime, and the other commands call
+// `reqwest::blocking` (HTTP image URLs), which panics when run inside one.
+fn main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
 
@@ -275,11 +287,14 @@ async fn main() -> Result<()> {
             let addr: SocketAddr = format!("{host}:{port}")
                 .parse()
                 .with_context(|| format!("invalid bind address {host}:{port}"))?;
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("failed to bind {addr}"))?;
-            info!("tusk listening on http://{addr} (/v1/systemone, /v1/models, /health)");
-            axum::serve(listener, app).await?;
+            tokio::runtime::Runtime::new()?.block_on(async {
+                let listener = tokio::net::TcpListener::bind(addr)
+                    .await
+                    .with_context(|| format!("failed to bind {addr}"))?;
+                info!("tusk listening on http://{addr} (/v1/systemone, /v1/models, /health)");
+                axum::serve(listener, app).await?;
+                anyhow::Ok(())
+            })?;
         }
 
         Command::Ask {

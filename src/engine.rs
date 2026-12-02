@@ -4,8 +4,8 @@ use crate::cuda::{
     CublasContext, CudaStream, DeviceBuffer, GpuInfo, PinnedBuffer, cuda_check, ffi, init_device,
 };
 use crate::media::{
-    PreprocessedImage, VisionBatchMeta, build_vision_batch_meta, compute_prefix_mrope_positions,
-    load_image_bytes, preprocess_image_bytes,
+    MediaPolicy, PreprocessedImage, VisionBatchMeta, build_vision_batch_meta,
+    compute_prefix_mrope_positions, load_image_bytes, preprocess_image_bytes,
 };
 use crate::prompt::{
     ElephantTokenizer, NONE_DESCRIPTION, NONE_OPTION, PROMPT_VERSION, RenderedQuestion,
@@ -41,6 +41,8 @@ pub struct EngineConfig {
     pub prefix_cache_mb: Option<usize>,
     pub media_root: Option<PathBuf>,
     pub allow_local_paths: bool,
+    pub allow_remote_media: bool,
+    pub max_image_bytes: usize,
 }
 
 #[allow(dead_code)]
@@ -148,6 +150,29 @@ impl ScratchBuffers {
         if t_pad <= self.cap_tokens {
             return Ok(());
         }
+        // Buffers are inconsistent until growth completes. If it fails (out of VRAM), release
+        // the token-sized buffers instead of keeping a partial, oversized set: scratch never
+        // shrinks otherwise, so one too-large request would starve every later one.
+        self.cap_tokens = 0;
+        if let Err(e) = self.grow(t_pad, cfg, quant) {
+            self.release_token_buffers();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn release_token_buffers(&mut self) {
+        self.hidden = DeviceBuffer::empty();
+        self.normed = DeviceBuffer::empty();
+        self.act_q = DeviceBuffer::empty();
+        self.act_scales = DeviceBuffer::empty();
+        self.mixer_out = DeviceBuffer::empty();
+        self.work_arena = DeviceBuffer::empty();
+        self.token_ids_gpu = DeviceBuffer::empty();
+        self.cap_tokens = 0;
+    }
+
+    fn grow(&mut self, t_pad: usize, cfg: &ModelConfig, quant: QuantMode) -> Result<()> {
         let h = cfg.text.hidden_size;
         let inter = cfg.text.intermediate_size;
         let kd = cfg.text.gdn_key_dim();
@@ -432,8 +457,7 @@ pub struct ElephantEngine {
     pub info: EngineInfo,
     pub max_branch_tokens: usize,
     pub max_request_tokens: usize,
-    pub media_root: Option<PathBuf>,
-    pub allow_local_paths: bool,
+    pub media: MediaPolicy,
 }
 
 impl ElephantEngine {
@@ -526,8 +550,13 @@ impl ElephantEngine {
             info,
             max_branch_tokens: ecfg.max_branch_tokens,
             max_request_tokens: ecfg.max_request_tokens,
-            media_root: ecfg.media_root,
-            allow_local_paths: ecfg.allow_local_paths,
+            media: MediaPolicy {
+                media_root: ecfg.media_root,
+                allow_local_paths: ecfg.allow_local_paths,
+                allow_remote: ecfg.allow_remote_media,
+                max_image_bytes: ecfg.max_image_bytes,
+                allow_private_addrs: false,
+            },
         })
     }
 
@@ -554,7 +583,7 @@ impl ElephantEngine {
         let mut image_token_counts = Vec::with_capacity(media_items.len());
         let t_media_start = Instant::now();
         for item in media_items {
-            let raw = load_image_bytes(item, self.media_root.as_deref(), self.allow_local_paths)?;
+            let raw = load_image_bytes(item, &self.media)?;
             let prep = preprocess_image_bytes(&raw, &self.cfg.image_processor)?;
             image_hashes.push(prep.content_hash);
             image_token_counts.push(prep.num_llm_tokens);
@@ -692,6 +721,34 @@ impl ElephantEngine {
         )
     }
 
+    /// Rough VRAM needed to prefill a `prefix_len`-token prefix: its KV/GDN state plus scratch.
+    fn prefill_mem_estimate(prefix_len: usize) -> usize {
+        96 * 1024 * 1024 + prefix_len * 130 * 1024
+    }
+
+    /// Whether a `prefix_len`-token prefix can be prefilled now, next to the prefix states the
+    /// caller already holds, and then followed by a suffix micro-batch of `suffix_tokens`.
+    /// A cached prefix needs no new memory. Clears the prefix cache if that makes room.
+    pub fn prefix_fits(&mut self, key: &[u8; 32], prefix_len: usize, suffix_tokens: usize) -> bool {
+        if self.prefix_cache.contains(key) {
+            return true;
+        }
+        // Scratch only grows; a suffix micro-batch longer than both the current capacity and
+        // this prefill grows it further (~100 KiB per token).
+        let scratch_tokens = self.scratch.cap_tokens.max(prefix_len);
+        let need = Self::prefill_mem_estimate(prefix_len)
+            + suffix_tokens.saturating_sub(scratch_tokens) * 100 * 1024;
+        let free = || crate::cuda::mem_info().map(|(f, _)| f).unwrap_or(0);
+        if free() >= need {
+            return true;
+        }
+        if self.prefix_cache.stats().used_bytes > 0 {
+            self.prefix_cache.clear();
+            return free() >= need;
+        }
+        false
+    }
+
     pub fn get_or_prefill_prefix(
         &mut self,
         prep: &PreparedRequest,
@@ -712,8 +769,7 @@ impl ElephantEngine {
         };
 
         // If free VRAM is tight for this cold prefill, evict cached prefixes first so we never OOM.
-        let p_len = prep.prefix_ids.len();
-        let est_need = 96 * 1024 * 1024 + p_len * 130 * 1024;
+        let est_need = Self::prefill_mem_estimate(prep.prefix_ids.len());
         if let Ok((free_now, _)) = crate::cuda::mem_info() {
             if free_now < est_need && self.prefix_cache.stats().used_bytes > 0 {
                 self.prefix_cache.clear();

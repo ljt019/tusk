@@ -181,7 +181,7 @@ def ensure_qev(model: str) -> Path:
         return Path(os.environ["QEV_SRC"]).resolve()
 
     if Path(model).is_dir():
-        patch = Path(model) / "serve.patch"
+        patch = Path(model).resolve() / "serve.patch"
     else:
         from huggingface_hub import hf_hub_download
 

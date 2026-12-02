@@ -26,6 +26,15 @@ The default build is a fatbin for `sm_86`, `sm_89`, and `sm_120`. For a faster s
 TUSK_CUDA_ARCHS=86 cargo build --release
 ```
 
+### Image inputs
+
+Images can be sent as base64 (`data`) or a `data:` URI. Limits:
+
+- **Size:** at most 32 MiB per image (`--max-image-bytes` / `TUSK_MAX_IMAGE_BYTES`).
+- **Dimensions:** at most 8192 pixels on each side.
+
+Remote `http(s)` image URLs are **off by default**. Enable them with `--allow-remote-media` (or `TUSK_ALLOW_REMOTE_MEDIA=true`). Even then, tusk only connects to public addresses. It refuses loopback, private-network, link-local and cloud-metadata addresses, checks every redirect the same way, and ignores proxy settings.
+
 ## Testing and verification
 
 ```bash
@@ -61,6 +70,7 @@ services:
       - TUSK_MODEL=baselabs/elephant-1
       - TUSK_QUANT=auto   
       - TUSK_PREFIX_CACHE_MB=8192
+      # - TUSK_ALLOW_REMOTE_MEDIA=true  # accept http(s) image URLs (see "Image inputs")
       - RUST_LOG=info
     deploy:
       resources:
