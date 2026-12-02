@@ -1,0 +1,14 @@
+.git
+target
+result
+result-*
+*.profraw
+*.cubin
+*.ptx
+.DS_Store
+__pycache__
+*.pyc
+.venv
+runs
+parity_*.json
+oracle*.json

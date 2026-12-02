@@ -1,2 +1,72 @@
-# tusk
-Small engine for Elephant-1 SystemOne model
+# Tusk
+
+Inference engine built for a single model: **`baselabs/elephant-1`**.
+
+## Supported hardware
+
+| GPU | Quantization | Resident VRAM |
+|---|---|---|
+| RTX 3060 (12 GB) | INT8 | 7.31 GiB |
+| RTX 6000 Ada (48 GB) | FP8 | ~9.21 GiB |
+| RTX PRO 6000 Blackwell (96 GB) | FP8 | TBD |
+
+No other platforms are supported yet. Strix Halo support is planned.
+
+## Quick start
+
+```bash
+nix develop
+cargo build --release
+./target/release/tusk serve --host 0.0.0.0 --port 8000
+```
+
+The default build is a fatbin for `sm_86`, `sm_89`, and `sm_120`. For a faster single-arch build:
+
+```bash
+TUSK_CUDA_ARCHS=86 cargo build --release
+```
+
+## Testing and verification
+
+```bash
+cargo test                      # 16 unit + CUDA GPU kernel tests
+./target/release/tusk verify    # end-to-end cache/batch/slot/vision verification
+./target/release/tusk bench     # cold prefill, warm cache scaling, multimodal bench
+```
+
+To check parity against the PyTorch reference:
+
+```bash
+uv run scripts/ref_oracle.py --model baselabs/elephant-1 --quantize fp8 --out oracle_fp8.json
+
+tusk verify --oracle oracle_fp8.json
+```
+
+## Docker deployment
+
+Example `compose.yml` for an RTX 6000 Ada:
+
+```yaml
+services:
+  elephant-tusk:
+    build:
+      context: .
+      args:
+        TUSK_CUDA_ARCHS: "89;120"
+    ports:
+      - "8000:8000"
+    volumes:
+      - /path/to/hf-cache:/root/.cache/huggingface:ro
+    environment:
+      - TUSK_MODEL=baselabs/elephant-1
+      - TUSK_QUANT=auto   
+      - TUSK_PREFIX_CACHE_MB=8192
+      - RUST_LOG=info
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["<your-gpu-uuid>"]
+              capabilities: [gpu]
+```
