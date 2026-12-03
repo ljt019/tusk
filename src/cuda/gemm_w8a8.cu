@@ -324,6 +324,24 @@ constexpr int kFp8Sm89[5][8] = {
     {15, 12, 11, 14, 14, 14, 14, 14},
     {15, 15, 10, 13, 5, 3, 2, 3},
 };
+// Per-device tuning (`tusk tune-gemm`) installs its measured choices here; kUnset falls back to
+// the built-in tables. Indices: [fp8][shape][bucket].
+constexpr int kUnset = -2;
+int g_tuned[2][5][8] = {
+    {{kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset},
+     {kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset},
+     {kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset},
+     {kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset},
+     {kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset}},
+    {{kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset},
+     {kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset},
+     {kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset},
+     {kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset},
+     {kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset}},
+};
+// The M each bucket was measured at (what tuning measures too).
+constexpr int kBucketM[8] = {16, 63, 128, 256, 629, 1024, 2105, 4096};
+
 constexpr int kFp8Default[8] = {15, 15, 10, 17, 14, 14, 14, 14};
 
 int choose_config(int sm, bool fp8, int M, int N, int K) {
@@ -333,6 +351,7 @@ int choose_config(int sm, bool fp8, int M, int N, int K) {
     for (int i = 0; i < 5; ++i) {
         if (kShapes[i][0] == N && kShapes[i][1] == K) shape = i;
     }
+    if (shape >= 0 && g_tuned[fp8 ? 1 : 0][shape][bucket] != kUnset) return g_tuned[fp8 ? 1 : 0][shape][bucket];
     if (fp8) return shape < 0 ? kFp8Default[bucket] : kFp8Sm89[shape][bucket];
     if (shape < 0) return kCublas;
     return sm >= 89 ? kInt8Sm89[shape][bucket] : kInt8Sm86[shape][bucket];
@@ -385,5 +404,26 @@ cudaError_t tusk_gemm_w8a8_fused_config(
 }
 
 int tusk_gemm_w8a8_num_configs() { return kNumConfigs; }
+
+// Tuning interface: the shapes and buckets the selection table covers, and a setter for one cell
+// (config index, or -1 for cuBLASLt; INT8 only). Returns cudaErrorInvalidValue when out of range.
+int tusk_gemm_w8a8_num_shapes() { return 5; }
+int tusk_gemm_w8a8_num_buckets() { return 8; }
+void tusk_gemm_w8a8_shape(int i, int* n, int* k) {
+    *n = kShapes[i][0];
+    *k = kShapes[i][1];
+}
+int tusk_gemm_w8a8_bucket_m(int b) { return kBucketM[b]; }
+cudaError_t tusk_gemm_w8a8_set_tuned(int fp8, int shape, int bucket, int config) {
+    if (shape < 0 || shape >= 5 || bucket < 0 || bucket >= 8) return cudaErrorInvalidValue;
+    if (config < kCublas || config >= kNumConfigs || (fp8 && config == kCublas)) return cudaErrorInvalidValue;
+    g_tuned[fp8 ? 1 : 0][shape][bucket] = config;
+    return cudaSuccess;
+}
+
+// The configuration `tusk_gemm_w8a8_fused` would pick, or -1 when the call goes to cuBLASLt.
+int tusk_gemm_w8a8_choose(int sm, int fp8, int M, int N, int K) {
+    return choose_config(sm, fp8 != 0, M, N, K);
+}
 
 }  // extern "C"

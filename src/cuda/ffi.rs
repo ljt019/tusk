@@ -128,6 +128,25 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> CudaError;
     pub fn tusk_gemm_w8a8_num_configs() -> c_int;
+    pub fn tusk_gemm_w8a8_num_shapes() -> c_int;
+    pub fn tusk_gemm_w8a8_num_buckets() -> c_int;
+    pub fn tusk_gemm_w8a8_shape(i: c_int, n: *mut c_int, k: *mut c_int);
+    pub fn tusk_gemm_w8a8_bucket_m(b: c_int) -> c_int;
+    /// Installs one tuned selection cell (config, or -1 = cuBLASLt for INT8).
+    pub fn tusk_gemm_w8a8_set_tuned(
+        fp8: c_int,
+        shape: c_int,
+        bucket: c_int,
+        config: c_int,
+    ) -> CudaError;
+    pub fn tusk_device_identity(
+        device: c_int,
+        name: *mut std::ffi::c_char,
+        len: c_int,
+        driver_version: *mut c_int,
+    ) -> CudaError;
+    /// The fused configuration a W8A8 call would use, or -1 when it goes to cuBLASLt.
+    pub fn tusk_gemm_w8a8_choose(sm: c_int, fp8: c_int, m: c_int, n: c_int, k: c_int) -> c_int;
     /// `out[m, n] = bf16(acc[m, n] * sx[m] * sw[n])`: the INT8 GEMM's separate rescale pass.
     pub fn tusk_dequant_i32_to_bf16(
         acc: *const i32,

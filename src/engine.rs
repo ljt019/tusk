@@ -28,13 +28,13 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub model_spec: String,
     pub device_id: i32,
-    pub quant_override: Option<QuantMode>,
+    pub quant: QuantMode,
     pub cpu_embed_override: Option<bool>,
     pub load_vision: bool,
     pub max_branch_tokens: usize,
@@ -592,6 +592,15 @@ impl ElephantEngine {
         let gpu = init_device(ecfg.device_id)?;
         let stream = CudaStream::new()?;
         let cublas = CublasContext::new(ecfg.device_id)?;
+        if ecfg.quant != QuantMode::Bf16 {
+            match crate::gemm_tune::load_and_apply(&gpu) {
+                Ok(Some(path)) => info!("W8A8 GEMM: tuned table {}", path.display()),
+                Ok(None) => info!(
+                    "W8A8 GEMM: built-in table (run `tusk tune-gemm` to tune it for this GPU)"
+                ),
+                Err(e) => warn!("W8A8 GEMM: ignoring tuning table: {e:#}"),
+            }
+        }
 
         let tokenizer = ElephantTokenizer::from_dir(
             &cfg.model_dir,
@@ -607,7 +616,7 @@ impl ElephantEngine {
             &gpu,
             &tokenizer.slot_ids,
             &LoadOptions {
-                quant_override: ecfg.quant_override,
+                quant: ecfg.quant,
                 cpu_embed_override: ecfg.cpu_embed_override,
                 load_vision: ecfg.load_vision,
             },

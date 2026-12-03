@@ -2077,17 +2077,12 @@ mod gpu_tests {
             ("mlp.down", 4096, 12288),
         ];
         println!(
-            "sm_{} | TFLOPS (time in us); FP8 path: {}",
-            gpu.sm_code(),
-            if cublas.fp8_outer_vec_supported {
-                "outer-vec"
-            } else {
-                "scalar->fp32 fallback"
-            }
+            "sm_{} | TFLOPS (time in us) [path: fused config, or lt = cuBLASLt + rescale]",
+            gpu.sm_code()
         );
         println!(
-            "{:>12} {:>6} {:>18} {:>18} {:>18} {:>16}",
-            "linear", "M", "int8", "fp8", "bf16", "int8 rescale us"
+            "{:>12} {:>6} {:>26} {:>26} {:>18}",
+            "linear", "M", "int8", "fp8", "bf16"
         );
         for &(name, n, k) in &shapes {
             let w = DeviceBuffer::from_slice(&f32_to_bf16_vec(&det_vec(n * k, 1, 0.05))).unwrap();
@@ -2192,26 +2187,29 @@ mod gpu_tests {
                         stream.raw(),
                     )
                 });
-                // The separate rescale pass alone (int32 accumulators -> bf16), included in int8 above.
-                let acc = DeviceBuffer::alloc(m * n * 4).unwrap();
-                let t_rescale = time(&|| unsafe {
-                    ffi::tusk_dequant_i32_to_bf16(
-                        acc.as_ptr() as *const i32,
-                        sx.as_ptr() as *const f32,
-                        sw.as_ptr() as *const f32,
-                        y.as_mut_ptr(),
-                        m as i32,
-                        n as i32,
-                        stream.raw(),
-                    )
-                });
+                let path = |fp8: bool| {
+                    let c = unsafe {
+                        ffi::tusk_gemm_w8a8_choose(
+                            gpu.sm_code(),
+                            i32::from(fp8),
+                            m as i32,
+                            n as i32,
+                            k as i32,
+                        )
+                    };
+                    if c < 0 {
+                        "lt".to_string()
+                    } else {
+                        format!("cfg {c}")
+                    }
+                };
                 println!(
-                    "{name:>12} {m:>6} {:>18} {:>18} {:>18} {:>8.0} ({:>3.0}%)",
+                    "{name:>12} {m:>6} {:>18} {:>7} {:>18} {:>7} {:>18}",
                     cell(t_i8),
+                    path(false),
                     t_f8.map_or("n/a".to_string(), cell),
-                    cell(t_bf),
-                    t_rescale * 1e6,
-                    t_rescale / t_i8 * 100.0
+                    if fp8 { path(true) } else { String::new() },
+                    cell(t_bf)
                 );
             }
         }

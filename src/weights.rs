@@ -408,7 +408,7 @@ impl SafetensorsStore {
 }
 
 pub struct LoadOptions {
-    pub quant_override: Option<QuantMode>,
+    pub quant: QuantMode,
     pub cpu_embed_override: Option<bool>,
     pub load_vision: bool,
 }
@@ -422,13 +422,7 @@ impl ModelWeights {
         stream: &CudaStream,
     ) -> Result<Self> {
         let store = SafetensorsStore::open(&cfg.model_dir)?;
-        let quant_mode = opts.quant_override.unwrap_or_else(|| {
-            if gpu.supports_native_fp8() {
-                QuantMode::Fp8
-            } else {
-                QuantMode::Int8
-            }
-        });
+        let quant_mode = opts.quant;
         if quant_mode == QuantMode::Fp8 && !gpu.supports_native_fp8() {
             bail!(
                 "FP8 W8A8 requires sm_89+ (Ada/Blackwell), but device {} is sm_{}",
@@ -457,6 +451,27 @@ impl ModelWeights {
         } else {
             "model"
         };
+
+        if quant_mode == QuantMode::Bf16 {
+            // Check up front rather than failing with an OOM halfway through the upload.
+            let layer_prefix = format!("{lm_prefix}.layers.");
+            let layer_bytes: usize = store
+                .index
+                .iter()
+                .filter(|(name, _)| name.starts_with(&layer_prefix))
+                .map(|(_, (_, _, len, _))| len)
+                .sum();
+            let headroom = 1usize << 30; // activations, caches and workspaces
+            if layer_bytes + headroom > gpu.free_bytes {
+                bail!(
+                    "--quant bf16 needs about {:.1} GiB of VRAM for the decoder layers alone, but \
+                     device {} has {:.1} GiB free; use --quant int8 (or fp8 on sm_89+)",
+                    (layer_bytes + headroom) as f64 / (1u64 << 30) as f64,
+                    gpu.device_id,
+                    gpu.free_bytes as f64 / (1u64 << 30) as f64
+                );
+            }
+        }
 
         let mut resident = 0usize;
         let mut staging = DeviceBuffer::alloc(0)?;

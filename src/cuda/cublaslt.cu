@@ -547,6 +547,17 @@ int tusk_cublas_fp8_outer_vec_supported(const TuskCublasCtx* ctx) {
     return ctx ? ctx->fp8_outer_vec_ok : 0;
 }
 
+// Identity of a device for keying per-device tuning: name (NUL-terminated, truncated to `len`) and
+// the driver's CUDA version (e.g. 12090).
+cudaError_t tusk_device_identity(int device, char* name, int len, int* driver_version) {
+    cudaDeviceProp prop;
+    cudaError_t e = cudaGetDeviceProperties(&prop, device);
+    if (e != cudaSuccess) return e;
+    std::strncpy(name, prop.name, static_cast<size_t>(len) - 1);
+    name[len - 1] = '\0';
+    return cudaDriverGetVersion(driver_version);
+}
+
 void tusk_cublas_set_force_cublaslt(TuskCublasCtx* ctx, int force) {
     if (ctx) ctx->force_cublaslt = force;
 }

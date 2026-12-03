@@ -2,6 +2,7 @@ mod cache;
 mod config;
 mod cuda;
 mod engine;
+mod gemm_tune;
 mod media;
 mod metrics;
 mod prompt;
@@ -28,19 +29,17 @@ use weights::QuantMode;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum QuantArg {
-    Auto,
     Fp8,
     Int8,
     Bf16,
 }
 
 impl QuantArg {
-    fn to_override(self) -> Option<QuantMode> {
+    fn to_mode(self) -> QuantMode {
         match self {
-            QuantArg::Auto => None,
-            QuantArg::Fp8 => Some(QuantMode::Fp8),
-            QuantArg::Int8 => Some(QuantMode::Int8),
-            QuantArg::Bf16 => Some(QuantMode::Bf16),
+            QuantArg::Fp8 => QuantMode::Fp8,
+            QuantArg::Int8 => QuantMode::Int8,
+            QuantArg::Bf16 => QuantMode::Bf16,
         }
     }
 }
@@ -55,8 +54,9 @@ struct CommonEngineArgs {
     #[arg(long, env = "TUSK_DEVICE", default_value_t = 0)]
     device: i32,
 
-    /// Decoder linear quantization: auto (fp8 on sm_89+, int8 on sm_86), fp8, int8, or bf16
-    #[arg(long, value_enum, env = "TUSK_QUANT", default_value_t = QuantArg::Auto)]
+    /// Decoder linear quantization: int8 (W8A8 with Hadamard rotation; most accurate quantized
+    /// mode), fp8 (sm_89+ only), or bf16 (unquantized; needs a ~16 GiB GPU)
+    #[arg(long, value_enum, env = "TUSK_QUANT", default_value_t = QuantArg::Int8)]
     quant: QuantArg,
 
     /// Force embed_tokens to stay CPU-mmap'd (saves ~1.9 GiB VRAM, automatic on <=14 GiB free)
@@ -137,7 +137,7 @@ impl CommonEngineArgs {
         EngineConfig {
             model_spec: self.model.clone(),
             device_id: self.device,
-            quant_override: self.quant.to_override(),
+            quant: self.quant.to_mode(),
             cpu_embed_override,
             load_vision: !self.no_vision,
             max_branch_tokens: self.max_branch_tokens,
@@ -251,6 +251,18 @@ enum Command {
         /// Maximum allowed absolute probability error against oracle
         #[arg(long, default_value_t = 0.03)]
         max_prob_tol: f64,
+    },
+
+    /// Time every W8A8 GEMM variant on this GPU and cache the fastest choices (about 30 s);
+    /// `serve`, `ask`, `bench` and `verify` use the cached table automatically
+    TuneGemm {
+        /// CUDA device index
+        #[arg(long, env = "TUSK_DEVICE", default_value_t = 0)]
+        device: i32,
+
+        /// Write the table here instead of the per-device cache path
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -370,6 +382,19 @@ fn main() -> Result<()> {
         } => {
             let mut engine = ElephantEngine::load(eargs.to_engine_config())?;
             verify::run_verify(&mut engine, oracle.as_deref(), max_logit_tol, max_prob_tol)?;
+        }
+
+        Command::TuneGemm { device, out } => {
+            let gpu = cuda::init_device(device)?;
+            let id = gemm_tune::device_id(&gpu)?;
+            info!(
+                "tuning W8A8 GEMMs on {} (sm_{}, driver {})",
+                id.name, id.sm, id.driver
+            );
+            let table = gemm_tune::tune(&gpu, &mut |line| info!("{line}"))?;
+            let path = out.unwrap_or_else(|| gemm_tune::cache_path(&id));
+            gemm_tune::save(&table, &path)?;
+            println!("{}", path.display());
         }
     }
 

@@ -7,10 +7,18 @@ Inference engine built for a single model: **`baselabs/elephant-1`**.
 | GPU | Quantization | Resident VRAM |
 |---|---|---|
 | RTX 3060 (12 GB) | INT8 | 7.31 GiB |
-| RTX 6000 Ada (48 GB) | FP8 | ~9.21 GiB |
-| RTX PRO 6000 Blackwell (96 GB) | FP8 | TBD |
+| RTX 6000 Ada (48 GB) | INT8 or FP8 | ~9.21 GiB |
+| RTX PRO 6000 Blackwell (96 GB) | INT8 or FP8 | TBD |
 
 No other platforms are supported yet. Strix Halo support is planned.
+
+### GEMM tuning
+
+`tusk tune-gemm` times every INT8/FP8 GEMM variant on your GPU (about 30 s) and caches the fastest
+choice per shape in `~/.cache/tusk/` (or `$XDG_CACHE_HOME/tusk/`), keyed by GPU model and driver.
+All variants give bit-identical results, so tuning only changes speed. The other commands use the
+cached table when one matches and the built-in table otherwise. Re-run it after a driver or tusk
+upgrade.
 
 ## Quick start
 
@@ -76,9 +84,10 @@ services:
       - "8000:8000"
     volumes:
       - /path/to/hf-cache:/root/.cache/huggingface:ro
+      - /path/to/tusk-cache:/root/.cache/tusk  # GEMM tuning table from `tusk tune-gemm`
     environment:
       - TUSK_MODEL=baselabs/elephant-1
-      - TUSK_QUANT=auto   
+      - TUSK_QUANT=int8
       - TUSK_PREFIX_CACHE_MB=8192
       # - TUSK_ALLOW_REMOTE_MEDIA=true  # accept http(s) image URLs (see "Image and video inputs")
       - RUST_LOG=info
@@ -89,4 +98,10 @@ services:
             - driver: nvidia
               device_ids: ["<your-gpu-uuid>"]
               capabilities: [gpu]
+```
+
+Tune the GEMMs once into the mounted cache before (or after) starting the service:
+
+```bash
+docker compose run --rm elephant-tusk tune-gemm
 ```
