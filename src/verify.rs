@@ -1690,6 +1690,162 @@ mod gpu_tests {
         }
     }
 
+    /// GEMM throughput at elephant-1's linear shapes: INT8 and FP8 W8A8 (each including its
+    /// dequant epilogue) and BF16, for prefill- and decode-sized M. Timing only; run with
+    /// `cargo test --release -- --ignored --nocapture bench_gemm_shapes`. FP8 needs sm_89+.
+    #[test]
+    #[ignore]
+    fn bench_gemm_shapes() {
+        let gpu = init_device(0).unwrap();
+        let stream = CudaStream::new().unwrap();
+        let cublas = CublasContext::new(0).unwrap();
+        let fp8 = gpu.sm_code() >= 89;
+        let time = |f: &dyn Fn() -> i32| {
+            for _ in 0..3 {
+                assert_eq!(f(), 0);
+            }
+            stream.synchronize().unwrap();
+            let iters = 20;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            stream.synchronize().unwrap();
+            t0.elapsed().as_secs_f64() / iters as f64
+        };
+        let shapes = [
+            ("gdn.qkvz", 12288usize, 4096usize),
+            ("attn.qkv", 10240, 4096),
+            ("o/out_proj", 4096, 4096),
+            ("mlp.gate_up", 24576, 4096),
+            ("mlp.down", 4096, 12288),
+        ];
+        println!(
+            "sm_{} | TFLOPS (time in us); FP8 path: {}",
+            gpu.sm_code(),
+            if cublas.fp8_outer_vec_supported {
+                "outer-vec"
+            } else {
+                "scalar->fp32 fallback"
+            }
+        );
+        println!(
+            "{:>12} {:>6} {:>18} {:>18} {:>18}",
+            "linear", "M", "int8", "fp8", "bf16"
+        );
+        for &(name, n, k) in &shapes {
+            let w = DeviceBuffer::from_slice(&f32_to_bf16_vec(&det_vec(n * k, 1, 0.05))).unwrap();
+            let wq = DeviceBuffer::alloc(n * k).unwrap();
+            let sw = DeviceBuffer::alloc(n * 4).unwrap();
+            let wq8 = DeviceBuffer::alloc(n * k).unwrap();
+            let sw8 = DeviceBuffer::alloc(n * 4).unwrap();
+            unsafe {
+                ffi::tusk_hadamard_quantize_rows_int8(
+                    w.as_ptr(),
+                    wq.as_mut_ptr(),
+                    sw.as_mut_ptr() as *mut f32,
+                    n as i32,
+                    n as i32,
+                    k as i32,
+                    stream.raw(),
+                );
+                if fp8 {
+                    ffi::tusk_quantize_rows_fp8(
+                        w.as_ptr(),
+                        wq8.as_mut_ptr(),
+                        sw8.as_mut_ptr() as *mut f32,
+                        n as i32,
+                        k as i32,
+                        stream.raw(),
+                    );
+                }
+            }
+            for &m in &[63usize, 629, 2105] {
+                let x =
+                    DeviceBuffer::from_slice(&f32_to_bf16_vec(&det_vec(m * k, 2, 1.0))).unwrap();
+                let xq = DeviceBuffer::alloc(m * k).unwrap();
+                let sx = DeviceBuffer::alloc(m * 4).unwrap();
+                let xq8 = DeviceBuffer::alloc(m * k).unwrap();
+                let sx8 = DeviceBuffer::alloc(m * 4).unwrap();
+                let y = DeviceBuffer::alloc(m * n * 2).unwrap();
+                unsafe {
+                    ffi::tusk_hadamard_quantize_rows_int8(
+                        x.as_ptr(),
+                        xq.as_mut_ptr(),
+                        sx.as_mut_ptr() as *mut f32,
+                        m as i32,
+                        m as i32,
+                        k as i32,
+                        stream.raw(),
+                    );
+                    if fp8 {
+                        ffi::tusk_quantize_tokens_fp8(
+                            x.as_ptr(),
+                            xq8.as_mut_ptr(),
+                            sx8.as_mut_ptr() as *mut f32,
+                            m as i32,
+                            m as i32,
+                            k as i32,
+                            stream.raw(),
+                        );
+                    }
+                }
+                let flops = 2.0 * (m * n * k) as f64;
+                let cell = |t: f64| format!("{:>7.1} ({:>7.0})", flops / t / 1e12, t * 1e6);
+                let t_i8 = time(&|| unsafe {
+                    ffi::tusk_gemm_int8_w8a8(
+                        cublas.raw(),
+                        xq.as_ptr(),
+                        sx.as_ptr() as *const f32,
+                        wq.as_ptr(),
+                        sw.as_ptr() as *const f32,
+                        y.as_mut_ptr(),
+                        m as i32,
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                        stream.raw(),
+                    )
+                });
+                let t_f8 = fp8.then(|| {
+                    time(&|| unsafe {
+                        ffi::tusk_gemm_fp8_w8a8(
+                            cublas.raw(),
+                            xq8.as_ptr(),
+                            sx8.as_ptr() as *const f32,
+                            wq8.as_ptr(),
+                            sw8.as_ptr() as *const f32,
+                            y.as_mut_ptr(),
+                            m as i32,
+                            m as i32,
+                            n as i32,
+                            k as i32,
+                            stream.raw(),
+                        )
+                    })
+                });
+                let t_bf = time(&|| unsafe {
+                    ffi::tusk_gemm_bf16(
+                        cublas.raw(),
+                        x.as_ptr(),
+                        w.as_ptr(),
+                        y.as_mut_ptr(),
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                        stream.raw(),
+                    )
+                });
+                println!(
+                    "{name:>12} {m:>6} {:>18} {:>18} {:>18}",
+                    cell(t_i8),
+                    t_f8.map_or("n/a".to_string(), cell),
+                    cell(t_bf)
+                );
+            }
+        }
+    }
+
     /// The CPU twin of quant.cu's Hadamard rotation (same butterfly order, fp32): block-diagonal
     /// fast Walsh-Hadamard transform of one row, unnormalized.
     fn fwht_row(vals: &[bf16]) -> Vec<f32> {
