@@ -1,7 +1,10 @@
 #include "common.cuh"
 #include <cublasLt.h>
 #include <cublas_v2.h>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <new>
 #include <unordered_map>
 
@@ -59,6 +62,26 @@ struct CachedPlan {
     }
 };
 
+struct ShapeKey {
+    int kind;
+    int N;
+    int K;
+    bool operator==(const ShapeKey& o) const { return kind == o.kind && N == o.N && K == o.K; }
+};
+
+struct ShapeKeyHash {
+    size_t operator()(const ShapeKey& k) const {
+        return std::hash<uint64_t>()(((uint64_t)k.kind << 48) ^ ((uint64_t)k.N << 24) ^ (uint64_t)k.K);
+    }
+};
+
+// One cuBLASLt algorithm per FP8 GEMM shape, shared by every M (see select_shared_fp8_algo).
+struct SharedAlgo {
+    cublasLtMatmulAlgo_t algo{};
+    bool ok = false;
+    bool fast_accum = false;
+};
+
 struct TuskCublasCtx {
     int device_id = 0;
     cublasLtHandle_t lt = nullptr;
@@ -80,6 +103,7 @@ struct TuskCublasCtx {
     int sm_major = 0;
     int sm_minor = 0;
     std::unordered_map<PlanKey, CachedPlan, PlanKeyHash> plans;
+    std::unordered_map<ShapeKey, SharedAlgo, ShapeKeyHash> shared_algos;
 };
 
 static bool ensure_buf(void** ptr, size_t* cap, size_t needed) {
@@ -128,14 +152,8 @@ static bool select_deterministic_heuristic(
     return false;
 }
 
-static CachedPlan* get_or_build_plan(TuskCublasCtx* ctx, int kind, int M_eff, int N, int K) {
-    PlanKey key{kind, M_eff, N, K};
-    auto it = ctx->plans.find(key);
-    if (it != ctx->plans.end()) {
-        return &it->second;
-    }
-
-    CachedPlan plan;
+// Creates the matmul descriptor and A/B/C layouts for one (kind, M_eff, N, K); no algorithm yet.
+static bool build_plan_descs(TuskCublasCtx* ctx, int kind, int M_eff, int N, int K, CachedPlan& plan) {
     cublasOperation_t op_t = CUBLAS_OP_T;
     cublasOperation_t op_n = CUBLAS_OP_N;
     cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
@@ -187,27 +205,113 @@ static CachedPlan* get_or_build_plan(TuskCublasCtx* ctx, int kind, int M_eff, in
         if (cublasLtMatrixLayoutCreate(&plan.c_desc, CUDA_R_32F,     N, M_eff, N) != CUBLAS_STATUS_SUCCESS) goto fail;
     }
 
-    plan.has_algo = select_deterministic_heuristic(
-        ctx, plan.desc, plan.a_desc, plan.b_desc, plan.c_desc, &plan.algo
-    );
-    // On some cuBLASLt/driver versions for sm_89/sm_120 FP8, retry with FAST_ACCUM=1 if FAST_ACCUM=0 has no algo
-    if (!plan.has_algo && (kind == 2 || kind == 3)) {
-        int8_t fast_accum = 1;
-        if (cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM,
-                                           &fast_accum, sizeof(fast_accum)) == CUBLAS_STATUS_SUCCESS) {
-            plan.has_algo = select_deterministic_heuristic(
-                ctx, plan.desc, plan.a_desc, plan.b_desc, plan.c_desc, &plan.algo
-            );
-        }
-    }
-    {
-        auto [inserted, _] = ctx->plans.emplace(key, plan);
-        return &inserted->second;
-    }
+    return true;
 
 fail:
     plan.destroy();
-    return nullptr;
+    return false;
+}
+
+static bool gemm_debug() {
+    static const int on = [] {
+        const char* v = std::getenv("TUSK_GEMM_DEBUG");
+        return (v && *v && *v != '0') ? 1 : 0;
+    }();
+    return on != 0;
+}
+
+static void log_algo(const char* what, int kind, int M_eff, int N, int K, const cublasLtMatmulAlgo_t& algo,
+                     bool fast_accum) {
+    if (!gemm_debug()) return;
+    int id = -1, tile = -1, splitk = -1;
+    uint32_t red = 0;
+    size_t sz = 0;
+    cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_ID, &id, sizeof(id), &sz);
+    cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
+    cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
+    cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red), &sz);
+    std::fprintf(stderr, "[tusk gemm] %s kind=%d M_eff=%d N=%d K=%d algo_id=%d tile=%d splitk=%d reduction=%u fast_accum=%d\n",
+                 what, kind, M_eff, N, K, id, tile, splitk, red, fast_accum ? 1 : 0);
+}
+
+// Picks the algorithm for an FP8 plan. Batch invariance: one cuBLASLt algorithm per (kind, N, K), chosen at a
+// fixed reference M and reused for every M. Per-M heuristics pick different kernels (tile shape, split-K) for
+// different batch sizes, which changes each output element's summation order, so a token's result would
+// depend on what else was batched with it. FP8's coarse rounding then amplifies those last-bit differences.
+static bool select_shared_fp8_algo(TuskCublasCtx* ctx, int kind, int M_eff, int N, int K, CachedPlan& plan) {
+    constexpr int M_REF = 256;
+    ShapeKey skey{kind, N, K};
+    auto it = ctx->shared_algos.find(skey);
+    if (it == ctx->shared_algos.end()) {
+        SharedAlgo shared;
+        CachedPlan ref;
+        if (build_plan_descs(ctx, kind, M_REF, N, K, ref)) {
+            shared.ok = select_deterministic_heuristic(ctx, ref.desc, ref.a_desc, ref.b_desc, ref.c_desc,
+                                                       &shared.algo);
+            // Some cuBLASLt/driver versions for sm_89/sm_120 FP8 only offer FAST_ACCUM=1 algorithms
+            if (!shared.ok) {
+                int8_t fast_accum = 1;
+                if (cublasLtMatmulDescSetAttribute(ref.desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum,
+                                                   sizeof(fast_accum)) == CUBLAS_STATUS_SUCCESS) {
+                    shared.ok = select_deterministic_heuristic(ctx, ref.desc, ref.a_desc, ref.b_desc, ref.c_desc,
+                                                               &shared.algo);
+                    shared.fast_accum = shared.ok;
+                }
+            }
+            ref.destroy();
+        }
+        if (shared.ok) log_algo("shared", kind, M_REF, N, K, shared.algo, shared.fast_accum);
+        it = ctx->shared_algos.emplace(skey, shared).first;
+    }
+    const SharedAlgo& shared = it->second;
+    if (!shared.ok) return false;
+
+    if (shared.fast_accum) {
+        int8_t fast_accum = 1;
+        if (cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum,
+                                           sizeof(fast_accum)) != CUBLAS_STATUS_SUCCESS) {
+            return false;
+        }
+    }
+    cublasLtMatmulHeuristicResult_t check{};
+    cublasStatus_t st = cublasLtMatmulAlgoCheck(ctx->lt, plan.desc, plan.a_desc, plan.b_desc, plan.c_desc,
+                                                plan.c_desc, &shared.algo, &check);
+    if (st == CUBLAS_STATUS_SUCCESS && check.workspaceSize <= ctx->workspace_bytes) {
+        plan.algo = shared.algo;
+        return true;
+    }
+    // The shared algorithm cannot run this M: fall back to a per-M choice. Correct, but this shape is no
+    // longer batch-invariant, so say so.
+    std::fprintf(stderr,
+                 "[tusk gemm] warning: shared FP8 algorithm rejected for M_eff=%d N=%d K=%d (status %d); "
+                 "using a per-M algorithm, results for this shape may vary with batch size\n",
+                 M_eff, N, K, static_cast<int>(st));
+    bool ok = select_deterministic_heuristic(ctx, plan.desc, plan.a_desc, plan.b_desc, plan.c_desc, &plan.algo);
+    if (ok) log_algo("per-M fallback", kind, M_eff, N, K, plan.algo, shared.fast_accum);
+    return ok;
+}
+
+static CachedPlan* get_or_build_plan(TuskCublasCtx* ctx, int kind, int M_eff, int N, int K) {
+    PlanKey key{kind, M_eff, N, K};
+    auto it = ctx->plans.find(key);
+    if (it != ctx->plans.end()) {
+        return &it->second;
+    }
+
+    CachedPlan plan;
+    if (!build_plan_descs(ctx, kind, M_eff, N, K, plan)) {
+        return nullptr;
+    }
+    if (kind == 2 || kind == 3) {
+        plan.has_algo = select_shared_fp8_algo(ctx, kind, M_eff, N, K, plan);
+    } else {
+        // INT8 accumulates exactly in int32, so any algorithm gives identical results for every M.
+        plan.has_algo = select_deterministic_heuristic(
+            ctx, plan.desc, plan.a_desc, plan.b_desc, plan.c_desc, &plan.algo
+        );
+    }
+    auto [inserted, _] = ctx->plans.emplace(key, plan);
+    return &inserted->second;
 }
 
 // Probe whether cuBLASLt supports OUTER_VEC_32F rowwise FP8 scaling on this GPU/driver

@@ -43,13 +43,16 @@ cargo test                      # 16 unit + CUDA GPU kernel tests
 ./target/release/tusk bench     # cold prefill, warm cache scaling, multimodal bench
 ```
 
-To check parity against the PyTorch reference:
+To check parity against the reference implementation (qev's text engine, unquantized, with the block-bidirectional attention the checkpoint was trained with):
 
 ```bash
-uv run scripts/ref_oracle.py --model baselabs/elephant-1 --quantize fp8 --out oracle_fp8.json
+uv run scripts/ref_oracle.py --out oracle.json                                   # CUDA, ~19 GiB VRAM
+CUDA_VISIBLE_DEVICES= uv run scripts/ref_oracle.py --device cpu --out oracle.json  # or CPU, ~20 GB RAM
 
-tusk verify --oracle oracle_fp8.json
+tusk verify --oracle oracle.json
 ```
+
+The oracle is text-only and unquantized. qev's multimodal engine, which is also its only FP8 path, uses a plain causal mask, so it is not a valid reference. tusk's quantized modes are checked against the unquantized truth within tolerance.
 
 ## Docker deployment
 

@@ -155,6 +155,13 @@ pub fn run_verify(
     max_prob_tol: f64,
 ) -> Result<()> {
     println!("=== tusk verify ===");
+    // Every check runs even after an earlier one fails, so the oracle table is always printed;
+    // the combined failures are reported at the end.
+    let mut failed: Vec<String> = Vec::new();
+    let mut fail = |msg: String| {
+        println!("  FAILED: {msg}");
+        failed.push(msg);
+    };
     println!(
         "Engine: sm_{} | quant={} | attention={} | cpu_embed={} | vision={} | resident={:.3} GiB",
         engine.info.sm_code,
@@ -178,7 +185,7 @@ pub fn run_verify(
         println!("  note: first call was already a cache hit");
     }
     if engine.prefix_cache.stats().max_bytes > 0 && !hit_warm {
-        bail!("expected second identical request to hit prefix cache, got miss");
+        fail("expected second identical request to hit prefix cache, got miss".to_string());
     }
     let logits_cold = extract_slot_logits_from_meta(&meta_cold);
     let logits_warm = extract_slot_logits_from_meta(&meta_warm);
@@ -211,7 +218,9 @@ pub fn run_verify(
         max_cache_diff
     );
     if max_cache_diff > 1e-6 {
-        bail!("prefix cache cold vs warm mismatch: {max_cache_diff}");
+        fail(format!(
+            "prefix cache cold vs warm mismatch: {max_cache_diff}"
+        ));
     }
 
     // 2. Ragged multi-branch batching vs single-branch equivalence
@@ -255,7 +264,9 @@ pub fn run_verify(
         max_batch_diff
     );
     if max_batch_diff > 5e-2 {
-        bail!("ragged multi-branch batching diverged from solo forward: {max_batch_diff}");
+        fail(format!(
+            "ragged multi-branch batching diverged from solo forward: {max_batch_diff}"
+        ));
     }
 
     // 3. Debiasing & two-letter slots (>26 options: A..Z + AA..AD)
@@ -330,7 +341,9 @@ pub fn run_verify(
         );
         let _ = mm_warm;
         if mm_diff > 1e-6 {
-            bail!("multimodal prefix cache cold vs warm mismatch: {mm_diff}");
+            fail(format!(
+                "multimodal prefix cache cold vs warm mismatch: {mm_diff}"
+            ));
         }
     } else {
         println!("\n[4/4] Multimodal skipped (--no-vision).");
@@ -432,10 +445,19 @@ pub fn run_verify(
             max_prob_tol
         );
         if failures > 0 {
-            bail!("{failures} oracle parity case(s) exceeded tolerance");
+            fail(format!(
+                "{failures} oracle parity case(s) exceeded tolerance"
+            ));
         }
     }
 
+    if !failed.is_empty() {
+        bail!(
+            "{} verify check(s) failed:\n  {}",
+            failed.len(),
+            failed.join("\n  ")
+        );
+    }
     println!("\nAll verify checks PASSED.");
     Ok(())
 }
@@ -1427,9 +1449,131 @@ mod gpu_tests {
         }
     }
 
+    /// W8A8 GEMM at elephant-1's MLP shape (K=4096, N=12288): runs all rows packed in one call, then
+    /// each branch alone, and returns per branch the max |packed - solo| over its outputs.
+    fn w8a8_packed_vs_solo(
+        fp8: bool,
+        stream: &CudaStream,
+        cublas: &CublasContext,
+        lens: &[usize],
+    ) -> Vec<f32> {
+        let k = 4096usize;
+        let n = 12288usize;
+        let total_t: usize = lens.iter().sum();
+        let (seed_w, seed_x) = if fp8 { (301, 302) } else { (101, 102) };
+        let w_bf16 = f32_to_bf16_vec(&det_vec(n * k, seed_w, 0.2));
+        let x_bf16 = f32_to_bf16_vec(&det_vec(total_t * k, seed_x, 1.0));
+        let d_w = DeviceBuffer::from_slice(&w_bf16).unwrap();
+        let d_wq = DeviceBuffer::alloc(n * k).unwrap();
+        let d_sw = DeviceBuffer::alloc(n * 4).unwrap();
+        unsafe {
+            let st = if fp8 {
+                ffi::tusk_quantize_rows_fp8(
+                    d_w.as_ptr(),
+                    d_wq.as_mut_ptr(),
+                    d_sw.as_mut_ptr() as *mut f32,
+                    n as i32,
+                    k as i32,
+                    stream.raw(),
+                )
+            } else {
+                ffi::tusk_quantize_rows_int8(
+                    d_w.as_ptr(),
+                    d_wq.as_mut_ptr(),
+                    d_sw.as_mut_ptr() as *mut f32,
+                    n as i32,
+                    k as i32,
+                    stream.raw(),
+                )
+            };
+            cuda_check(st, "quantize weights").unwrap();
+        }
+
+        // Quantizes `rows` tokens of x and multiplies them by W, returning bf16 [rows, n].
+        let run = |x: &[bf16], rows: usize| -> Vec<bf16> {
+            let d_x = DeviceBuffer::from_slice(x).unwrap();
+            let d_xq = DeviceBuffer::alloc(rows * k).unwrap();
+            let d_sx = DeviceBuffer::alloc(rows * 4).unwrap();
+            let d_y = DeviceBuffer::alloc(rows * n * 2).unwrap();
+            unsafe {
+                let st = if fp8 {
+                    ffi::tusk_quantize_tokens_fp8(
+                        d_x.as_ptr(),
+                        d_xq.as_mut_ptr(),
+                        d_sx.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        rows as i32,
+                        k as i32,
+                        stream.raw(),
+                    )
+                } else {
+                    ffi::tusk_quantize_tokens_int8(
+                        d_x.as_ptr(),
+                        d_xq.as_mut_ptr(),
+                        d_sx.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        rows as i32,
+                        k as i32,
+                        stream.raw(),
+                    )
+                };
+                cuda_check(st, "quantize tokens").unwrap();
+                let rc = if fp8 {
+                    ffi::tusk_gemm_fp8_w8a8(
+                        cublas.raw(),
+                        d_xq.as_ptr(),
+                        d_sx.as_ptr() as *const f32,
+                        d_wq.as_ptr(),
+                        d_sw.as_ptr() as *const f32,
+                        d_y.as_mut_ptr(),
+                        rows as i32,
+                        rows as i32,
+                        n as i32,
+                        k as i32,
+                        stream.raw(),
+                    )
+                } else {
+                    ffi::tusk_gemm_int8_w8a8(
+                        cublas.raw(),
+                        d_xq.as_ptr(),
+                        d_sx.as_ptr() as *const f32,
+                        d_wq.as_ptr(),
+                        d_sw.as_ptr() as *const f32,
+                        d_y.as_mut_ptr(),
+                        rows as i32,
+                        rows as i32,
+                        n as i32,
+                        k as i32,
+                        stream.raw(),
+                    )
+                };
+                assert_eq!(rc, 0, "W8A8 GEMM failed (fp8={fp8})");
+            }
+            stream.synchronize().unwrap();
+            let mut y = vec![bf16::ZERO; rows * n];
+            d_y.copy_to_host(&mut y).unwrap();
+            y
+        };
+
+        let packed = run(&x_bf16, total_t);
+        let mut off = 0usize;
+        let mut diffs = Vec::with_capacity(lens.len());
+        for &blen in lens {
+            let solo = run(&x_bf16[off * k..(off + blen) * k], blen);
+            let max_d = solo
+                .iter()
+                .zip(&packed[off * n..(off + blen) * n])
+                .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+                .fold(0.0_f32, f32::max);
+            diffs.push(max_d);
+            off += blen;
+        }
+        diffs
+    }
+
     #[test]
     fn test_gpu_packed3_vs_solo1_isolation() {
-        let _ = init_device(0).unwrap();
+        let gpu = init_device(0).unwrap();
         let stream = CudaStream::new().unwrap();
         let cublas = CublasContext::new(0).unwrap();
 
@@ -1437,117 +1581,35 @@ mod gpu_tests {
         let total_t: usize = lens.iter().sum(); // 228
         let p_len = 96usize;
 
-        // 1) INT8 W8A8 GEMM packed(228) vs solo(63, 88, 77) at real elephant-1 dims K=4096, N=12288
+        // 1) W8A8 GEMMs packed(228) vs solo(63, 88, 77) at real elephant-1 dims K=4096, N=12288.
+        //    INT8 accumulates exactly in int32. FP8 accumulates in fp32, so it is only batch-invariant
+        //    because every M shares one cuBLASLt algorithm per shape (cublaslt.cu: select_shared_fp8_algo).
+        for (bi, d) in w8a8_packed_vs_solo(false, &stream, &cublas, &lens)
+            .iter()
+            .enumerate()
         {
-            let k = 4096usize;
-            let n = 12288usize;
-            let w_bf16 = f32_to_bf16_vec(&det_vec(n * k, 101, 0.2));
-            let x_bf16 = f32_to_bf16_vec(&det_vec(total_t * k, 102, 1.0));
-            let d_w = DeviceBuffer::from_slice(&w_bf16).unwrap();
-            let d_wi8 = DeviceBuffer::alloc(n * k).unwrap();
-            let d_sw = DeviceBuffer::alloc(n * 4).unwrap();
-            unsafe {
-                cuda_check(
-                    ffi::tusk_quantize_rows_int8(
-                        d_w.as_ptr(),
-                        d_wi8.as_mut_ptr(),
-                        d_sw.as_mut_ptr() as *mut f32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    ),
-                    "qw",
-                )
-                .unwrap();
-            }
-
-            let d_x_all = DeviceBuffer::from_slice(&x_bf16).unwrap();
-            let d_xi8_all = DeviceBuffer::alloc(total_t * k).unwrap();
-            let d_sx_all = DeviceBuffer::alloc(total_t * 4).unwrap();
-            let d_y_all = DeviceBuffer::alloc(total_t * n * 2).unwrap();
-            unsafe {
-                cuda_check(
-                    ffi::tusk_quantize_tokens_int8(
-                        d_x_all.as_ptr(),
-                        d_xi8_all.as_mut_ptr(),
-                        d_sx_all.as_mut_ptr() as *mut f32,
-                        total_t as i32,
-                        total_t as i32,
-                        k as i32,
-                        stream.raw(),
-                    ),
-                    "qx_all",
-                )
-                .unwrap();
-                assert_eq!(
-                    ffi::tusk_gemm_int8_w8a8(
-                        cublas.raw(),
-                        d_xi8_all.as_ptr(),
-                        d_sx_all.as_ptr() as *const f32,
-                        d_wi8.as_ptr(),
-                        d_sw.as_ptr() as *const f32,
-                        d_y_all.as_mut_ptr(),
-                        total_t as i32,
-                        total_t as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw()
-                    ),
-                    0
+            println!(
+                "INT8 GEMM branch {bi} (M={} vs {total_t}): max_diff = {d:.6e}",
+                lens[bi]
+            );
+            assert_eq!(*d, 0.0, "INT8 GEMM must be bit-exact across M!");
+        }
+        if gpu.sm_code() >= 89 {
+            for (bi, d) in w8a8_packed_vs_solo(true, &stream, &cublas, &lens)
+                .iter()
+                .enumerate()
+            {
+                println!(
+                    "FP8 GEMM branch {bi} (M={} vs {total_t}): max_diff = {d:.6e}",
+                    lens[bi]
                 );
+                assert_eq!(*d, 0.0, "FP8 GEMM must be bit-exact across M!");
             }
-            stream.synchronize().unwrap();
-            let mut hy_all = vec![bf16::ZERO; total_t * n];
-            d_y_all.copy_to_host(&mut hy_all).unwrap();
-
-            let mut off = 0usize;
-            for (bi, &blen) in lens.iter().enumerate() {
-                let d_xb = DeviceBuffer::from_slice(&x_bf16[off * k..(off + blen) * k]).unwrap();
-                let d_xi8 = DeviceBuffer::alloc(blen * k).unwrap();
-                let d_sxb = DeviceBuffer::alloc(blen * 4).unwrap();
-                let d_yb = DeviceBuffer::alloc(blen * n * 2).unwrap();
-                unsafe {
-                    cuda_check(
-                        ffi::tusk_quantize_tokens_int8(
-                            d_xb.as_ptr(),
-                            d_xi8.as_mut_ptr(),
-                            d_sxb.as_mut_ptr() as *mut f32,
-                            blen as i32,
-                            blen as i32,
-                            k as i32,
-                            stream.raw(),
-                        ),
-                        "qxb",
-                    )
-                    .unwrap();
-                    assert_eq!(
-                        ffi::tusk_gemm_int8_w8a8(
-                            cublas.raw(),
-                            d_xi8.as_ptr(),
-                            d_sxb.as_ptr() as *const f32,
-                            d_wi8.as_ptr(),
-                            d_sw.as_ptr() as *const f32,
-                            d_yb.as_mut_ptr(),
-                            blen as i32,
-                            blen as i32,
-                            n as i32,
-                            k as i32,
-                            stream.raw()
-                        ),
-                        0
-                    );
-                }
-                stream.synchronize().unwrap();
-                let mut hyb = vec![bf16::ZERO; blen * n];
-                d_yb.copy_to_host(&mut hyb).unwrap();
-                let mut max_d = 0.0_f32;
-                for i in 0..(blen * n) {
-                    max_d = max_d.max((hy_all[off * n + i].to_f32() - hyb[i].to_f32()).abs());
-                }
-                println!("INT8 GEMM branch {bi} (M={blen} vs 228): max_diff = {max_d:.6e}");
-                assert_eq!(max_d, 0.0, "INT8 GEMM must be bit-exact across M!");
-                off += blen;
-            }
+        } else {
+            println!(
+                "FP8 GEMM sweep skipped: sm_{} has no FP8 tensor cores",
+                gpu.sm_code()
+            );
         }
 
         // 2) BF16 GEMM (in_proj_a: K=4096, N=32) packed(228) vs solo(63, 88, 77)
