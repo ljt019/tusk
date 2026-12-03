@@ -92,10 +92,13 @@ async fn health(State(st): State<AppState>) -> Response {
         "fork_max_abs_diff": info.fork_max_abs_diff,
         "calibration": info.calibration,
         "resident_vram_gib": (info.resident_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0) * 1000.0).round() / 1000.0,
+        "vram_budget_gib": (info.vram_budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0) * 1000.0).round() / 1000.0,
+        "gpu_memory_utilization": info.gpu_memory_utilization,
         "prefix_cache": {
             "entries": cache.entries,
             "used_mb": cache.used_bytes / (1024 * 1024),
             "max_mb": cache.max_bytes / (1024 * 1024),
+            "pool_mb": cache.pool_bytes / (1024 * 1024),
             "hits": cache.hits,
             "misses": cache.misses,
             "evictions": cache.evictions,

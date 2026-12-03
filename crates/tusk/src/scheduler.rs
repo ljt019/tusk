@@ -1,6 +1,8 @@
 use crate::cache::{CacheStats, PrefixState};
 
-use crate::engine::{ElephantEngine, EngineInfo, PreparedRequest, SuffixBranch};
+use crate::engine::{
+    ElephantEngine, EngineInfo, MAX_MICROBATCH_BRANCHES, PreparedRequest, SuffixBranch,
+};
 use crate::schema::{SystemOneRequest, SystemOneResponse};
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
@@ -30,7 +32,8 @@ pub struct WorkerStats {
 }
 
 fn worker_stats(engine: &ElephantEngine) -> WorkerStats {
-    let (gpu_free_bytes, gpu_total_bytes) = crate::cuda::mem_info().unwrap_or((0, 0));
+    let (gpu_free_bytes, gpu_total_bytes) =
+        crate::cuda::mem_info_raw().unwrap_or((0, engine.gpu.total_bytes));
     WorkerStats {
         cache: engine.cache_stats(),
         gpu_free_bytes,
@@ -188,12 +191,7 @@ fn run_coalesced_batch(
     for key in key_order {
         let sharers = by_key.remove(&key).expect("key recorded above");
         let prefix_len = sharers[0].0.prefix_ids.len();
-        let suffix_tokens = |p: &PreparedRequest| p.suffixes.iter().map(Vec::len).sum::<usize>();
-        let group_suffix_tokens: usize =
-            group.iter().map(|r| suffix_tokens(&r.prep)).sum::<usize>()
-                + sharers.iter().map(|(p, _)| suffix_tokens(p)).sum::<usize>();
-        let suffix_chunk_tokens = group_suffix_tokens.min(max_batch_suffix_tokens);
-        if !group.is_empty() && !engine.prefix_fits(&key, prefix_len, suffix_chunk_tokens) {
+        if !group.is_empty() && !engine.prefix_fits(&key, prefix_len) {
             run_group(engine, std::mem::take(&mut group), max_batch_suffix_tokens);
         }
 
@@ -264,7 +262,11 @@ fn run_group(engine: &mut ElephantEngine, group: Vec<Resolved>, max_batch_suffix
         let mut tok_sum = 0usize;
         while end < all_branches.len() {
             let l = all_branches[end].suffix_ids.len();
-            if end > cursor && (sequential || tok_sum + l > max_batch_suffix_tokens) {
+            if end > cursor
+                && (sequential
+                    || tok_sum + l > max_batch_suffix_tokens
+                    || end - cursor >= MAX_MICROBATCH_BRANCHES)
+            {
                 break;
             }
             tok_sum += l;

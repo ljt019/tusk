@@ -349,6 +349,35 @@ impl CublasContext {
         Ok(ctx)
     }
 
+    /// Pre-allocates the capped cuBLASLt accumulator buffer needed by `quant` so no fallback GEMM
+    /// allocates on the request path.
+    pub fn preallocate_scratch(&self, quant: QuantMode, stream: &Stream) -> Result<()> {
+        let mut inner = self.inner.borrow_mut();
+        let elems = MAX_ACC_SCRATCH_BYTES / 4;
+        match quant {
+            QuantMode::Int8 => {
+                scratch(&mut inner.acc_i32, elems, stream)?;
+            }
+            QuantMode::Fp8 => {
+                scratch(&mut inner.acc_f32, elems, stream)?;
+            }
+            QuantMode::Bf16 => {}
+        }
+        Ok(())
+    }
+
+    /// Total device memory owned by this context (workspace, unit scale, pre-allocated scratch).
+    pub fn vram_bytes(&self) -> usize {
+        let inner = self.inner.borrow();
+        self.workspace.num_bytes()
+            + self.one.num_bytes()
+            + inner.acc_i32.as_ref().map_or(0, |b| b.num_bytes())
+            + inner.acc_f32.as_ref().map_or(0, |b| b.num_bytes())
+            + inner.pad_x.as_ref().map_or(0, |b| b.num_bytes())
+            + inner.pad_sx.as_ref().map_or(0, |b| b.num_bytes())
+            + inner.pad_y.as_ref().map_or(0, |b| b.num_bytes())
+    }
+
     /// Benchmarks: route W8A8 GEMMs through cuBLASLt + rescale instead of the fused kernel.
     pub fn set_force_cublaslt(&self, force: bool) {
         self.force_cublaslt.set(force);

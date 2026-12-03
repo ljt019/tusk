@@ -25,6 +25,21 @@ fn inv_freq(stream: &Stream, n: usize, denom: usize, theta: f64) -> Result<CudaV
     Ok(buf.as_view())
 }
 
+/// Pre-uploads the text and (optional) vision RoPE inverse-frequency tables at startup so no
+/// request triggers a lazy GPU upload.
+pub fn warm_inv_freq(
+    stream: &Stream,
+    text_rotary_dim: usize,
+    text_theta: f64,
+    vision: Option<(usize, f64)>,
+) -> Result<()> {
+    let _ = inv_freq(stream, text_rotary_dim / 2, text_rotary_dim, text_theta)?;
+    if let Some((head_dim, theta)) = vision {
+        let _ = inv_freq(stream, head_dim / 4, head_dim / 2, theta)?;
+    }
+    Ok(())
+}
+
 /// Shapes for [`attn_qkv_prep`].
 pub struct QkvPrepShape {
     pub t: usize,

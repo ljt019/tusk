@@ -260,6 +260,20 @@ pub async fn render(metrics: &Metrics, scheduler: &BatchScheduler, model_name: &
     );
     family(
         &mut out,
+        "tusk_vram_budget_bytes",
+        "gauge",
+        "Total pre-allocated GPU memory owned by this tusk instance.",
+    );
+    let _ = writeln!(out, "tusk_vram_budget_bytes {}", info.vram_budget_bytes);
+    family(
+        &mut out,
+        "tusk_prefix_pool_bytes",
+        "gauge",
+        "Pre-allocated GPU prefix slab capacity.",
+    );
+    let _ = writeln!(out, "tusk_prefix_pool_bytes {}", info.prefix_pool_bytes);
+    family(
+        &mut out,
         "tusk_worker_up",
         "gauge",
         "1 while the GPU worker answers; 0 means inference is unavailable.",

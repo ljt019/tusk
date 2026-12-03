@@ -568,6 +568,7 @@ pub struct LoadOptions {
     pub quant: QuantMode,
     pub cpu_embed_override: Option<bool>,
     pub load_vision: bool,
+    pub vram_budget_bytes: usize,
 }
 
 impl ModelWeights {
@@ -588,10 +589,11 @@ impl ModelWeights {
             );
         }
 
-        // Auto-select CPU-pinned embed_tokens on <= 16 GiB GPUs (e.g. RTX 3060 12 GB w/ 8.4 GiB free)
+        // Auto-select CPU-resident embed_tokens when this instance's VRAM budget is < 14 GiB.
+        let eff_budget = opts.vram_budget_bytes.min(gpu.free_bytes);
         let cpu_embed = opts
             .cpu_embed_override
-            .unwrap_or_else(|| gpu.free_bytes < 14 * 1024 * 1024 * 1024);
+            .unwrap_or(eff_budget < 14 * 1024 * 1024 * 1024);
 
         info!(
             "loading weights from {} | arch=sm_{} | quant={} | cpu_embed={} | vision={}",
@@ -619,13 +621,12 @@ impl ModelWeights {
                 .map(|(_, loc)| loc.len)
                 .sum();
             let headroom = 1usize << 30; // activations, caches and workspaces
-            if layer_bytes + headroom > gpu.free_bytes {
+            if layer_bytes + headroom > eff_budget {
                 bail!(
                     "--quant bf16 needs about {:.1} GiB of VRAM for the decoder layers alone, but \
-                     device {} has {:.1} GiB free; use --quant int8 (or fp8 on sm_89+)",
+                     the VRAM budget is {:.1} GiB; use --quant int8 (or fp8 on sm_89+)",
                     (layer_bytes + headroom) as f64 / (1u64 << 30) as f64,
-                    gpu.device_id,
-                    gpu.free_bytes as f64 / (1u64 << 30) as f64
+                    eff_budget as f64 / (1u64 << 30) as f64
                 );
             }
         }

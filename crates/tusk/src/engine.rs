@@ -1,8 +1,8 @@
-use crate::cache::{CacheStats, PrefixCache, PrefixState};
+use crate::cache::{CacheStats, PrefixLayout, PrefixPool, PrefixState};
 use crate::config::{FullAttentionMode, ModelConfig};
 use crate::cuda::{
     self, CublasContext, CudaSlice, CudaView, CudaViewMut, GpuInfo, PrefixLens, PtrPacker,
-    RowIndices, RowIndicesBuf, SeqLens, SeqLensBuf, Stream, TokToBranch, bf16, init_device,
+    RowIndices, SealGuard, SeqLens, Stream, TokToBranch, bf16, init_device,
 };
 use crate::media::{
     MediaPolicy, PreprocessedImage, VisionBatchMeta, build_vision_batch_meta,
@@ -17,7 +17,7 @@ use crate::schema::{
     MediaItem, Question, SystemOneRequest, SystemOneResponse, Usage, make_choice, make_noul,
     make_score, softmax,
 };
-use crate::vision::encode_vision_batch;
+use crate::vision::{VisionScratch, encode_vision_batch, max_vision_chunk_patches};
 use crate::weights::{
     EmbedStorage, LinearData, LinearWeight, LoadOptions, ModelWeights, QuantMode, TokenMixerWeights,
 };
@@ -30,6 +30,10 @@ use std::sync::Arc;
 use std::time::Instant;
 use tracing::{info, warn};
 
+/// Upper bound on branches packed into one suffix micro-batch (keeps pre-allocated readout/pointer
+/// metadata bounded to ~9 MiB regardless of how many tiny branches arrive together).
+pub const MAX_MICROBATCH_BRANCHES: usize = 512;
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub model_spec: String,
@@ -37,7 +41,9 @@ pub struct EngineConfig {
     pub quant: QuantMode,
     pub cpu_embed_override: Option<bool>,
     pub load_vision: bool,
+    pub gpu_memory_utilization: f64,
     pub max_branch_tokens: usize,
+    pub max_batch_suffix_tokens: usize,
     pub max_request_tokens: usize,
     pub prefix_cache_mb: Option<usize>,
     pub media_root: Option<PathBuf>,
@@ -77,6 +83,12 @@ pub struct EngineInfo {
     pub readout: &'static str,
     pub calibration: String,
     pub resident_vram_bytes: usize,
+    pub scratch_vram_bytes: usize,
+    pub prefix_pool_bytes: usize,
+    /// Total fixed VRAM owned by this engine instance (weights + scratch + cuBLAS + prefix pool +
+    /// driver/context overhead).
+    pub vram_budget_bytes: usize,
+    pub gpu_memory_utilization: f64,
     pub num_quantized_layers: usize,
     /// Resolved fork mode: "batched" or "sequential".
     pub fork_mode: &'static str,
@@ -95,19 +107,19 @@ fn align128(n: usize) -> usize {
     (n + 127) & !127
 }
 
-/// Reusable GPU scratchpad grown lazily to max active token batch `align16(T)`.
-/// Pre-padding rows to multiples of 16 eliminates ALL D2D pad/unpad copies inside cuBLASLt.
-/// Mutually-exclusive phases (GDN, FullAttn, MLP) share a single `work_arena` buffer,
-/// reducing peak scratch VRAM by ~2.5x vs separate allocations.
+/// Pre-allocated GPU scratchpad sized once at startup for `t_cap = align16(max_tokens)` and
+/// `max_branches`. Pre-padding rows to multiples of 16 eliminates ALL D2D pad/unpad copies inside
+/// cuBLASLt. Mutually-exclusive phases (GDN, FullAttn, MLP, and ViT) share a single `work_arena`,
+/// keeping peak scratch VRAM compact with zero runtime allocations.
 struct ScratchBuffers {
-    stream: Stream,
-    cap_tokens: usize,          // always multiple of 16
-    hidden: CudaSlice<bf16>,    // [T_pad, H]
-    normed: CudaSlice<bf16>,    // [T_pad, H]
-    act_q: CudaSlice<u8>,       // [T_pad, max(H, inter)] int8/fp8
-    act_scales: CudaSlice<f32>, // [T_pad]
-    mixer_out: CudaSlice<bf16>, // [T_pad, H]
-    /// Shared phase arena (GDN / FullAttn / MLP), carved into non-overlapping bf16 slices via `split_at_mut`.
+    cap_tokens: usize, // always multiple of 16
+    max_branches: usize,
+    hidden: CudaSlice<bf16>,    // [T_cap, H]
+    normed: CudaSlice<bf16>,    // [T_cap, H] (also vision merged_out before layer 0)
+    act_q: CudaSlice<u8>,       // [T_cap, max(H, inter)] int8/fp8
+    act_scales: CudaSlice<f32>, // [T_cap]
+    mixer_out: CudaSlice<bf16>, // [T_cap, H]
+    /// Shared phase arena (GDN / FullAttn / MLP / ViT), carved via `split_at_mut`.
     work_arena: CudaSlice<bf16>,
     gdn_qkvz: Region, // gdn_core reuses offset 0 after qkvz is consumed
     gdn_core: Region,
@@ -128,15 +140,22 @@ struct ScratchBuffers {
     // Embedding transfer staging
     token_ids_gpu: CudaSlice<u32>,
     pinned_embeds: Option<cuda::Pinned<bf16>>,
-    // Reusable suffix batch metadata buffers (eliminates ~71 allocations per call!)
+    // Pre-allocated prefix M-RoPE + cu_seqlens buffers (zero per-prefill uploads!)
+    d_pos_t: CudaSlice<i32>,
+    d_pos_h: CudaSlice<i32>,
+    d_pos_w: CudaSlice<i32>,
+    d_cu_prefix: CudaSlice<i32>,
+    // Pre-allocated suffix batch metadata buffers
     d_cu: CudaSlice<i32>,
     d_tok2br: CudaSlice<i32>,
     d_prefix_lens: CudaSlice<i32>,
     d_pos: CudaSlice<i32>,
     d_ends: CudaSlice<i32>,
-    d_ptr_table: CudaSlice<u64>, // packed [(2*n_full + 2*n_gdn) * B] device addresses
+    d_ptr_table: CudaSlice<u64>, // packed [(2*n_full + 2*n_gdn) * max_branches] device addresses
     d_h_readout: CudaSlice<f32>,
     d_logits: CudaSlice<f32>,
+    // Pre-allocated ViT metadata (activations live in `work_arena` and `normed`)
+    vision: Option<VisionScratch>,
 }
 
 /// A bf16 region of `work_arena`: element offset and element count.
@@ -216,77 +235,28 @@ fn debug_dump_json(tag: &str, value: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-impl ScratchBuffers {
-    fn new(stream: &Stream) -> Result<Self> {
-        Ok(Self {
-            stream: stream.clone(),
-            cap_tokens: 0,
-            hidden: stream.null()?,
-            normed: stream.null()?,
-            act_q: stream.null()?,
-            act_scales: stream.null()?,
-            mixer_out: stream.null()?,
-            work_arena: stream.null()?,
-            gdn_qkvz: Region::default(),
-            gdn_core: Region::default(),
-            gdn_q: Region::default(),
-            gdn_k: Region::default(),
-            gdn_v: Region::default(),
-            gdn_z: Region::default(),
-            gdn_a: Region::default(),
-            gdn_b: Region::default(),
-            attn_qkv_raw: Region::default(),
-            attn_out: Region::default(),
-            attn_q: Region::default(),
-            attn_gate: Region::default(),
-            attn_k_suf: Region::default(),
-            attn_v_suf: Region::default(),
-            mlp_gate_up: Region::default(),
-            mlp_mid: Region::default(),
-            token_ids_gpu: stream.null()?,
-            pinned_embeds: None,
-            d_cu: stream.null()?,
-            d_tok2br: stream.null()?,
-            d_prefix_lens: stream.null()?,
-            d_pos: stream.null()?,
-            d_ends: stream.null()?,
-            d_ptr_table: stream.null()?,
-            d_h_readout: stream.null()?,
-            d_logits: stream.null()?,
-        })
-    }
+struct ArenaPlan {
+    arena_elems: usize,
+    gdn_qkvz: Region,
+    gdn_core: Region,
+    gdn_q: Region,
+    gdn_k: Region,
+    gdn_v: Region,
+    gdn_z: Region,
+    gdn_a: Region,
+    gdn_b: Region,
+    attn_qkv_raw: Region,
+    attn_out: Region,
+    attn_q: Region,
+    attn_gate: Region,
+    attn_k_suf: Region,
+    attn_v_suf: Region,
+    mlp_gate_up: Region,
+    mlp_mid: Region,
+}
 
-    fn ensure(&mut self, t: usize, cfg: &ModelConfig, quant: QuantMode) -> Result<()> {
-        let t_pad = align16(t);
-        if t_pad <= self.cap_tokens {
-            return Ok(());
-        }
-        // Buffers are inconsistent until growth completes. If it fails (out of VRAM), release
-        // the token-sized buffers instead of keeping a partial, oversized set: scratch never
-        // shrinks otherwise, so one too-large request would starve every later one.
-        self.cap_tokens = 0;
-        if let Err(e) = self.grow(t_pad, cfg, quant) {
-            self.release_token_buffers()?;
-            return Err(e);
-        }
-        Ok(())
-    }
-
-    fn release_token_buffers(&mut self) -> Result<()> {
-        let s = &self.stream;
-        self.hidden = s.null()?;
-        self.normed = s.null()?;
-        self.act_q = s.null()?;
-        self.act_scales = s.null()?;
-        self.mixer_out = s.null()?;
-        self.work_arena = s.null()?;
-        self.token_ids_gpu = s.null()?;
-        self.cap_tokens = 0;
-        Ok(())
-    }
-
-    fn grow(&mut self, t_pad: usize, cfg: &ModelConfig, quant: QuantMode) -> Result<()> {
-        let h = cfg.text.hidden_size;
+impl ArenaPlan {
+    fn compute(t_pad: usize, cfg: &ModelConfig, quant: QuantMode) -> Self {
         let inter = cfg.text.intermediate_size;
         let kd = cfg.text.gdn_key_dim();
         let vd = cfg.text.gdn_value_dim();
@@ -295,18 +265,7 @@ impl ScratchBuffers {
         let qh = cfg.text.num_attention_heads;
         let kvh = cfg.text.num_key_value_heads;
         let hd = cfg.text.head_dim;
-        let s = self.stream.clone();
 
-        // Always-live buffers (allocated to t_pad for zero-copy cuBLASLt alignment!)
-        cuda::grow(&s, &mut self.hidden, t_pad * h)?;
-        cuda::grow(&s, &mut self.normed, t_pad * h)?;
-        if quant != QuantMode::Bf16 {
-            cuda::grow(&s, &mut self.act_q, t_pad * h.max(inter))?;
-            cuda::grow(&s, &mut self.act_scales, t_pad)?;
-        }
-        cuda::grow(&s, &mut self.mixer_out, t_pad * h)?;
-
-        // Lays out consecutive bf16 regions, each 128-element (256-byte) aligned.
         struct Layout(usize);
         impl Layout {
             fn take(&mut self, elems: usize) -> Region {
@@ -321,67 +280,246 @@ impl ScratchBuffers {
 
         // Phase A: GDN (gdn_core reuses offset 0 after gdn_qkvz is consumed)
         let mut a = Layout(0);
-        self.gdn_qkvz = a.take(t_pad * (cd + vd));
-        self.gdn_core = Region {
+        let gdn_qkvz = a.take(t_pad * (cd + vd));
+        let gdn_core = Region {
             off: 0,
             len: t_pad * vd,
         };
-        self.gdn_q = a.take(t_pad * kd);
-        self.gdn_k = a.take(t_pad * kd);
-        self.gdn_v = a.take(t_pad * vd);
-        self.gdn_z = a.take(t_pad * vd);
-        self.gdn_a = a.take(t_pad * vh);
-        self.gdn_b = a.take(t_pad * vh);
+        let gdn_q = a.take(t_pad * kd);
+        let gdn_k = a.take(t_pad * kd);
+        let gdn_v = a.take(t_pad * vd);
+        let gdn_z = a.take(t_pad * vd);
+        let gdn_a = a.take(t_pad * vh);
+        let gdn_b = a.take(t_pad * vh);
 
         // Phase B: FullAttn (attn_out reuses offset 0 after attn_qkv_raw is consumed)
         let qkv_raw_w = qh * 2 * hd + 2 * kvh * hd;
         let mut b = Layout(0);
-        self.attn_qkv_raw = b.take(t_pad * qkv_raw_w);
-        self.attn_out = Region {
+        let attn_qkv_raw = b.take(t_pad * qkv_raw_w);
+        let attn_out = Region {
             off: 0,
             len: t_pad * qh * hd,
         };
-        self.attn_q = b.take(t_pad * qh * hd);
-        self.attn_gate = b.take(t_pad * qh * hd);
-        self.attn_k_suf = b.take(t_pad * kvh * hd);
-        self.attn_v_suf = b.take(t_pad * kvh * hd);
+        let attn_q = b.take(t_pad * qh * hd);
+        let attn_gate = b.take(t_pad * qh * hd);
+        let attn_k_suf = b.take(t_pad * kvh * hd);
+        let attn_v_suf = b.take(t_pad * kvh * hd);
 
         // Phase C: MLP
         let mut c = Layout(0);
-        self.mlp_gate_up = c.take(t_pad * 2 * inter);
+        let mlp_gate_up = c.take(t_pad * 2 * inter);
         // bf16 SwiGLU output for the down projection (BF16 and INT8 modes; FP8 quantizes it fused)
-        self.mlp_mid = if quant != QuantMode::Fp8 {
+        let mlp_mid = if quant != QuantMode::Fp8 {
             c.take(t_pad * inter)
         } else {
             Region { off: c.0, len: 0 }
         };
 
-        cuda::grow(&s, &mut self.work_arena, a.0.max(b.0).max(c.0))?;
-        cuda::grow(&s, &mut self.token_ids_gpu, t_pad)?;
-        cuda::grow_pinned(&mut self.pinned_embeds, t_pad * h)?;
+        Self {
+            arena_elems: a.0.max(b.0).max(c.0),
+            gdn_qkvz,
+            gdn_core,
+            gdn_q,
+            gdn_k,
+            gdn_v,
+            gdn_z,
+            gdn_a,
+            gdn_b,
+            attn_qkv_raw,
+            attn_out,
+            attn_q,
+            attn_gate,
+            attn_k_suf,
+            attn_v_suf,
+            mlp_gate_up,
+            mlp_mid,
+        }
+    }
+}
 
-        self.cap_tokens = t_pad;
-        Ok(())
+impl ScratchBuffers {
+    fn vision_dims(
+        cfg: &ModelConfig,
+        arena_elems: usize,
+        t_pad: usize,
+        has_vision: bool,
+    ) -> Option<(usize, usize)> {
+        if !has_vision {
+            return None;
+        }
+        let vcfg = cfg.vision.as_ref()?;
+        let merge_unit = vcfg.spatial_merge_size * vcfg.spatial_merge_size;
+        let max_patches = max_vision_chunk_patches(vcfg, arena_elems).min(t_pad * merge_unit);
+        let max_segs = t_pad.min(4096);
+        Some((max_patches, max_segs))
     }
 
-    fn ensure_suffix_meta(
-        &mut self,
-        num_branches: usize,
-        total_t: usize,
-        n_ptr_tables: usize,
-        h: usize,
+    /// Exact GPU byte footprint of [`ScratchBuffers::alloc`] for the given capacity parameters.
+    fn estimate_vram_bytes(
+        t_cap: usize,
+        max_branches: usize,
+        cfg: &ModelConfig,
+        quant: QuantMode,
+        cpu_embed: bool,
+        has_vision: bool,
         n_slots: usize,
-    ) -> Result<()> {
-        let s = self.stream.clone();
-        cuda::grow(&s, &mut self.d_cu, num_branches + 1)?;
-        cuda::grow(&s, &mut self.d_tok2br, total_t)?;
-        cuda::grow(&s, &mut self.d_prefix_lens, num_branches)?;
-        cuda::grow(&s, &mut self.d_pos, total_t)?;
-        cuda::grow(&s, &mut self.d_ends, num_branches)?;
-        cuda::grow(&s, &mut self.d_ptr_table, n_ptr_tables * num_branches)?;
-        cuda::grow(&s, &mut self.d_h_readout, num_branches * h)?;
-        cuda::grow(&s, &mut self.d_logits, num_branches * n_slots)?;
-        Ok(())
+    ) -> usize {
+        let t_pad = align16(t_cap.max(16));
+        let h = cfg.text.hidden_size;
+        let inter = cfg.text.intermediate_size;
+        let n_ptr_tables =
+            2 * cfg.text.num_full_attention_layers() + 2 * cfg.text.num_linear_attention_layers();
+        let plan = ArenaPlan::compute(t_pad, cfg, quant);
+
+        let mut bytes = 0usize;
+        bytes += 3 * t_pad * h * size_of::<bf16>(); // hidden, normed, mixer_out
+        if quant != QuantMode::Bf16 {
+            bytes += t_pad * h.max(inter) * size_of::<u8>(); // act_q
+            bytes += t_pad * size_of::<f32>(); // act_scales
+        }
+        bytes += plan.arena_elems * size_of::<bf16>(); // work_arena
+        if !cpu_embed {
+            bytes += t_pad * size_of::<u32>(); // token_ids_gpu
+        }
+        bytes += (3 * t_pad + 2) * size_of::<i32>(); // d_pos_{t,h,w}, d_cu_prefix
+        bytes +=
+            ((max_branches + 1) + t_pad + max_branches + t_pad + max_branches) * size_of::<i32>(); // d_cu, d_tok2br, d_prefix_lens, d_pos, d_ends
+        bytes += n_ptr_tables * max_branches * size_of::<u64>(); // d_ptr_table
+        bytes += (max_branches * h + max_branches * n_slots) * size_of::<f32>(); // readout, logits
+        if let Some((max_patches, max_segs)) =
+            Self::vision_dims(cfg, plan.arena_elems, t_pad, has_vision)
+        {
+            bytes += VisionScratch::estimate_bytes(max_patches, max_segs, t_pad);
+        }
+        bytes
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn alloc(
+        stream: &Stream,
+        t_cap: usize,
+        max_branches: usize,
+        cfg: &ModelConfig,
+        quant: QuantMode,
+        cpu_embed: bool,
+        has_vision: bool,
+        n_slots: usize,
+    ) -> Result<Self> {
+        let t_pad = align16(t_cap.max(16));
+        let h = cfg.text.hidden_size;
+        let inter = cfg.text.intermediate_size;
+        let n_ptr_tables =
+            2 * cfg.text.num_full_attention_layers() + 2 * cfg.text.num_linear_attention_layers();
+        let plan = ArenaPlan::compute(t_pad, cfg, quant);
+
+        let hidden = cuda::alloc::<bf16>(stream, t_pad * h)?;
+        let normed = cuda::alloc::<bf16>(stream, t_pad * h)?;
+        let (act_q, act_scales) = if quant != QuantMode::Bf16 {
+            (
+                cuda::alloc::<u8>(stream, t_pad * h.max(inter))?,
+                cuda::alloc::<f32>(stream, t_pad)?,
+            )
+        } else {
+            (stream.null()?, stream.null()?)
+        };
+        let mixer_out = cuda::alloc::<bf16>(stream, t_pad * h)?;
+        let work_arena = cuda::alloc::<bf16>(stream, plan.arena_elems)?;
+        let token_ids_gpu = if !cpu_embed {
+            cuda::alloc::<u32>(stream, t_pad)?
+        } else {
+            stream.null()?
+        };
+        let mut pinned_embeds = None;
+        if cpu_embed {
+            cuda::grow_pinned(&mut pinned_embeds, t_pad * h)?;
+        }
+
+        let d_pos_t = cuda::alloc::<i32>(stream, t_pad)?;
+        let d_pos_h = cuda::alloc::<i32>(stream, t_pad)?;
+        let d_pos_w = cuda::alloc::<i32>(stream, t_pad)?;
+        let d_cu_prefix = cuda::alloc::<i32>(stream, 2)?;
+
+        let d_cu = cuda::alloc::<i32>(stream, max_branches + 1)?;
+        let d_tok2br = cuda::alloc::<i32>(stream, t_pad)?;
+        let d_prefix_lens = cuda::alloc::<i32>(stream, max_branches)?;
+        let d_pos = cuda::alloc::<i32>(stream, t_pad)?;
+        let d_ends = cuda::alloc::<i32>(stream, max_branches)?;
+        let d_ptr_table = cuda::alloc::<u64>(stream, n_ptr_tables * max_branches)?;
+        let d_h_readout = cuda::alloc::<f32>(stream, max_branches * h)?;
+        let d_logits = cuda::alloc::<f32>(stream, max_branches * n_slots)?;
+
+        let vision = if let Some((max_patches, max_segs)) =
+            Self::vision_dims(cfg, plan.arena_elems, t_pad, has_vision)
+        {
+            Some(VisionScratch::alloc(stream, max_patches, max_segs, t_pad)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            cap_tokens: t_pad,
+            max_branches,
+            hidden,
+            normed,
+            act_q,
+            act_scales,
+            mixer_out,
+            work_arena,
+            gdn_qkvz: plan.gdn_qkvz,
+            gdn_core: plan.gdn_core,
+            gdn_q: plan.gdn_q,
+            gdn_k: plan.gdn_k,
+            gdn_v: plan.gdn_v,
+            gdn_z: plan.gdn_z,
+            gdn_a: plan.gdn_a,
+            gdn_b: plan.gdn_b,
+            attn_qkv_raw: plan.attn_qkv_raw,
+            attn_out: plan.attn_out,
+            attn_q: plan.attn_q,
+            attn_gate: plan.attn_gate,
+            attn_k_suf: plan.attn_k_suf,
+            attn_v_suf: plan.attn_v_suf,
+            mlp_gate_up: plan.mlp_gate_up,
+            mlp_mid: plan.mlp_mid,
+            token_ids_gpu,
+            pinned_embeds,
+            d_pos_t,
+            d_pos_h,
+            d_pos_w,
+            d_cu_prefix,
+            d_cu,
+            d_tok2br,
+            d_prefix_lens,
+            d_pos,
+            d_ends,
+            d_ptr_table,
+            d_h_readout,
+            d_logits,
+            vision,
+        })
+    }
+
+    fn vram_bytes(&self) -> usize {
+        self.hidden.num_bytes()
+            + self.normed.num_bytes()
+            + self.act_q.num_bytes()
+            + self.act_scales.num_bytes()
+            + self.mixer_out.num_bytes()
+            + self.work_arena.num_bytes()
+            + self.token_ids_gpu.num_bytes()
+            + self.d_pos_t.num_bytes()
+            + self.d_pos_h.num_bytes()
+            + self.d_pos_w.num_bytes()
+            + self.d_cu_prefix.num_bytes()
+            + self.d_cu.num_bytes()
+            + self.d_tok2br.num_bytes()
+            + self.d_prefix_lens.num_bytes()
+            + self.d_pos.num_bytes()
+            + self.d_ends.num_bytes()
+            + self.d_ptr_table.num_bytes()
+            + self.d_h_readout.num_bytes()
+            + self.d_logits.num_bytes()
+            + self.vision.as_ref().map_or(0, VisionScratch::vram_bytes)
     }
 }
 
@@ -437,26 +575,211 @@ pub struct ElephantEngine {
     pub weights: ModelWeights,
     pub cublas: CublasContext,
     pub stream: Stream,
-    pub prefix_cache: PrefixCache,
+    pub prefix_cache: PrefixPool,
     scratch: ScratchBuffers,
     pub info: EngineInfo,
     pub max_branch_tokens: usize,
+    pub max_batch_suffix_tokens: usize,
     pub max_request_tokens: usize,
     pub media: MediaPolicy,
+    /// Keeps `cuda::alloc` / `cuda::grow_pinned` sealed for the lifetime of this engine.
+    _seal: SealGuard,
+}
+
+/// Largest `max_branch_tokens` whose `ScratchBuffers + 1 full PrefixState` fits inside `avail`.
+#[allow(clippy::too_many_arguments)]
+fn max_fitting_branch_tokens(
+    avail: usize,
+    max_cap: usize,
+    cfg: &ModelConfig,
+    layout: &PrefixLayout,
+    quant: QuantMode,
+    cpu_embed: bool,
+    has_vision: bool,
+    n_slots: usize,
+) -> usize {
+    let fits = |t: usize| -> bool {
+        let scratch = ScratchBuffers::estimate_vram_bytes(
+            t,
+            MAX_MICROBATCH_BRANCHES,
+            cfg,
+            quant,
+            cpu_embed,
+            has_vision,
+            n_slots,
+        );
+        let prefix = layout.bytes_for(t);
+        scratch.saturating_add(prefix) <= avail
+    };
+    if !fits(64) {
+        return 0;
+    }
+    let mut lo = 64usize;
+    let mut hi = max_cap.max(64);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    // Round down to a clean multiple of 64.
+    lo & !63
+}
+
+/// Runs one dummy `M = 16` GEMM per unique decoder and vision linear shape into `scratch` so
+/// cuBLASLt heuristic plans and lazy SASS cubins are resident before sizing the prefix pool.
+fn warm_cublas_shapes(
+    weights: &ModelWeights,
+    cublas: &CublasContext,
+    scratch: &mut ScratchBuffers,
+    stream: &Stream,
+) -> Result<()> {
+    let m = 16usize;
+    let mut seen_dec = std::collections::HashSet::new();
+    let mut warm_linear = |w: &LinearWeight| -> Result<()> {
+        if !seen_dec.insert((w.out_features, w.in_features, w.quant as u8)) {
+            return Ok(());
+        }
+        let (n, k) = (w.out_features, w.in_features);
+        match &w.data {
+            LinearData::Bf16(wd) => {
+                let (x_buf, mut y_buf) = scratch.work_arena.split_at_mut(align128(m * k));
+                cublas.gemm_bf16(
+                    x_buf.as_view().slice(..m * k),
+                    wd.as_view(),
+                    y_buf.slice_mut(..m * n),
+                    m,
+                    n,
+                    k,
+                    stream,
+                )?;
+            }
+            LinearData::Quant { q, scales } => {
+                // Warm both fused path and (for INT8) cuBLASLt fallback path.
+                cublas.gemm_w8a8(
+                    w.quant,
+                    (scratch.act_q.slice(..m * k), scratch.act_scales.slice(..m)),
+                    (q.as_view(), scales.as_view()),
+                    scratch.work_arena.slice_mut(..m * n),
+                    m,
+                    m,
+                    n,
+                    k,
+                    stream,
+                )?;
+                if w.quant == QuantMode::Int8 {
+                    cublas.set_force_cublaslt(true);
+                    let r = cublas.gemm_w8a8(
+                        w.quant,
+                        (scratch.act_q.slice(..m * k), scratch.act_scales.slice(..m)),
+                        (q.as_view(), scales.as_view()),
+                        scratch.work_arena.slice_mut(..m * n),
+                        m,
+                        m,
+                        n,
+                        k,
+                        stream,
+                    );
+                    cublas.set_force_cublaslt(false);
+                    r?;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for layer in &weights.layers {
+        match &layer.mixer {
+            TokenMixerWeights::Gdn(g) => {
+                warm_linear(&g.qkvz_proj)?;
+                warm_linear(&g.out_proj)?;
+            }
+            TokenMixerWeights::FullAttn(a) => {
+                warm_linear(&a.qkv_proj)?;
+                warm_linear(&a.o_proj)?;
+            }
+        }
+        warm_linear(&layer.gate_up_proj)?;
+        warm_linear(&layer.down_proj)?;
+    }
+
+    if let Some(vw) = &weights.vision {
+        let mut seen_vis = std::collections::HashSet::new();
+        let mut warm_vis = |w: &CudaSlice<bf16>, n: usize, k: usize| -> Result<()> {
+            if !seen_vis.insert((n, k)) {
+                return Ok(());
+            }
+            let (x_buf, mut y_buf) = scratch.work_arena.split_at_mut(align128(m * k));
+            cublas.gemm_bf16(
+                x_buf.as_view().slice(..m * k),
+                w.as_view(),
+                y_buf.slice_mut(..m * n),
+                m,
+                n,
+                k,
+                stream,
+            )
+        };
+        let patch_dim = vw.patch_embed_w.len() / vw.patch_embed_b.len();
+        let h = vw.patch_embed_b.len();
+        warm_vis(&vw.patch_embed_w, h, patch_dim)?;
+        if let Some(blk) = vw.blocks.first() {
+            let inter = blk.fc1_b.len();
+            warm_vis(&blk.qkv_w, 3 * h, h)?;
+            warm_vis(&blk.proj_w, h, h)?;
+            warm_vis(&blk.fc1_w, inter, h)?;
+            warm_vis(&blk.fc2_w, h, inter)?;
+        }
+        let merger_in = vw.merger_fc1_b.len();
+        let out_h = vw.merger_fc2_b.len();
+        warm_vis(&vw.merger_fc1_w, merger_in, merger_in)?;
+        warm_vis(&vw.merger_fc2_w, out_h, merger_in)?;
+    }
+    Ok(())
 }
 
 impl ElephantEngine {
     pub fn load(ecfg: EngineConfig) -> Result<Self> {
         let t0 = Instant::now();
+        if !(0.0..=1.0).contains(&ecfg.gpu_memory_utilization) || ecfg.gpu_memory_utilization <= 0.0
+        {
+            bail!(
+                "--gpu-memory-utilization must be in (0.0, 1.0], got {}",
+                ecfg.gpu_memory_utilization
+            );
+        }
+        if ecfg.max_branch_tokens == 0 {
+            bail!("--max-branch-tokens must be > 0");
+        }
         let mut cfg = ModelConfig::load(&ecfg.model_spec)?;
         if let Some(path) = &ecfg.calibration_path {
             cfg.calibration = crate::config::CalibrationConfig::load(path)?;
         }
         let fork_mode = ecfg.fork_mode;
         let gpu = init_device(ecfg.device_id)?;
+        let gib = (1u64 << 30) as f64;
+        let target_bytes = (gpu.total_bytes as f64 * ecfg.gpu_memory_utilization) as usize;
+        if target_bytes > gpu.free_bytes {
+            let max_util =
+                ((gpu.free_bytes as f64 / gpu.total_bytes as f64) * 100.0).floor() / 100.0;
+            bail!(
+                "requested --gpu-memory-utilization {:.2} ({:.2} GiB of {:.2} GiB) exceeds free \
+                 VRAM on device {} ({:.2} GiB free); pass --gpu-memory-utilization <= {:.2}",
+                ecfg.gpu_memory_utilization,
+                target_bytes as f64 / gib,
+                gpu.total_bytes as f64 / gib,
+                gpu.device_id,
+                gpu.free_bytes as f64 / gib,
+                max_util.max(0.05),
+            );
+        }
+
         let stream = cuda::new_stream()?;
-        let scratch = ScratchBuffers::new(&stream)?;
+        cuda::launch::preload_module()?;
         let cublas = CublasContext::new(ecfg.device_id)?;
+        cublas.preallocate_scratch(ecfg.quant, &stream)?;
         if ecfg.quant != QuantMode::Bf16 {
             match crate::gemm_tune::load_and_apply(&gpu) {
                 Ok(Some(path)) => info!("W8A8 GEMM: tuned table {}", path.display()),
@@ -484,36 +807,157 @@ impl ElephantEngine {
                 quant: ecfg.quant,
                 cpu_embed_override: ecfg.cpu_embed_override,
                 load_vision: ecfg.load_vision,
+                vram_budget_bytes: target_bytes,
             },
             &stream,
         )?;
 
-        // Size prefix cache from remaining free VRAM after model load
-        let (free_after, _) = crate::cuda::mem_info()?;
-        let cache_bytes = match ecfg.prefix_cache_mb {
-            Some(mb) => mb * 1024 * 1024,
-            None => {
-                // Keep comfortable activation headroom (~512 MiB on 12GB, up to 25% of free VRAM on 48GB/96GB)
-                if free_after > 4 * 1024 * 1024 * 1024 {
-                    (free_after / 4).min(8 * 1024 * 1024 * 1024)
-                } else if free_after > 1024 * 1024 * 1024 {
-                    256 * 1024 * 1024
-                } else if free_after > 512 * 1024 * 1024 {
-                    128 * 1024 * 1024
+        let cpu_embed = matches!(weights.embed_tokens, EmbedStorage::Cpu { .. });
+        let has_vision = weights.vision.is_some();
+        let layout = PrefixLayout::from_config(&cfg.text);
+        let t_cap = align16(
+            ecfg.max_branch_tokens
+                .max(ecfg.max_batch_suffix_tokens)
+                .max(16),
+        );
+        let min_prefix_bytes = layout.bytes_for(ecfg.max_branch_tokens);
+        let driver_cap = 384 * 1024 * 1024 + (gpu.sm_count as usize) * 2 * 1024 * 1024;
+        let est_scratch = ScratchBuffers::estimate_vram_bytes(
+            t_cap,
+            MAX_MICROBATCH_BRANCHES,
+            &cfg,
+            weights.quant_mode,
+            cpu_embed,
+            has_vision,
+            tokenizer.slot_ids.len(),
+        );
+        let base_fixed = weights.resident_vram_bytes + cublas.vram_bytes();
+        // Check before allocating scratch so we fail fast with an exact breakdown instead of OOMing.
+        let (free_after_weights, _) = crate::cuda::mem_info()?;
+        let est_driver = gpu
+            .total_bytes
+            .saturating_sub(free_after_weights)
+            .saturating_sub(base_fixed)
+            .min(driver_cap);
+        let avail_for_scratch_and_pool = target_bytes
+            .saturating_sub(base_fixed + est_driver)
+            .min(free_after_weights.saturating_sub(64 * 1024 * 1024));
+        if est_scratch + min_prefix_bytes > avail_for_scratch_and_pool {
+            let max_fit = max_fitting_branch_tokens(
+                avail_for_scratch_and_pool,
+                ecfg.max_branch_tokens,
+                &cfg,
+                &layout,
+                weights.quant_mode,
+                cpu_embed,
+                has_vision,
+                tokenizer.slot_ids.len(),
+            );
+            bail!(
+                "VRAM budget ({:.2} GiB at --gpu-memory-utilization {:.2}, {:.2} GiB free after \
+                 weights) cannot fit --max-branch-tokens {} (weights={:.2} GiB, cuBLAS={:.0} MiB, \
+                 driver~{:.2} GiB, scratch={:.2} GiB, 1 max prefix={:.2} GiB; need {:.2} GiB for \
+                 scratch+prefix, have {:.2} GiB). {}",
+                target_bytes as f64 / gib,
+                ecfg.gpu_memory_utilization,
+                free_after_weights as f64 / gib,
+                ecfg.max_branch_tokens,
+                weights.resident_vram_bytes as f64 / gib,
+                cublas.vram_bytes() as f64 / (1024.0 * 1024.0),
+                est_driver as f64 / gib,
+                est_scratch as f64 / gib,
+                min_prefix_bytes as f64 / gib,
+                (est_scratch + min_prefix_bytes) as f64 / gib,
+                avail_for_scratch_and_pool as f64 / gib,
+                if max_fit > 0 {
+                    format!(
+                        "Pass --max-branch-tokens {max_fit} (or lower) or raise --gpu-memory-utilization."
+                    )
                 } else {
-                    0
+                    "Try --no-vision, --cpu-embed, or a higher --gpu-memory-utilization."
+                        .to_string()
                 }
-            }
-        };
+            );
+        }
 
+        let mut scratch = ScratchBuffers::alloc(
+            &stream,
+            t_cap,
+            MAX_MICROBATCH_BRANCHES,
+            &cfg,
+            weights.quant_mode,
+            cpu_embed,
+            has_vision,
+            tokenizer.slot_ids.len(),
+        )?;
+
+        // Warm RoPE tables and cuBLASLt shapes BEFORE measuring free VRAM for the prefix slab,
+        // so lazy driver/cuBLAS SASS allocations are already accounted for.
+        cuda::rope::warm_inv_freq(
+            &stream,
+            cfg.text.rotary_dim(),
+            cfg.text.rope_parameters.rope_theta,
+            cfg.vision
+                .as_ref()
+                .filter(|_| has_vision)
+                .map(|v| (v.head_dim(), v.rope_parameters.rope_theta)),
+        )?;
+        warm_cublas_shapes(&weights, &cublas, &mut scratch, &stream)?;
+        stream.synchronize()?;
+
+        // Measure exact remaining budget for the pre-allocated unified prefix slab.
+        let (free_now, _) = crate::cuda::mem_info()?;
+        let tracked = weights.resident_vram_bytes + scratch.vram_bytes() + cublas.vram_bytes();
+        let own_driver = gpu
+            .total_bytes
+            .saturating_sub(free_now)
+            .saturating_sub(tracked)
+            .min(driver_cap);
+        let avail_in_budget = target_bytes.saturating_sub(tracked + own_driver);
+        let avail_physical = free_now.saturating_sub(64 * 1024 * 1024);
+        let pool_bytes = avail_in_budget.min(avail_physical);
+        if pool_bytes < min_prefix_bytes {
+            let max_fit = max_fitting_branch_tokens(
+                avail_in_budget.min(avail_physical) + scratch.vram_bytes(),
+                ecfg.max_branch_tokens,
+                &cfg,
+                &layout,
+                weights.quant_mode,
+                cpu_embed,
+                has_vision,
+                tokenizer.slot_ids.len(),
+            );
+            bail!(
+                "prefix slab ({:.2} GiB remaining after warmup; free={:.2} GiB) cannot hold one \
+                 {}-token prefix ({:.2} GiB). {}",
+                pool_bytes as f64 / gib,
+                free_now as f64 / gib,
+                ecfg.max_branch_tokens,
+                min_prefix_bytes as f64 / gib,
+                if max_fit > 0 {
+                    format!(
+                        "Pass --max-branch-tokens {max_fit} (or lower) or raise --gpu-memory-utilization."
+                    )
+                } else {
+                    "Try --no-vision, --cpu-embed, or a higher --gpu-memory-utilization."
+                        .to_string()
+                }
+            );
+        }
+
+        let retain_max_bytes = ecfg.prefix_cache_mb.map(|mb| mb * 1024 * 1024);
+        let prefix_cache = PrefixPool::new(&stream, &cfg.text, pool_bytes, retain_max_bytes)?;
+        stream.synchronize()?;
+
+        let total_owned = tracked + prefix_cache.pool_bytes() + own_driver;
         let info = EngineInfo {
             model_path: cfg.model_dir.display().to_string(),
             model_type: cfg.model_type.clone(),
             sm_code: gpu.sm_code(),
             quant_mode: weights.quant_mode.name(),
             fp8_outer_vec: cublas.fp8_outer_vec_supported,
-            cpu_embed: matches!(weights.embed_tokens, EmbedStorage::Cpu { .. }),
-            multimodal: weights.vision.is_some(),
+            cpu_embed,
+            multimodal: has_vision,
             attention: match cfg.full_attention_mode {
                 FullAttentionMode::BlockBidirectional => "block_bidirectional",
                 FullAttentionMode::Causal => "causal",
@@ -521,6 +965,10 @@ impl ElephantEngine {
             readout: "slot_lm",
             calibration: cfg.calibration.source.clone(),
             resident_vram_bytes: weights.resident_vram_bytes,
+            scratch_vram_bytes: scratch.vram_bytes() + cublas.vram_bytes(),
+            prefix_pool_bytes: prefix_cache.pool_bytes(),
+            vram_budget_bytes: total_owned,
+            gpu_memory_utilization: ecfg.gpu_memory_utilization,
             num_quantized_layers: weights.num_quantized_layers,
             fork_mode: "batched",
             fork_max_abs_diff: None,
@@ -528,16 +976,24 @@ impl ElephantEngine {
 
         info!(
             "ElephantEngine ready in {:.2}s | sm_{} | quant={} | fp8_outer_vec={} | attn={} | \
-             resident={:.3} GiB | free={:.3} GiB | prefix_cache={:.0} MiB",
+             vram={:.2} GiB (weights={:.2}, scratch={:.2}, prefix_pool={:.2}, util={:.2}) | \
+             max_branch_tokens={}",
             t0.elapsed().as_secs_f64(),
             info.sm_code,
             info.quant_mode,
             info.fp8_outer_vec,
             info.attention,
-            info.resident_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            free_after as f64 / (1024.0 * 1024.0 * 1024.0),
-            cache_bytes as f64 / (1024.0 * 1024.0)
+            info.vram_budget_bytes as f64 / gib,
+            info.resident_vram_bytes as f64 / gib,
+            info.scratch_vram_bytes as f64 / gib,
+            info.prefix_pool_bytes as f64 / gib,
+            info.gpu_memory_utilization,
+            ecfg.max_branch_tokens,
         );
+
+        // Seal CUDA allocations BEFORE the fork self-check so startup itself verifies zero
+        // runtime device allocations on the forward path.
+        let _seal = SealGuard::seal();
 
         let mut engine = Self {
             cfg,
@@ -546,10 +1002,11 @@ impl ElephantEngine {
             weights,
             cublas,
             stream,
-            prefix_cache: PrefixCache::new(cache_bytes),
+            prefix_cache,
             scratch,
             info,
             max_branch_tokens: ecfg.max_branch_tokens,
+            max_batch_suffix_tokens: ecfg.max_batch_suffix_tokens,
             max_request_tokens: ecfg.max_request_tokens,
             media: MediaPolicy {
                 media_root: ecfg.media_root,
@@ -558,6 +1015,7 @@ impl ElephantEngine {
                 max_image_bytes: ecfg.max_image_bytes,
                 allow_private_addrs: false,
             },
+            _seal,
         };
         engine.resolve_fork_mode(fork_mode)?;
         Ok(engine)
@@ -686,7 +1144,7 @@ impl ElephantEngine {
             );
         }
 
-        let cache_key = PrefixCache::compute_key(&tok.prefix_ids, &image_hashes);
+        let cache_key = PrefixPool::compute_key(&tok.prefix_ids, &image_hashes);
         let render_s = t0.elapsed().as_secs_f64() - media_load_s;
 
         Ok(PreparedRequest {
@@ -750,7 +1208,9 @@ impl ElephantEngine {
                 max_diff = max_diff.max((a - s).abs());
             }
         }
-        // Leave no trace of the probe in the cache or its statistics.
+        // Drop the probe's Arc<PrefixState> handles so the slab entry unpins before reset.
+        drop(branches);
+        drop(prefix);
         self.prefix_cache.reset();
         Ok(max_diff)
     }
@@ -760,23 +1220,47 @@ impl ElephantEngine {
         self.info.fork_mode == "sequential"
     }
 
-    /// Runs branches honouring the fork mode: one ragged batch, or one forward per branch.
+    /// Runs branches honouring the fork mode and pre-allocated micro-batch caps (token count and
+    /// branch count), whether called from `decide` / `ask` / `bench` / `verify` or the server.
     pub fn run_branches(
         &mut self,
         branches: &[SuffixBranch],
         return_hidden: bool,
     ) -> Result<BranchOutputs> {
-        if !self.fork_sequential() {
+        if branches.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        let sequential = self.fork_sequential();
+        let max_tokens = self.max_batch_suffix_tokens;
+        let max_branches = self.scratch.max_branches;
+        if !sequential
+            && branches.len() <= max_branches
+            && branches.iter().map(|b| b.suffix_ids.len()).sum::<usize>() <= max_tokens
+        {
             return self.run_suffixes_batch(branches, return_hidden);
         }
         let mut logits = Vec::with_capacity(branches.len());
         let mut hidden = return_hidden.then(|| Vec::with_capacity(branches.len()));
-        for b in branches {
-            let (l, h) = self.run_suffixes_batch(std::slice::from_ref(b), return_hidden)?;
+        let mut cursor = 0usize;
+        while cursor < branches.len() {
+            let mut end = cursor;
+            let mut tok_sum = 0usize;
+            while end < branches.len() {
+                let l = branches[end].suffix_ids.len();
+                if end > cursor
+                    && (sequential || tok_sum + l > max_tokens || end - cursor >= max_branches)
+                {
+                    break;
+                }
+                tok_sum += l;
+                end += 1;
+            }
+            let (l, h) = self.run_suffixes_batch(&branches[cursor..end], return_hidden)?;
             logits.extend(l);
             if let (Some(dst), Some(src)) = (hidden.as_mut(), h) {
                 dst.extend(src);
             }
+            cursor = end;
         }
         Ok((logits, hidden))
     }
@@ -802,32 +1286,10 @@ impl ElephantEngine {
         )
     }
 
-    /// Rough VRAM needed to prefill a `prefix_len`-token prefix: its KV/GDN state plus scratch.
-    fn prefill_mem_estimate(prefix_len: usize) -> usize {
-        96 * 1024 * 1024 + prefix_len * 130 * 1024
-    }
-
-    /// Whether a `prefix_len`-token prefix can be prefilled now, next to the prefix states the
-    /// caller already holds, and then followed by a suffix micro-batch of `suffix_tokens`.
-    /// A cached prefix needs no new memory. Clears the prefix cache if that makes room.
-    pub fn prefix_fits(&mut self, key: &[u8; 32], prefix_len: usize, suffix_tokens: usize) -> bool {
-        if self.prefix_cache.contains(key) {
-            return true;
-        }
-        // Scratch only grows; a suffix micro-batch longer than both the current capacity and
-        // this prefill grows it further (~100 KiB per token).
-        let scratch_tokens = self.scratch.cap_tokens.max(prefix_len);
-        let need = Self::prefill_mem_estimate(prefix_len)
-            + suffix_tokens.saturating_sub(scratch_tokens) * 100 * 1024;
-        let free = || crate::cuda::mem_info().map(|(f, _)| f).unwrap_or(0);
-        if free() >= need {
-            return true;
-        }
-        if self.prefix_cache.stats().used_bytes > 0 {
-            self.prefix_cache.clear();
-            return free() >= need;
-        }
-        false
+    /// Whether a `prefix_len`-token prefix can be reserved inside the pre-allocated prefix slab
+    /// right now without disturbing live pinned prefixes held by the caller's active group.
+    pub fn prefix_fits(&mut self, key: &[u8; 32], prefix_len: usize) -> bool {
+        self.prefix_cache.can_fit(key, prefix_len)
     }
 
     pub fn get_or_prefill_prefix(
@@ -849,18 +1311,29 @@ impl ElephantEngine {
             None
         };
 
-        // If free VRAM is tight for this cold prefill, evict cached prefixes first so we never OOM.
-        let est_need = Self::prefill_mem_estimate(prep.prefix_ids.len());
-        if let Ok((free_now, _)) = crate::cuda::mem_info() {
-            if free_now < est_need && self.prefix_cache.stats().used_bytes > 0 {
-                self.prefix_cache.clear();
+        let p_len = prep.prefix_ids.len();
+        let Some((unit_off, units)) = self.prefix_cache.reserve(p_len) else {
+            bail!(
+                "prefix slab cannot reserve {} tokens ({:.1} MiB) while active group holds pins",
+                p_len,
+                self.prefix_cache.layout().bytes_for(p_len) as f64 / (1024.0 * 1024.0)
+            );
+        };
+        let state = match self.prefill_prefix_into(
+            unit_off,
+            units,
+            &prep.prefix_ids,
+            &prep.mm_token_type_ids,
+            vis_meta.as_ref(),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                self.prefix_cache.cancel_reservation(unit_off);
+                return Err(e);
             }
-        }
-
-        let state =
-            self.prefill_prefix(&prep.prefix_ids, &prep.mm_token_type_ids, vis_meta.as_ref())?;
+        };
         let arc = Arc::new(state);
-        self.prefix_cache.insert(prep.cache_key, arc.clone());
+        self.prefix_cache.commit(prep.cache_key, arc.clone());
         Ok((arc, false))
     }
 
@@ -1009,32 +1482,57 @@ impl ElephantEngine {
     }
 
     /// Block 0 Prefix Prefill: processes `prefix_ids` (+ optional vision features) through all
-    /// 32 layers and returns an immutable `PrefixState` (8 FullAttn KV pairs + 24 GDN states).
-    pub fn prefill_prefix(
+    /// 32 layers, writing the 24 GDN states and 8 FullAttn KV pairs directly into the reserved
+    /// span `(unit_off, units)` of `self.prefix_cache` with zero runtime GPU allocations.
+    fn prefill_prefix_into(
         &mut self,
+        unit_off: usize,
+        units: usize,
         prefix_ids: &[u32],
         mm_token_type_ids: &[i32],
         vis_meta: Option<&VisionBatchMeta>,
     ) -> Result<PrefixState> {
         let p_len = prefix_ids.len();
         let p_pad = align16(p_len);
+        if p_pad > self.scratch.cap_tokens {
+            bail!(
+                "prefix length {p_len} (padded {p_pad}) exceeds pre-allocated scratch capacity {}",
+                self.scratch.cap_tokens
+            );
+        }
         debug_dump_json(
             "prefix_meta",
             &serde_json::json!({ "prefix_ids": prefix_ids }),
         )?;
         DUMP_LINEAR_SEQ.store(0, std::sync::atomic::Ordering::Relaxed);
-        self.scratch
-            .ensure(p_len, &self.cfg, self.weights.quant_mode)?;
 
         // 1. Token embeddings
         self.embed_tokens_into_hidden(prefix_ids)?;
 
-        // 2. Vision encoder + scatter into prefix embeddings (if multimodal)
+        // 2. Vision encoder + scatter into prefix embeddings (if multimodal), reusing `work_arena`
+        //    and `normed` (both 100% idle before layer 0) with zero GPU allocations.
         let image_grids: &[[usize; 3]] = vis_meta.map(|m| m.grids.as_slice()).unwrap_or(&[]);
         if let Some(meta) = vis_meta {
             let vcfg = self.cfg.vision.as_ref().unwrap();
             let vw = self.weights.vision.as_ref().unwrap();
-            let vis_embeds = encode_vision_batch(vcfg, vw, meta, &self.cublas, &self.stream)?;
+            let vsc = self
+                .scratch
+                .vision
+                .as_mut()
+                .context("vision scratch not pre-allocated")?;
+            let out_h = self.cfg.text.hidden_size;
+            encode_vision_batch(
+                vcfg,
+                vw,
+                meta,
+                &mut self.scratch.work_arena,
+                vsc,
+                self.scratch
+                    .normed
+                    .slice_mut(..meta.total_llm_tokens * out_h),
+                &self.cublas,
+                &self.stream,
+            )?;
             let vis_positions: Vec<i32> = prefix_ids
                 .iter()
                 .enumerate()
@@ -1053,19 +1551,24 @@ impl ElephantEngine {
                     meta.total_llm_tokens
                 );
             }
-            let d_vis_pos = RowIndicesBuf::upload(&self.stream, &vis_positions, p_len)?;
+            let d_vis_pos = RowIndices::write_into(
+                &self.stream,
+                &mut vsc.d_scatter_pos,
+                &vis_positions,
+                p_len,
+            )?;
             cuda::mlp::scatter_vision_embeds(
                 self.scratch.hidden.as_view_mut(),
-                vis_embeds.as_view(),
-                &d_vis_pos.as_view(),
+                self.scratch.normed.slice(..meta.total_llm_tokens * out_h),
+                &d_vis_pos,
                 vis_positions.len(),
-                self.cfg.text.hidden_size,
+                out_h,
                 &self.stream,
             )
             .context("scatter_vision_embeds")?;
         }
 
-        // 3. 3D M-RoPE positions for the prefix
+        // 3. 3D M-RoPE positions for the prefix (written into pre-allocated scratch buffers)
         let merge_sz = self
             .cfg
             .vision
@@ -1093,12 +1596,6 @@ impl ElephantEngine {
                 .collect();
             std::fs::write(std::path::Path::new(&dir).join("pixel_values.bin"), bytes)?;
         }
-        let st = &self.stream;
-        let d_pos_t = cuda::upload(st, &pos_t)?;
-        let d_pos_h = cuda::upload(st, &pos_h)?;
-        let d_pos_w = cuda::upload(st, &pos_w)?;
-        let d_cu_prefix = SeqLensBuf::upload(st, &[0i32, p_len as i32])?;
-        let cu_prefix_view = d_cu_prefix.as_view();
 
         let h = self.cfg.text.hidden_size;
         let inter = self.cfg.text.intermediate_size;
@@ -1113,26 +1610,25 @@ impl ElephantEngine {
 
         let kd = self.cfg.text.gdn_key_dim();
         let vd = self.cfg.text.gdn_value_dim();
-        let cd = self.cfg.text.gdn_conv_dim();
         let kh_gdn = self.cfg.text.linear_num_key_heads;
         let vh_gdn = self.cfg.text.linear_num_value_heads;
         let v_dim_head = self.cfg.text.linear_value_head_dim;
-
-        let n_full = self.cfg.text.num_full_attention_layers();
-        let n_gdn = self.cfg.text.num_linear_attention_layers();
-        let mut full_k = Vec::with_capacity(n_full);
-        let mut full_v = Vec::with_capacity(n_full);
-        let mut gdn_recurrent = Vec::with_capacity(n_gdn);
-        let mut gdn_conv = Vec::with_capacity(n_gdn);
-        let mut cache_bytes = 0usize;
 
         let qmode = self.weights.quant_mode;
         // Fused kernels quantize activations for FP8; for BF16 and INT8 they write bf16 (INT8
         // quantizes with a Hadamard rotation in `run_linear`).
         let bf16_acts = qmode != QuantMode::Fp8;
 
+        let st = &self.stream;
         let cb = &self.cublas;
         let sc = &mut self.scratch;
+        let pool = &mut self.prefix_cache;
+
+        cuda::write(st, &pos_t, sc.d_pos_t.as_view_mut())?;
+        cuda::write(st, &pos_h, sc.d_pos_h.as_view_mut())?;
+        cuda::write(st, &pos_w, sc.d_pos_w.as_view_mut())?;
+        let cu_prefix_view = SeqLens::write_into(st, &mut sc.d_cu_prefix, &[0i32, p_len as i32])?;
+
         // Fused quantized output of the norm / SwiGLU kernels (FP8 only; see `bf16_acts`).
         macro_rules! qout {
             () => {
@@ -1148,6 +1644,9 @@ impl ElephantEngine {
                 (&mut sc.act_q, &mut sc.act_scales)
             };
         }
+
+        let mut gdn_idx = 0usize;
+        let mut full_idx = 0usize;
 
         // 4. Decoder layers (32 for elephant-1)
         for (li, layer) in self.weights.layers.iter().enumerate() {
@@ -1206,12 +1705,10 @@ impl ElephantEngine {
                         .context("prefix.gdn.ab_proj")?;
                     }
 
-                    // Allocate prefix conv state [conv_dim, 3] bf16 & recurrent state [vh, 128, 128] fp32
-                    let mut conv_state = cuda::alloc::<bf16>(st, cd * 3)?;
-                    let mut rec_state = cuda::alloc::<f32>(st, vh_gdn * 128 * 128)?;
-                    cache_bytes += conv_state.num_bytes() + rec_state.num_bytes();
-
+                    // Write prefix conv state [conv_dim, 3] bf16 directly into the pre-allocated slab.
                     {
+                        let conv_range = pool.gdn_conv_range(unit_off, gdn_idx);
+                        let mut slab_bf16 = pool.slab_mut_bf16()?;
                         let (qkvz, mut rest) = sc.work_arena.split_at_mut(sc.gdn_q.off);
                         let (mut q, mut rest) = rest.split_at_mut(sc.gdn_k.off - sc.gdn_q.off);
                         let (mut k, mut rest) = rest.split_at_mut(sc.gdn_v.off - sc.gdn_k.off);
@@ -1219,7 +1716,7 @@ impl ElephantEngine {
                         cuda::gdn::gdn_conv1d_prefix(
                             qkvz.slice(..sc.gdn_qkvz.len),
                             gdn.conv1d_w.as_view(),
-                            Some(conv_state.as_view_mut()),
+                            Some(slab_bf16.slice_mut(conv_range)),
                             cuda::gdn::ConvOut {
                                 q: q.slice_mut(..sc.gdn_q.len),
                                 k: k.slice_mut(..sc.gdn_k.len),
@@ -1233,7 +1730,10 @@ impl ElephantEngine {
                         )
                         .context("prefix.gdn_conv1d")?;
                     }
+                    // Write prefix recurrent state [vh, 128, 128] fp32 directly into the slab.
                     {
+                        let rec_range = pool.gdn_rec_range(unit_off, gdn_idx);
+                        let mut slab_f32 = pool.slab_mut_f32()?;
                         let (mut core_area, tail) = sc.work_arena.split_at_mut(sc.gdn_q.off);
                         let tail = tail.into_view();
                         let base = sc.gdn_q.off;
@@ -1250,7 +1750,7 @@ impl ElephantEngine {
                             },
                             &cu_prefix_view,
                             None,
-                            Some(rec_state.as_view_mut()),
+                            Some(slab_f32.slice_mut(rec_range)),
                             core_area.slice_mut(..sc.gdn_core.len),
                             kh_gdn,
                             vh_gdn,
@@ -1285,8 +1785,7 @@ impl ElephantEngine {
                         "prefix.gdn.out_proj",
                     )?;
 
-                    gdn_conv.push(conv_state);
-                    gdn_recurrent.push(rec_state);
+                    gdn_idx += 1;
                 }
                 TokenMixerWeights::FullAttn(attn) => {
                     Self::run_linear(
@@ -1301,12 +1800,13 @@ impl ElephantEngine {
                         "prefix.attn.qkv_proj",
                     )?;
 
-                    // Allocate head-major KV cache [kvh, P, 256] bf16
-                    let mut k_cache = cuda::alloc::<bf16>(st, kvh * p_len * hd)?;
-                    let mut v_cache = cuda::alloc::<bf16>(st, kvh * p_len * hd)?;
-                    cache_bytes += k_cache.num_bytes() + v_cache.num_bytes();
-
+                    // Write head-major KV cache [kvh, P, 256] bf16 directly into the slab.
                     {
+                        let (k_range, v_range) = pool.full_kv_ranges(unit_off, p_len, full_idx);
+                        let mut slab_bf16 = pool.slab_mut_bf16()?;
+                        let (_, mut kv_tail) = slab_bf16.split_at_mut(k_range.start);
+                        let (mut k_mut, mut v_rest) =
+                            kv_tail.split_at_mut(v_range.start - k_range.start);
                         let (raw, mut rest) = sc.work_arena.split_at_mut(sc.attn_q.off);
                         let (mut q, mut rest) = rest.split_at_mut(sc.attn_gate.off - sc.attn_q.off);
                         cuda::rope::attn_qkv_prep(
@@ -1325,16 +1825,22 @@ impl ElephantEngine {
                             raw.slice(..sc.attn_qkv_raw.len),
                             attn.q_norm_w.as_view(),
                             attn.k_norm_w.as_view(),
-                            (d_pos_t.as_view(), d_pos_h.as_view(), d_pos_w.as_view()),
+                            (
+                                sc.d_pos_t.slice(..p_len),
+                                sc.d_pos_h.slice(..p_len),
+                                sc.d_pos_w.slice(..p_len),
+                            ),
                             q.slice_mut(..sc.attn_q.len),
                             rest.slice_mut(..sc.attn_gate.len),
-                            k_cache.as_view_mut(),
-                            v_cache.as_view_mut(),
+                            k_mut.slice_mut(..k_range.len()),
+                            v_rest.slice_mut(..v_range.len()),
                             st,
                         )
                         .context("prefix.attn_qkv_prep")?;
                     }
                     {
+                        let k_view = pool.full_k_view_at(unit_off, p_len, full_idx)?;
+                        let v_view = pool.full_v_view_at(unit_off, p_len, full_idx)?;
                         let (mut out_area, tail) = sc.work_arena.split_at_mut(sc.attn_q.off);
                         let tail = tail.into_view();
                         let base = sc.attn_q.off;
@@ -1342,8 +1848,8 @@ impl ElephantEngine {
                         cuda::attention::attn_prefill_d256(
                             r_tail(sc.attn_q),
                             r_tail(sc.attn_gate),
-                            k_cache.as_view(),
-                            v_cache.as_view(),
+                            k_view,
+                            v_view,
                             out_area.slice_mut(..sc.attn_out.len),
                             p_len,
                             qh,
@@ -1375,8 +1881,7 @@ impl ElephantEngine {
                         "prefix.attn.o_proj",
                     )?;
 
-                    full_k.push(k_cache);
-                    full_v.push(v_cache);
+                    full_idx += 1;
                 }
             }
 
@@ -1438,11 +1943,8 @@ impl ElephantEngine {
         Ok(PrefixState {
             prefix_len: p_len,
             rope_delta,
-            full_k,
-            full_v,
-            gdn_recurrent,
-            gdn_conv,
-            vram_bytes: cache_bytes,
+            unit_off,
+            units,
         })
     }
 
@@ -1462,16 +1964,24 @@ impl ElephantEngine {
         let num_branches = branches.len();
         let total_t: usize = branches.iter().map(|b| b.suffix_ids.len()).sum();
         let t_pad = align16(total_t);
+        if t_pad > self.scratch.cap_tokens {
+            bail!(
+                "suffix batch tokens {total_t} (padded {t_pad}) exceeds pre-allocated scratch \
+                 capacity {}",
+                self.scratch.cap_tokens
+            );
+        }
+        if num_branches > self.scratch.max_branches {
+            bail!(
+                "suffix batch branch count {num_branches} exceeds pre-allocated cap {}",
+                self.scratch.max_branches
+            );
+        }
         let h = self.cfg.text.hidden_size;
         let n_slots_all = self.tokenizer.slot_ids.len();
         let n_full = self.cfg.text.num_full_attention_layers();
         let n_gdn = self.cfg.text.num_linear_attention_layers();
         let n_ptr_tables = 2 * n_full + 2 * n_gdn;
-
-        self.scratch
-            .ensure(total_t, &self.cfg, self.weights.quant_mode)?;
-        self.scratch
-            .ensure_suffix_meta(num_branches, total_t, n_ptr_tables, h, n_slots_all)?;
 
         let mut all_ids = Vec::with_capacity(total_t);
         let mut cu_seqlens = Vec::with_capacity(num_branches + 1);
@@ -1517,6 +2027,7 @@ impl ElephantEngine {
         let st = &self.stream;
         let cb = &self.cublas;
         let sc = &mut self.scratch;
+        let pool = &self.prefix_cache;
         let d_cu = SeqLens::write_into(st, &mut sc.d_cu, &cu_seqlens)?;
         let d_tok2br =
             TokToBranch::write_into(st, &mut sc.d_tok2br, &cu_seqlens, &token_to_branch)?;
@@ -1528,38 +2039,38 @@ impl ElephantEngine {
         let mut packer = PtrPacker::with_capacity(n_ptr_tables * num_branches);
         let k_slots: Vec<_> = (0..n_full)
             .map(|fl| {
-                packer.push_scaled(
-                    branches.iter().map(|br| br.prefix.full_k[fl].as_view()),
-                    &d_prefix_lens,
-                    kvh * hd,
-                )
+                let views: Vec<_> = branches
+                    .iter()
+                    .map(|br| pool.full_k_view(&br.prefix, fl))
+                    .collect::<Result<_>>()?;
+                packer.push_scaled(views, &d_prefix_lens, kvh * hd)
             })
             .collect::<Result<_>>()?;
         let v_slots: Vec<_> = (0..n_full)
             .map(|fl| {
-                packer.push_scaled(
-                    branches.iter().map(|br| br.prefix.full_v[fl].as_view()),
-                    &d_prefix_lens,
-                    kvh * hd,
-                )
+                let views: Vec<_> = branches
+                    .iter()
+                    .map(|br| pool.full_v_view(&br.prefix, fl))
+                    .collect::<Result<_>>()?;
+                packer.push_scaled(views, &d_prefix_lens, kvh * hd)
             })
             .collect::<Result<_>>()?;
         let rec_slots: Vec<_> = (0..n_gdn)
             .map(|gl| {
-                packer.push_fixed(
-                    branches
-                        .iter()
-                        .map(|br| br.prefix.gdn_recurrent[gl].as_view()),
-                    vh_gdn * 128 * 128,
-                )
+                let views: Vec<_> = branches
+                    .iter()
+                    .map(|br| pool.gdn_recurrent_view(&br.prefix, gl))
+                    .collect::<Result<_>>()?;
+                packer.push_fixed(views, vh_gdn * 128 * 128)
             })
             .collect::<Result<_>>()?;
         let conv_slots: Vec<_> = (0..n_gdn)
             .map(|gl| {
-                packer.push_fixed(
-                    branches.iter().map(|br| br.prefix.gdn_conv[gl].as_view()),
-                    cd * 3,
-                )
+                let views: Vec<_> = branches
+                    .iter()
+                    .map(|br| pool.gdn_conv_view(&br.prefix, gl))
+                    .collect::<Result<_>>()?;
+                packer.push_fixed(views, cd * 3)
             })
             .collect::<Result<_>>()?;
         let packed_ptrs = packer.write_into(st, &mut sc.d_ptr_table)?;

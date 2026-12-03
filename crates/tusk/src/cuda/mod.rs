@@ -20,9 +20,36 @@ pub use cublaslt::CublasContext;
 use anyhow::{Result, anyhow, bail};
 use cudarc::driver::{CudaContext, result, sys};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 static CONTEXT: OnceLock<Arc<CudaContext>> = OnceLock::new();
+static SEALED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII guard that forbids any new `cuda::alloc` or `cuda::grow_pinned` while held.
+/// `ElephantEngine` acquires one at the end of `load()` so the request path is mechanically
+/// guaranteed to do zero runtime device allocations.
+pub struct SealGuard;
+
+impl SealGuard {
+    pub fn seal() -> Self {
+        SEALED_COUNT.fetch_add(1, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for SealGuard {
+    fn drop(&mut self) {
+        SEALED_COUNT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn check_unsealed(what: &str) -> Result<()> {
+    if SEALED_COUNT.load(Ordering::Acquire) > 0 {
+        bail!("{what}: CUDA allocation attempted after engine VRAM seal");
+    }
+    Ok(())
+}
 
 /// The process's CUDA context, bound to the calling thread.
 pub fn context() -> Result<&'static Arc<CudaContext>> {
@@ -90,6 +117,7 @@ pub fn init_device(device_id: i32) -> Result<GpuInfo> {
 
 /// Free and total device memory. Unused memory cached by the stream-ordered pool is released
 /// first, so "free" matches what plain cudaMalloc/cudaFree accounting would report.
+/// Used during startup sizing only (not on the request hot path).
 pub fn mem_info() -> Result<(usize, usize)> {
     let ctx = context()?;
     // SAFETY: the default pool of the bound context's device; trimming only releases unused memory.
@@ -98,6 +126,12 @@ pub fn mem_info() -> Result<(usize, usize)> {
         sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()).result()?;
         result::mem_pool::trim_to(pool, 0)?;
     }
+    Ok(result::mem_get_info()?)
+}
+
+/// Free and total device memory without trimming the stream-ordered memory pool.
+pub fn mem_info_raw() -> Result<(usize, usize)> {
+    context()?;
     Ok(result::mem_get_info()?)
 }
 
@@ -130,8 +164,61 @@ impl<T: DeviceRepr + ValidAsZeroBits + bytemuck::Pod + Default + 'static> Pod fo
 /// kernels using it are still queued. [`mem_info`] trims the pool first, so free-memory queries
 /// still count only what tusk holds.
 pub fn alloc<T: Pod>(stream: &Stream, len: usize) -> Result<CudaSlice<T>> {
+    check_unsealed("cuda::alloc")?;
     context()?;
     Ok(stream.alloc_zeros::<T>(len)?)
+}
+
+/// A pre-allocated GPU byte slab that hands out bounds- and alignment-checked typed views.
+pub struct ByteSlab {
+    buf: CudaSlice<u8>,
+}
+
+impl ByteSlab {
+    pub fn alloc(stream: &Stream, bytes: usize) -> Result<Self> {
+        Ok(Self {
+            buf: alloc::<u8>(stream, bytes)?,
+        })
+    }
+
+    pub fn len_bytes(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Read-only typed view of `elems` elements of `T` starting at `byte_off`.
+    pub fn view<T: Pod>(&self, byte_off: usize, elems: usize) -> Result<CudaView<'_, T>> {
+        let size = size_of::<T>();
+        let align = align_of::<T>();
+        let byte_len = elems
+            .checked_mul(size)
+            .ok_or_else(|| anyhow!("ByteSlab::view size overflow"))?;
+        let end = byte_off
+            .checked_add(byte_len)
+            .ok_or_else(|| anyhow!("ByteSlab::view offset overflow"))?;
+        if !byte_off.is_multiple_of(align) || !byte_off.is_multiple_of(size) {
+            bail!("ByteSlab::view offset {byte_off} is not {align}-byte aligned");
+        }
+        if end > self.buf.len() {
+            bail!(
+                "ByteSlab::view {byte_off}..{end} exceeds slab size {}",
+                self.buf.len()
+            );
+        }
+        let slice = self.buf.slice(byte_off..end);
+        // SAFETY: `byte_off` is aligned for `T`, `end - byte_off == elems * size_of::<T>()`,
+        // every bit pattern is valid (`T: Pod`), and `self.buf` stays borrowed for `'_`.
+        unsafe { slice.transmute::<T>(elems) }
+            .ok_or_else(|| anyhow!("ByteSlab::view transmute failed"))
+    }
+
+    /// Mutable typed view over the entire slab as elements of `T` (truncated to whole elements).
+    pub fn as_mut<T: Pod>(&mut self) -> Result<CudaViewMut<'_, T>> {
+        let elems = self.buf.len() / size_of::<T>();
+        // SAFETY: CUDA allocations are at least 256-byte aligned, `elems * size_of::<T>() <= len`,
+        // every bit pattern is valid (`T: Pod`), and `self.buf` is mutably borrowed for `'_`.
+        unsafe { self.buf.transmute_mut::<T>(elems) }
+            .ok_or_else(|| anyhow!("ByteSlab::as_mut transmute failed"))
+    }
 }
 
 pub fn alloc_zeros<T: Pod>(stream: &Stream, len: usize) -> Result<CudaSlice<T>> {
@@ -638,6 +725,7 @@ pub fn grow_pinned<T: Pod>(buf: &mut Option<Pinned<T>>, len: usize) -> Result<()
     if len == 0 || buf.as_ref().is_some_and(|b| b.len() >= len) {
         return Ok(());
     }
+    check_unsealed("cuda::grow_pinned")?;
     *buf = None;
     // SAFETY: page-locked elements; every bit pattern is a valid `T` (`Pod`).
     *buf = Some(unsafe { context()?.alloc_pinned::<T>(len) }?);

@@ -71,15 +71,25 @@ struct CommonEngineArgs {
     #[arg(long)]
     no_vision: bool,
 
+    /// Fraction of total GPU VRAM pre-allocated to this tusk instance (e.g. 0.90,
+    /// or 0.45 each when co-locating two models on one GPU)
+    #[arg(long, env = "TUSK_GPU_MEMORY_UTILIZATION", default_value_t = 0.90)]
+    gpu_memory_utilization: f64,
+
     /// Maximum tokens in (prefix + single longest suffix branch)
     #[arg(long, env = "TUSK_MAX_BRANCH_TOKENS", default_value_t = 16384)]
     max_branch_tokens: usize,
+
+    /// Max packed ragged suffix tokens per GPU micro-batch (defaults to min(8192, max_branch_tokens))
+    #[arg(long, env = "TUSK_MAX_BATCH_SUFFIX_TOKENS")]
+    max_batch_suffix_tokens: Option<usize>,
 
     /// Maximum total tokens across prefix + all suffix branches in one request
     #[arg(long, env = "TUSK_MAX_REQUEST_TOKENS", default_value_t = 65536)]
     max_request_tokens: usize,
 
-    /// Prefix KV + GDN state cache budget in MiB (omit for automatic sizing)
+    /// Optional cap on cached prefix retention in MiB (omit to let the cache use the entire
+    /// pre-allocated prefix slab; 0 disables retention between batches)
     #[arg(long, env = "TUSK_PREFIX_CACHE_MB")]
     prefix_cache_mb: Option<usize>,
 
@@ -134,13 +144,19 @@ impl CommonEngineArgs {
         } else {
             None
         };
+        let max_batch_suffix_tokens = self
+            .max_batch_suffix_tokens
+            .unwrap_or_else(|| 8192.min(self.max_branch_tokens))
+            .max(64);
         EngineConfig {
             model_spec: self.model.clone(),
             device_id: self.device,
             quant: self.quant.to_mode(),
             cpu_embed_override,
             load_vision: !self.no_vision,
+            gpu_memory_utilization: self.gpu_memory_utilization,
             max_branch_tokens: self.max_branch_tokens,
+            max_batch_suffix_tokens,
             max_request_tokens: self.max_request_tokens,
             prefix_cache_mb: self.prefix_cache_mb,
             media_root: self.media_root.clone(),
@@ -194,10 +210,6 @@ enum Command {
         /// Max concurrent requests coalesced per GPU step
         #[arg(long, env = "TUSK_MAX_BATCH_REQUESTS", default_value_t = 32)]
         max_batch_requests: usize,
-
-        /// Max packed ragged suffix tokens per GPU micro-batch
-        #[arg(long, env = "TUSK_MAX_BATCH_SUFFIX_TOKENS", default_value_t = 8192)]
-        max_batch_suffix_tokens: usize,
     },
 
     /// Run a single SystemOne JSON request from a file or stdin ('-')
@@ -292,14 +304,11 @@ fn main() -> Result<()> {
             aliases,
             debias,
             max_batch_requests,
-            max_batch_suffix_tokens,
         } => {
             let engine = ElephantEngine::load(eargs.to_engine_config())?;
-            let scheduler = BatchScheduler::spawn(
-                engine,
-                max_batch_requests.max(1),
-                max_batch_suffix_tokens.max(64),
-            );
+            let max_batch_suffix_tokens = engine.max_batch_suffix_tokens;
+            let scheduler =
+                BatchScheduler::spawn(engine, max_batch_requests.max(1), max_batch_suffix_tokens);
             let mut alias_set: HashSet<String> = [
                 "jev-latest",
                 "elephant-1",

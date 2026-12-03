@@ -23,6 +23,13 @@ fn module() -> anyhow::Result<&'static Arc<CudaModule>> {
     Ok(MODULE.get_or_init(|| m))
 }
 
+/// Eagerly loads the embedded kernel fatbin into the current CUDA context (used at startup so
+/// driver module memory lands before sizing the prefix slab).
+pub fn preload_module() -> anyhow::Result<()> {
+    let _ = module()?;
+    Ok(())
+}
+
 /// A kernel in the embedded module, with cached dynamic shared-memory opt-in.
 pub(crate) struct Kernel {
     f: CudaFunction,
