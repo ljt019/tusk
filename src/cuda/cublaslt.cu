@@ -21,7 +21,7 @@ static constexpr size_t MAX_ACC_SCRATCH_BYTES = 64ULL * 1024ULL * 1024ULL; // 64
 
 // Collision-free plan key caching both descriptors and deterministic cuBLASLt heuristic algo!
 struct PlanKey {
-    int kind;   // 1 = INT8, 2 = FP8 outer_vec, 3 = FP8 scalar->fp32 fallback
+    int kind;   // 1 = INT8, 2 = FP8 outer_vec, 3 = FP8 scalar->fp32 fallback, 4 = BF16
     int M_eff;
     int N;
     int K;
@@ -187,6 +187,15 @@ static bool build_plan_descs(TuskCublasCtx* ctx, int kind, int M_eff, int N, int
 #else
         goto fail;
 #endif
+    } else if (kind == 4) {
+        // BF16 x BF16 -> BF16, fp32 accumulation
+        st = cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        if (st != CUBLAS_STATUS_SUCCESS) goto fail;
+        if (cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t)) != CUBLAS_STATUS_SUCCESS) goto fail;
+        if (cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)) != CUBLAS_STATUS_SUCCESS) goto fail;
+        if (cublasLtMatrixLayoutCreate(&plan.a_desc, CUDA_R_16BF, K, N, K) != CUBLAS_STATUS_SUCCESS) goto fail;
+        if (cublasLtMatrixLayoutCreate(&plan.b_desc, CUDA_R_16BF, K, M_eff, K) != CUBLAS_STATUS_SUCCESS) goto fail;
+        if (cublasLtMatrixLayoutCreate(&plan.c_desc, CUDA_R_16BF, N, M_eff, N) != CUBLAS_STATUS_SUCCESS) goto fail;
     } else {
         // FP8 scalar-1.0 -> FP32 fallback (compiles on CUDA 12.0+ through 13.x; SCALAR_32F is default)
         st = cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
@@ -243,16 +252,17 @@ static int fp8_scalar_max_rows(int N) {
 
 // Largest M a plan of this kind and N is ever built for; the shared algorithm is chosen there so every smaller
 // M is within what was validated (an algorithm picked at a small M can need more workspace than we have at a
-// large one). The outer-vector path is not chunked: it sees up to a full prefill (16,384 tokens by default).
+// large one). The FP8 outer-vector and BF16 paths are not chunked: they see up to a full prefill (16,384
+// tokens by default).
 static int shared_algo_reference_m(int kind, int N) {
     return kind == 3 ? fp8_scalar_max_rows(N) : 16384;
 }
 
-// Picks the algorithm for an FP8 plan. Batch invariance: one cuBLASLt algorithm per (kind, N, K), chosen at a
-// fixed reference M and reused for every M. Per-M heuristics pick different kernels (tile shape, split-K) for
+// Picks the algorithm for an FP8 or BF16 plan. Batch invariance: one cuBLASLt algorithm per (kind, N, K),
+// chosen at a fixed reference M and reused for every M. Per-M heuristics pick different kernels (tile shape, split-K) for
 // different batch sizes, which changes each output element's summation order, so a token's result would
 // depend on what else was batched with it. FP8's coarse rounding then amplifies those last-bit differences.
-static bool select_shared_fp8_algo(TuskCublasCtx* ctx, int kind, int M_eff, int N, int K, CachedPlan& plan) {
+static bool select_shared_algo(TuskCublasCtx* ctx, int kind, int M_eff, int N, int K, CachedPlan& plan) {
     const int M_REF = shared_algo_reference_m(kind, N);
     ShapeKey skey{kind, N, K};
     auto it = ctx->shared_algos.find(skey);
@@ -263,7 +273,7 @@ static bool select_shared_fp8_algo(TuskCublasCtx* ctx, int kind, int M_eff, int 
             shared.ok = select_deterministic_heuristic(ctx, ref.desc, ref.a_desc, ref.b_desc, ref.c_desc,
                                                        &shared.algo);
             // Some cuBLASLt/driver versions for sm_89/sm_120 FP8 only offer FAST_ACCUM=1 algorithms
-            if (!shared.ok) {
+            if (!shared.ok && (kind == 2 || kind == 3)) {
                 int8_t fast_accum = 1;
                 if (cublasLtMatmulDescSetAttribute(ref.desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum,
                                                    sizeof(fast_accum)) == CUBLAS_STATUS_SUCCESS) {
@@ -297,9 +307,9 @@ static bool select_shared_fp8_algo(TuskCublasCtx* ctx, int kind, int M_eff, int 
     // The shared algorithm cannot run this M: fall back to a per-M choice. Correct, but this shape is no
     // longer batch-invariant, so say so.
     std::fprintf(stderr,
-                 "[tusk gemm] warning: shared FP8 algorithm rejected for M_eff=%d N=%d K=%d (status %d); "
+                 "[tusk gemm] warning: shared algorithm (kind %d) rejected for M_eff=%d N=%d K=%d (status %d); "
                  "using a per-M algorithm, results for this shape may vary with batch size\n",
-                 M_eff, N, K, static_cast<int>(st));
+                 kind, M_eff, N, K, static_cast<int>(st));
     bool ok = select_deterministic_heuristic(ctx, plan.desc, plan.a_desc, plan.b_desc, plan.c_desc, &plan.algo);
     if (ok) log_algo("per-M fallback", kind, M_eff, N, K, plan.algo, shared.fast_accum);
     return ok;
@@ -316,8 +326,8 @@ static CachedPlan* get_or_build_plan(TuskCublasCtx* ctx, int kind, int M_eff, in
     if (!build_plan_descs(ctx, kind, M_eff, N, K, plan)) {
         return nullptr;
     }
-    if (kind == 2 || kind == 3) {
-        plan.has_algo = select_shared_fp8_algo(ctx, kind, M_eff, N, K, plan);
+    if (kind == 2 || kind == 3 || kind == 4) {
+        plan.has_algo = select_shared_algo(ctx, kind, M_eff, N, K, plan);
     } else {
         // INT8 accumulates exactly in int32, so any algorithm gives identical results for every M.
         plan.has_algo = select_deterministic_heuristic(
@@ -542,12 +552,30 @@ int tusk_gemm_bf16(
     cudaStream_t stream
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
+    float alpha = 1.0f, beta = 0.0f;
+    // cuBLASLt with one shared algorithm per (N, K), so results do not depend on M (batch composition).
+    CachedPlan* plan = get_or_build_plan(ctx, 4, M, N, K);
+    if (plan && plan->has_algo) {
+        cublasStatus_t lst = cublasLtMatmul(
+            ctx->lt, plan->desc,
+            &alpha,
+            w_bf16, plan->a_desc,
+            x_bf16, plan->b_desc,
+            &beta,
+            y_bf16, plan->c_desc,
+            y_bf16, plan->c_desc,
+            &plan->algo,
+            ctx->workspace, ctx->workspace_bytes,
+            stream
+        );
+        return (lst == CUBLAS_STATUS_SUCCESS) ? 0 : static_cast<int>(lst);
+    }
+    // No cuBLASLt algorithm for this shape: plain cuBLAS (correct, but not batch-invariant).
     if (ctx->last_blas_stream != stream) {
         cublasStatus_t sst = cublasSetStream(ctx->blas, stream);
         if (sst != CUBLAS_STATUS_SUCCESS) return static_cast<int>(sst);
         ctx->last_blas_stream = stream;
     }
-    float alpha = 1.0f, beta = 0.0f;
     cublasStatus_t st = cublasGemmEx(
         ctx->blas,
         CUBLAS_OP_T, CUBLAS_OP_N,

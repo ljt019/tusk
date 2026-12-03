@@ -1449,6 +1449,56 @@ mod gpu_tests {
         }
     }
 
+    /// BF16 GEMM with weight `[n, k]`: all rows packed in one call vs each branch alone; returns per
+    /// branch the max |packed - solo|.
+    fn bf16_packed_vs_solo(
+        stream: &CudaStream,
+        cublas: &CublasContext,
+        lens: &[usize],
+        n: usize,
+        k: usize,
+    ) -> Vec<f32> {
+        let total_t: usize = lens.iter().sum();
+        let w_bf16 = f32_to_bf16_vec(&det_vec(n * k, 201, 0.2));
+        let x_bf16 = f32_to_bf16_vec(&det_vec(total_t * k, 202, 1.0));
+        let d_w = DeviceBuffer::from_slice(&w_bf16).unwrap();
+        let run = |x: &[bf16], rows: usize| -> Vec<bf16> {
+            let d_x = DeviceBuffer::from_slice(x).unwrap();
+            let d_y = DeviceBuffer::alloc(rows * n * 2).unwrap();
+            let rc = unsafe {
+                ffi::tusk_gemm_bf16(
+                    cublas.raw(),
+                    d_x.as_ptr(),
+                    d_w.as_ptr(),
+                    d_y.as_mut_ptr(),
+                    rows as i32,
+                    n as i32,
+                    k as i32,
+                    stream.raw(),
+                )
+            };
+            assert_eq!(rc, 0, "BF16 GEMM failed");
+            stream.synchronize().unwrap();
+            let mut y = vec![bf16::ZERO; rows * n];
+            d_y.copy_to_host(&mut y).unwrap();
+            y
+        };
+        let packed = run(&x_bf16, total_t);
+        let mut off = 0usize;
+        lens.iter()
+            .map(|&blen| {
+                let solo = run(&x_bf16[off * k..(off + blen) * k], blen);
+                let d = solo
+                    .iter()
+                    .zip(&packed[off * n..(off + blen) * n])
+                    .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+                    .fold(0.0_f32, f32::max);
+                off += blen;
+                d
+            })
+            .collect()
+    }
+
     /// W8A8 GEMM with weight `[n, k]`: runs all rows packed in one call, then each branch alone, and
     /// returns per branch the max |packed - solo| over its outputs.
     fn w8a8_packed_vs_solo(
@@ -1629,62 +1679,25 @@ mod gpu_tests {
             );
         }
 
-        // 2) BF16 GEMM (in_proj_a: K=4096, N=32) packed(228) vs solo(63, 88, 77)
-        {
-            let k = 4096usize;
-            let n = 32usize;
-            let w_bf16 = f32_to_bf16_vec(&det_vec(n * k, 201, 0.2));
-            let x_bf16 = f32_to_bf16_vec(&det_vec(total_t * k, 202, 1.0));
-            let d_w = DeviceBuffer::from_slice(&w_bf16).unwrap();
-            let d_x_all = DeviceBuffer::from_slice(&x_bf16).unwrap();
-            let d_y_all = DeviceBuffer::alloc(total_t * n * 2).unwrap();
-            unsafe {
-                assert_eq!(
-                    ffi::tusk_gemm_bf16(
-                        cublas.raw(),
-                        d_x_all.as_ptr(),
-                        d_w.as_ptr(),
-                        d_y_all.as_mut_ptr(),
-                        total_t as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw()
-                    ),
-                    0
+        // 2) BF16 GEMMs (--quant bf16 linears and the vision tower): one shared cuBLASLt algorithm per
+        //    shape makes them bit-exact across M too. Small N, a real projection, and prefill-sized
+        //    batches at the MLP down_proj shape.
+        let big = [2105usize, 1500, 700];
+        for (lens_case, n, k) in [
+            (&lens[..], 32, 4096),
+            (&lens[..], 12288, 4096),
+            (&big[..], 4096, 12288),
+        ] {
+            let total: usize = lens_case.iter().sum();
+            for (bi, d) in bf16_packed_vs_solo(&stream, &cublas, lens_case, n, k)
+                .iter()
+                .enumerate()
+            {
+                println!(
+                    "BF16 GEMM N={n} K={k} branch {bi} (M={} vs {total}): max_diff = {d:.6e}",
+                    lens_case[bi]
                 );
-            }
-            stream.synchronize().unwrap();
-            let mut hy_all = vec![bf16::ZERO; total_t * n];
-            d_y_all.copy_to_host(&mut hy_all).unwrap();
-
-            let mut off = 0usize;
-            for (bi, &blen) in lens.iter().enumerate() {
-                let d_xb = DeviceBuffer::from_slice(&x_bf16[off * k..(off + blen) * k]).unwrap();
-                let d_yb = DeviceBuffer::alloc(blen * n * 2).unwrap();
-                unsafe {
-                    assert_eq!(
-                        ffi::tusk_gemm_bf16(
-                            cublas.raw(),
-                            d_xb.as_ptr(),
-                            d_w.as_ptr(),
-                            d_yb.as_mut_ptr(),
-                            blen as i32,
-                            n as i32,
-                            k as i32,
-                            stream.raw()
-                        ),
-                        0
-                    );
-                }
-                stream.synchronize().unwrap();
-                let mut hyb = vec![bf16::ZERO; blen * n];
-                d_yb.copy_to_host(&mut hyb).unwrap();
-                let mut max_d = 0.0_f32;
-                for i in 0..(blen * n) {
-                    max_d = max_d.max((hy_all[off * n + i].to_f32() - hyb[i].to_f32()).abs());
-                }
-                println!("BF16 GEMM (N=32) branch {bi} (M={blen} vs 228): max_diff = {max_d:.6e}");
-                off += blen;
+                assert_eq!(*d, 0.0, "BF16 GEMM must be bit-exact across M!");
             }
         }
 
