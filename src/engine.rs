@@ -111,6 +111,38 @@ struct ScratchBuffers {
     d_logits: DeviceBuffer,
 }
 
+/// Debug aid: when `TUSK_DUMP_DIR` is set, writes the first `rows` rows of `buf` (bf16 `[rows, h]`)
+/// to `<dir>/<tag>.bin`. Used to compare per-layer hidden states against a reference model.
+fn debug_dump_bf16(
+    stream: &CudaStream,
+    buf: &DeviceBuffer,
+    rows: usize,
+    h: usize,
+    tag: &str,
+) -> Result<()> {
+    let Some(dir) = std::env::var_os("TUSK_DUMP_DIR") else {
+        return Ok(());
+    };
+    stream.synchronize()?;
+    let mut host = vec![0u16; rows * h];
+    buf.copy_to_host(&mut host)?;
+    let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(std::path::Path::new(&dir).join(format!("{tag}.bin")), bytes)?;
+    Ok(())
+}
+
+/// Debug aid: writes a JSON value to `<TUSK_DUMP_DIR>/<tag>.json` when the variable is set.
+fn debug_dump_json(tag: &str, value: &serde_json::Value) -> Result<()> {
+    let Some(dir) = std::env::var_os("TUSK_DUMP_DIR") else {
+        return Ok(());
+    };
+    std::fs::write(
+        std::path::Path::new(&dir).join(format!("{tag}.json")),
+        serde_json::to_vec(value)?,
+    )?;
+    Ok(())
+}
+
 impl ScratchBuffers {
     fn new() -> Result<Self> {
         Ok(Self {
@@ -960,6 +992,10 @@ impl ElephantEngine {
     ) -> Result<PrefixState> {
         let p_len = prefix_ids.len();
         let p_pad = align16(p_len);
+        debug_dump_json(
+            "prefix_meta",
+            &serde_json::json!({ "prefix_ids": prefix_ids }),
+        )?;
         self.scratch
             .ensure(p_len, &self.cfg, self.weights.quant_mode)?;
 
@@ -1087,6 +1123,13 @@ impl ElephantEngine {
                     "prefix.input_layernorm",
                 )?;
             }
+            debug_dump_bf16(
+                &self.stream,
+                &self.scratch.hidden,
+                p_len,
+                h,
+                &format!("prefix_L{li:02}"),
+            )?;
 
             match &layer.mixer {
                 TokenMixerWeights::Gdn(gdn) => {
@@ -1542,6 +1585,13 @@ impl ElephantEngine {
                     "suffix.input_layernorm",
                 )?;
             }
+            debug_dump_bf16(
+                &self.stream,
+                &self.scratch.hidden,
+                total_t,
+                h,
+                &format!("suffix_L{li:02}"),
+            )?;
 
             match &layer.mixer {
                 TokenMixerWeights::Gdn(gdn) => {
@@ -1872,6 +1922,16 @@ impl ElephantEngine {
 
         // Synchronize BEFORE dropping stack-allocated H2D source Vecs (cu_seqlens, host_ptrs, etc.)
         self.stream.synchronize()?;
+        debug_dump_json(
+            "suffix_meta",
+            &serde_json::json!({
+                "suffix_ids": all_ids,
+                "cu_seqlens": cu_seqlens,
+                "prefix_lens": prefix_lens,
+                "slot_ids": self.tokenizer.slot_ids,
+                "logits": host_logits,
+            }),
+        )?;
         drop((
             cu_seqlens,
             token_to_branch,
