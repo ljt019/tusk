@@ -21,24 +21,27 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt
       - run: cargo fmt --all --check
+      - run: cargo fmt --manifest-path crates/tusk-kernels/Cargo.toml --check
 
   build-test:
     name: build, clippy, test
     runs-on: ubuntu-24.04
     env:
       TUSK_CUDA_ARCHS: "86"
-      CUDA_NVCC: /usr/local/cuda-12.9/bin/nvcc
-      CUDA_INCLUDE_DIRS: /usr/local/cuda-12.9/include
-      CUDA_LIB_DIRS: /usr/local/cuda-12.9/lib64
-      LD_LIBRARY_PATH: /usr/local/cuda-12.9/lib64
+      # cuda-oxide's codegen backend uses unstable rustc internals.
+      RUSTC_BOOTSTRAP: "1"
+      # Keep in step with crates/tusk-kernels/Cargo.toml.
+      CUDA_RUST_REV: 32b93c104dc6e6445a9884f8e16f4862f2da951f
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install CUDA toolkit (nvcc, cudart, cuBLAS)
+      # ptxas, fatbinary and libdevice come with cuda-nvcc. The CUDA driver, cuBLAS and cuBLASLt
+      # are loaded at run time (cudarc), so nothing else is needed to build.
+      - name: Install CUDA toolkit
         run: |
           curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
@@ -46,16 +49,23 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             cuda-nvcc-"${CUDA_VERSION}" \
-            cuda-cudart-dev-"${CUDA_VERSION}" \
-            cuda-cccl-"${CUDA_VERSION}" \
-            libcublas-dev-"${CUDA_VERSION}"
+            libffi-dev libxml2-dev libzstd-dev zlib1g-dev
           echo "${CUDA_HOME}/bin" >> "$GITHUB_PATH"
 
-      - uses: dtolnay/rust-toolchain@stable
+      # crates/tusk-kernels/rust-toolchain.toml pins 1.99.1 with rustc-dev and llvm-tools for cuda-oxide.
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
-          components: clippy
+          components: rust-src, rustc-dev, llvm-tools, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: ~/.cargo/cuda-oxide
+
+      - name: Install cargo-oxide
+        run: |
+          if ! command -v cargo-oxide >/dev/null; then
+            cargo install --locked --git https://github.com/NVIDIA/cuda-rust.git --rev "$CUDA_RUST_REV" cargo-oxide
+          fi
 
       - name: Clippy
         run: cargo clippy --all-targets --locked

@@ -1,34 +1,8 @@
-[package]
-name = "tusk"
-version = "0.1.0"
-edition = "2024"
-description = "Dedicated Rust + CUDA inference engine for baselabs/elephant-1 decision model"
-license = "MIT"
-build = "build.rs"
-
-[dependencies]
-anyhow = "1"
-axum = "0.8"
-base64 = "0.22"
-blake3 = "1"
-clap = { version = "4", features = ["derive", "env"] }
-half = { version = "2", features = ["bytemuck"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
-indexmap = { version = "2", features = ["serde"] }
-memmap2 = "0.9"
-parking_lot = "0.12"
-rayon = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
-safetensors = "0.4"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.11"
-thiserror = "2"
-tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
-tokio = { version = "1", features = ["full"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1", features = ["v4"] }
+[workspace]
+resolver = "3"
+members = ["crates/tusk"]
+# Compiled to PTX by cuda-oxide from crates/tusk/build.rs, never by the host toolchain.
+exclude = ["crates/tusk-kernels"]
 
 [profile.release]
 opt-level = 3
