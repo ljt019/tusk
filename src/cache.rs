@@ -111,6 +111,11 @@ impl PrefixCache {
         self.lru.push_back(key);
     }
 
+    /// Drops every entry and zeroes the statistics.
+    pub fn reset(&mut self) {
+        *self = Self::new(self.max_bytes);
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.lru.clear();

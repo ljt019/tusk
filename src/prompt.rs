@@ -266,7 +266,10 @@ pub fn expand_media_placeholders(user_text: &str, media: &[MediaItem]) -> Result
                 if kind == "image" {
                     out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
                 } else {
-                    out.push_str("<|vision_start|><|video_pad|><|vision_end|>");
+                    let MediaItem::Video { frames, fps } = &media[n - 1] else {
+                        unreachable!("kind checked above");
+                    };
+                    out.push_str(&video_block(frames.len(), crate::media::video_fps(*fps)?));
                 }
                 seen.push(n);
                 pos = end;
@@ -289,6 +292,21 @@ pub fn expand_media_placeholders(user_text: &str, media: &[MediaItem]) -> Result
         );
     }
     Ok(out)
+}
+
+/// The chat template's `<|vision_start|><|video_pad|><|vision_end|>` with the pad replaced the way
+/// transformers' Qwen3VLProcessor replaces it: one `<{t:.1f} seconds>` + vision block per temporal
+/// patch (each pad is later expanded to that patch's merged token count). The template's own start
+/// and end tokens stay around the per-patch blocks, as in qev's (and training's) prompts.
+fn video_block(num_frames: usize, fps: f64) -> String {
+    let mut out = String::from("<|vision_start|>");
+    for t in crate::media::video_timestamps(num_frames, fps) {
+        out.push('<');
+        out.push_str(&crate::media::format_seconds(t));
+        out.push_str(" seconds><|vision_start|><|video_pad|><|vision_end|>");
+    }
+    out.push_str("<|vision_end|>");
+    out
 }
 
 fn parse_placeholder_num(after_colon: &str) -> Option<(usize, usize)> {
@@ -390,14 +408,15 @@ impl ElephantTokenizer {
     /// Tokenizes a shared prefix and all question suffixes, enforcing the exact
     /// block-bidirectional boundary invariant (`qev/engine.py:_split` & `qev/readout.py:token_layout`):
     /// the longest common token prefix across branches MUST equal the exact character-offset boundary
-    /// at `suffix_start`. Also expands each `<|image_pad|>` token to `image_token_counts[i]` copies
-    /// and returns `mm_token_type_ids` (`0` = text, `1` = image) for `get_rope_index`.
+    /// at `suffix_start`. Also expands the i-th `<|image_pad|>` / `<|video_pad|>` token (in prompt
+    /// order) to `vision_token_counts[i]` copies and returns `mm_token_type_ids` (`0` = text,
+    /// `1` = image, `2` = video) for `get_rope_index`.
     pub fn split_prefix_and_suffixes(
         &self,
         state: &Value,
         rendered: &[RenderedQuestion],
         media: &[MediaItem],
-        image_token_counts: &[usize],
+        vision_token_counts: &[usize],
         enforce_noncausal_boundary: bool,
     ) -> Result<TokenizedRequest> {
         let mut prompts = Vec::with_capacity(rendered.len());
@@ -470,30 +489,37 @@ impl ElephantTokenizer {
             }
         }
 
-        // Expand `<|image_pad|>` tokens in the prefix to match each image's merged visual token count
+        // Expand each vision pad in the prefix to its merged visual token count
         let mut prefix_ids =
-            Vec::with_capacity(prefix_unexpanded.len() + image_token_counts.iter().sum::<usize>());
+            Vec::with_capacity(prefix_unexpanded.len() + vision_token_counts.iter().sum::<usize>());
         let mut mm_token_type_ids = Vec::with_capacity(prefix_ids.capacity());
-        let mut img_idx = 0usize;
+        let mut vis_idx = 0usize;
         for &tok in &prefix_unexpanded {
-            if tok == self.image_token_id {
-                let count = *image_token_counts
-                    .get(img_idx)
-                    .context("more <|image_pad|> tokens than loaded images")?;
-                img_idx += 1;
-                for _ in 0..count {
-                    prefix_ids.push(self.image_token_id);
-                    mm_token_type_ids.push(1i32);
-                }
+            let kind = if tok == self.image_token_id {
+                1
+            } else if tok == self.video_token_id {
+                2
             } else {
+                0
+            };
+            if kind == 0 {
                 prefix_ids.push(tok);
                 mm_token_type_ids.push(0i32);
+                continue;
+            }
+            let count = *vision_token_counts
+                .get(vis_idx)
+                .context("more vision pad tokens than loaded images and video patches")?;
+            vis_idx += 1;
+            for _ in 0..count {
+                prefix_ids.push(tok);
+                mm_token_type_ids.push(kind);
             }
         }
-        if img_idx != image_token_counts.len() {
+        if vis_idx != vision_token_counts.len() {
             bail!(
-                "expanded {img_idx} image placeholders, expected {}",
-                image_token_counts.len()
+                "expanded {vis_idx} vision placeholders, expected {}",
+                vision_token_counts.len()
             );
         }
 
@@ -519,6 +545,18 @@ mod tests {
     use super::*;
     use indexmap::IndexMap;
     use serde_json::json;
+
+    #[test]
+    fn test_video_block_matches_qwen3vl_processor() {
+        // transformers replaces only <|video_pad|>, so the template's start/end tokens wrap the
+        // per-patch blocks; qev's (and training's) prompts look exactly like this.
+        assert_eq!(
+            video_block(5, 2.0),
+            "<|vision_start|><0.2 seconds><|vision_start|><|video_pad|><|vision_end|>\
+             <1.2 seconds><|vision_start|><|video_pad|><|vision_end|>\
+             <2.0 seconds><|vision_start|><|video_pad|><|vision_end|><|vision_end|>"
+        );
+    }
 
     #[test]
     fn test_slot_labels_exact_256() {

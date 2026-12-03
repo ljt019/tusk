@@ -3,6 +3,7 @@ use crate::cuda::{cuda_check, ffi};
 use crate::engine::{ElephantEngine, EngineInfo, PreparedRequest, SuffixBranch};
 use crate::schema::{SystemOneRequest, SystemOneResponse};
 use anyhow::{Result, anyhow};
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,10 +18,27 @@ enum WorkerMsg {
         debug: bool,
         reply: oneshot::Sender<Result<(SystemOneResponse, Value)>>,
     },
-    Stats {
-        reply: oneshot::Sender<CacheStats>,
-    },
 }
+
+/// Snapshot taken on the GPU worker thread (CUDA's current device is per-thread) after every
+/// batch, so `/health` and `/metrics` never wait behind a running batch.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerStats {
+    pub cache: CacheStats,
+    pub gpu_free_bytes: usize,
+    pub gpu_total_bytes: usize,
+}
+
+fn worker_stats(engine: &ElephantEngine) -> WorkerStats {
+    let (gpu_free_bytes, gpu_total_bytes) = crate::cuda::mem_info().unwrap_or((0, 0));
+    WorkerStats {
+        cache: engine.cache_stats(),
+        gpu_free_bytes,
+        gpu_total_bytes,
+    }
+}
+
+const QUEUE_CAPACITY: usize = 256;
 
 /// Async continuous-batching handle to the dedicated GPU worker thread.
 /// Coalesces concurrent requests, deduplicates identical prefixes in-flight, and packs all
@@ -29,6 +47,7 @@ enum WorkerMsg {
 pub struct BatchScheduler {
     tx: mpsc::Sender<WorkerMsg>,
     pub info: Arc<EngineInfo>,
+    stats: Arc<Mutex<WorkerStats>>,
 }
 
 impl BatchScheduler {
@@ -38,7 +57,10 @@ impl BatchScheduler {
         max_batch_suffix_tokens: usize,
     ) -> Self {
         let info = Arc::new(engine.info.clone());
-        let (tx, mut rx) = mpsc::channel::<WorkerMsg>(256);
+        let (tx, mut rx) = mpsc::channel::<WorkerMsg>(QUEUE_CAPACITY);
+        // Taken on the loading thread, which has the engine's device selected.
+        let stats = Arc::new(Mutex::new(worker_stats(&engine)));
+        let worker_snapshot = stats.clone();
 
         std::thread::Builder::new()
             .name("tusk-gpu-worker".to_string())
@@ -58,25 +80,17 @@ impl BatchScheduler {
                 );
                 while let Some(first) = rx.blocking_recv() {
                     let mut decide_batch = Vec::new();
-                    match first {
-                        WorkerMsg::Stats { reply } => {
-                            let _ = reply.send(engine.cache_stats());
-                            continue;
-                        }
-                        WorkerMsg::Decide {
-                            req,
-                            debias,
-                            debug,
-                            reply,
-                        } => decide_batch.push((req, debias, debug, reply)),
-                    }
+                    let WorkerMsg::Decide {
+                        req,
+                        debias,
+                        debug,
+                        reply,
+                    } = first;
+                    decide_batch.push((req, debias, debug, reply));
 
                     // Non-blocking drain of any concurrent requests already queued
                     while decide_batch.len() < max_batch_requests {
                         match rx.try_recv() {
-                            Ok(WorkerMsg::Stats { reply }) => {
-                                let _ = reply.send(engine.cache_stats());
-                            }
                             Ok(WorkerMsg::Decide {
                                 req,
                                 debias,
@@ -88,11 +102,12 @@ impl BatchScheduler {
                     }
 
                     run_coalesced_batch(&mut engine, decide_batch, max_batch_suffix_tokens);
+                    *worker_snapshot.lock() = worker_stats(&engine);
                 }
             })
             .expect("failed to spawn tusk GPU worker thread");
 
-        Self { tx, info }
+        Self { tx, info, stats }
     }
 
     pub async fn decide(
@@ -116,15 +131,21 @@ impl BatchScheduler {
             .map_err(|_| anyhow!("GPU worker dropped reply channel"))?
     }
 
+    /// Messages queued for the GPU worker and not yet picked up.
+    pub fn queue_depth(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
+    }
+
     pub async fn cache_stats(&self) -> Result<CacheStats> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(WorkerMsg::Stats { reply: reply_tx })
-            .await
-            .map_err(|_| anyhow!("GPU worker shut down"))?;
-        reply_rx
-            .await
-            .map_err(|_| anyhow!("GPU worker dropped stats channel"))
+        Ok(self.worker_stats().await?.cache)
+    }
+
+    /// Latest worker snapshot; an error once the worker thread has exited (inference unavailable).
+    pub async fn worker_stats(&self) -> Result<WorkerStats> {
+        if self.tx.is_closed() {
+            return Err(anyhow!("GPU worker shut down"));
+        }
+        Ok(*self.stats.lock())
     }
 }
 
@@ -239,13 +260,14 @@ fn run_group(engine: &mut ElephantEngine, group: Vec<Resolved>, max_batch_suffix
         None
     };
 
+    let sequential = engine.fork_sequential();
     let mut cursor = 0usize;
     while cursor < all_branches.len() {
         let mut end = cursor;
         let mut tok_sum = 0usize;
         while end < all_branches.len() {
             let l = all_branches[end].suffix_ids.len();
-            if end > cursor && tok_sum + l > max_batch_suffix_tokens {
+            if end > cursor && (sequential || tok_sum + l > max_batch_suffix_tokens) {
                 break;
             }
             tok_sum += l;

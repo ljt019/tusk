@@ -39,7 +39,7 @@ pub fn make_solid_png_data_uri(width: u32, height: u32, rgb: [u8; 3]) -> Result<
     Ok(format!("data:image/png;base64,{b64}"))
 }
 
-fn sample_text_request() -> SystemOneRequest {
+pub(crate) fn sample_text_request() -> SystemOneRequest {
     let mut questions = IndexMap::new();
     questions.insert(
         "refund_needed".to_string(),

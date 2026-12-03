@@ -26,24 +26,33 @@ The default build is a fatbin for `sm_86`, `sm_89`, and `sm_120`. For a faster s
 TUSK_CUDA_ARCHS=86 cargo build --release
 ```
 
-### Image inputs
+### Image and video inputs
 
-Images can be sent as base64 (`data`) or a `data:` URI. Limits:
+Media goes in the request's `media` list and is referenced from the state as `<image:N>` / `<video:N>`, each item once, in order:
+
+```json
+{"type": "image", "data": "data:image/png;base64,..."}
+{"type": "video", "frames": ["data:image/jpeg;base64,...", {"url": "https://..."}], "fps": 2.0}
+```
+
+A video is a list of pre-extracted frames, 2 to 768 of them, all the same size. Each frame is a `data:` URI, a URL or a path, or an object with `data`, `url` or `path`. `fps` sets the timestamps the model sees and defaults to 1.0. Frames and images are processed exactly as transformers' Qwen3-VL processors do: the same resize and pixel values, the same per-frame token budget, and the same `<t seconds>` timestamps.
+
+Limits, which apply to every image and every video frame:
 
 - **Size:** at most 32 MiB per image (`--max-image-bytes` / `TUSK_MAX_IMAGE_BYTES`).
 - **Dimensions:** at most 8192 pixels on each side.
 
-Remote `http(s)` image URLs are **off by default**. Enable them with `--allow-remote-media` (or `TUSK_ALLOW_REMOTE_MEDIA=true`). Even then, tusk only connects to public addresses. It refuses loopback, private-network, link-local and cloud-metadata addresses, checks every redirect the same way, and ignores proxy settings.
+Remote `http(s)` URLs are **off by default**. Enable them with `--allow-remote-media` (or `TUSK_ALLOW_REMOTE_MEDIA=true`). Even then, tusk only connects to public addresses. It refuses loopback, private-network, link-local and cloud-metadata addresses, checks every redirect the same way, and ignores proxy settings.
 
 ## Testing and verification
 
 ```bash
-cargo test                      # 16 unit + CUDA GPU kernel tests
+cargo test                      # unit + CUDA GPU kernel tests
 ./target/release/tusk verify    # end-to-end cache/batch/slot/vision verification
 ./target/release/tusk bench     # cold prefill, warm cache scaling, multimodal bench
 ```
 
-To check parity against the reference implementation (qev's text engine, unquantized, with the block-bidirectional attention the checkpoint was trained with):
+To check parity against the reference implementation:
 
 ```bash
 uv run scripts/ref_oracle.py --out oracle.json                                   # CUDA, ~19 GiB VRAM
@@ -51,8 +60,6 @@ CUDA_VISIBLE_DEVICES= uv run scripts/ref_oracle.py --device cpu --out oracle.jso
 
 tusk verify --oracle oracle.json
 ```
-
-The oracle is text-only and unquantized. qev's multimodal engine, which is also its only FP8 path, uses a plain causal mask, so it is not a valid reference. tusk's quantized modes are checked against the unquantized truth within tolerance.
 
 ## Docker deployment
 
@@ -73,7 +80,7 @@ services:
       - TUSK_MODEL=baselabs/elephant-1
       - TUSK_QUANT=auto   
       - TUSK_PREFIX_CACHE_MB=8192
-      # - TUSK_ALLOW_REMOTE_MEDIA=true  # accept http(s) image URLs (see "Image inputs")
+      # - TUSK_ALLOW_REMOTE_MEDIA=true  # accept http(s) image URLs (see "Image and video inputs")
       - RUST_LOG=info
     deploy:
       resources:

@@ -1,8 +1,10 @@
+use crate::metrics::{self, Metrics};
 use crate::prompt::PROMPT_VERSION;
 use crate::scheduler::BatchScheduler;
 use crate::schema::{ModelMetadata, ModelMetadataList, SystemOneRequest};
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -19,6 +21,7 @@ pub struct AppState {
     pub model_name: String,
     pub aliases: Arc<HashSet<String>>,
     pub default_debias: usize,
+    pub metrics: Arc<Metrics>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -34,8 +37,25 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
         .route("/v1/systemone", post(systemone))
+        .route("/metrics", get(metrics_endpoint))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.metrics.clone(),
+            metrics::track,
+        ))
         .with_state(state)
+}
+
+async fn metrics_endpoint(State(st): State<AppState>) -> Response {
+    let body = metrics::render(&st.metrics, &st.scheduler, &st.model_name).await;
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        body,
+    )
+        .into_response()
 }
 
 async fn health(State(st): State<AppState>) -> Response {
@@ -68,6 +88,9 @@ async fn health(State(st): State<AppState>) -> Response {
         "multimodal": info.multimodal,
         "attention": info.attention,
         "readout": info.readout,
+        "fork_mode": info.fork_mode,
+        "fork_max_abs_diff": info.fork_max_abs_diff,
+        "calibration": info.calibration,
         "resident_vram_gib": (info.resident_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0) * 1000.0).round() / 1000.0,
         "prefix_cache": {
             "entries": cache.entries,

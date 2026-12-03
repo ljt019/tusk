@@ -290,9 +290,56 @@ fn default_size() -> ImageProcessorSize {
     }
 }
 
+/// `video_processor` section of `processor_config.json` (transformers' Qwen3VLVideoProcessor).
+#[derive(Debug, Clone, Deserialize)]
+pub struct VideoProcessorConfig {
+    #[serde(default = "default_mean")]
+    pub image_mean: [f32; 3],
+    #[serde(default = "default_std")]
+    pub image_std: [f32; 3],
+    #[serde(default = "default_patch_size")]
+    pub patch_size: usize,
+    #[serde(default = "default_merge_size")]
+    pub merge_size: usize,
+    #[serde(default = "default_temporal_patch")]
+    pub temporal_patch_size: usize,
+    #[serde(default = "default_video_size")]
+    pub size: ImageProcessorSize,
+    /// Per-frame cap in merged vision tokens, applied with `cap_pixels_per_frame` (qev sets it).
+    #[serde(default = "default_max_video_tokens")]
+    pub max_video_tokens: usize,
+}
+
+fn default_video_size() -> ImageProcessorSize {
+    ImageProcessorSize {
+        shortest_edge: 4096,
+        longest_edge: 25165824,
+    }
+}
+
+fn default_max_video_tokens() -> usize {
+    768
+}
+
+impl Default for VideoProcessorConfig {
+    fn default() -> Self {
+        Self {
+            image_mean: default_mean(),
+            image_std: default_std(),
+            patch_size: default_patch_size(),
+            merge_size: default_merge_size(),
+            temporal_patch_size: default_temporal_patch(),
+            size: default_video_size(),
+            max_video_tokens: default_max_video_tokens(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RawProcessorConfig {
     image_processor: ImageProcessorConfig,
+    #[serde(default)]
+    video_processor: Option<VideoProcessorConfig>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -301,9 +348,47 @@ pub struct CalibrationConfig {
     pub temperatures: HashMap<String, f64>,
     #[serde(default)]
     pub source: String,
+    /// Prompt version the temperatures were fitted against (written by qev's `Calibration.save`).
+    #[serde(default)]
+    pub prompt_version: Option<String>,
 }
 
 impl CalibrationConfig {
+    /// Loads a qev `calibration.json` (`{"temperatures": {"kind" | "kind:K": T}, ...}`). Like qev,
+    /// `source` is the file it was loaded from.
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read calibration file {}", path.display()))?;
+        let mut cal: CalibrationConfig = serde_json::from_str(&text)
+            .with_context(|| format!("failed to parse calibration file {}", path.display()))?;
+        for (key, t) in &cal.temperatures {
+            if !(t.is_finite() && *t > 0.0) {
+                bail!(
+                    "calibration {}: temperature {key:?} must be a positive number, got {t}",
+                    path.display()
+                );
+            }
+        }
+        if let Some(v) = &cal.prompt_version
+            && v != crate::prompt::PROMPT_VERSION
+        {
+            tracing::warn!(
+                "calibration {} was fitted for prompt version {v:?}, but tusk renders {:?}",
+                path.display(),
+                crate::prompt::PROMPT_VERSION
+            );
+        }
+        cal.source = path.display().to_string();
+        Ok(cal)
+    }
+
+    pub fn none() -> Self {
+        Self {
+            source: "none".to_string(),
+            ..Self::default()
+        }
+    }
+
     pub fn temperature(&self, kind: &str, k: usize) -> f64 {
         if let Some(&t) = self.temperatures.get(&format!("{kind}:{k}")) {
             return t;
@@ -322,6 +407,7 @@ pub struct ModelConfig {
     pub text: TextConfig,
     pub vision: Option<VisionConfig>,
     pub image_processor: ImageProcessorConfig,
+    pub video_processor: VideoProcessorConfig,
     pub image_token_id: u32,
     pub video_token_id: u32,
     pub vision_start_token_id: u32,
@@ -403,9 +489,25 @@ impl ModelConfig {
         }
 
         let proc_path = model_dir.join("processor_config.json");
-        let image_processor = if proc_path.exists() {
+        let raw_proc = if proc_path.exists() {
             let s = std::fs::read_to_string(&proc_path)?;
-            serde_json::from_str::<RawProcessorConfig>(&s)?.image_processor
+            Some(serde_json::from_str::<RawProcessorConfig>(&s)?)
+        } else {
+            None
+        };
+        let video_processor = raw_proc
+            .as_ref()
+            .and_then(|p| p.video_processor.clone())
+            .unwrap_or_default();
+        if video_processor.temporal_patch_size != crate::media::VIDEO_TEMPORAL_PATCH {
+            bail!(
+                "unsupported video temporal_patch_size {} (tusk requires {})",
+                video_processor.temporal_patch_size,
+                crate::media::VIDEO_TEMPORAL_PATCH
+            );
+        }
+        let image_processor = if let Some(p) = raw_proc {
+            p.image_processor
         } else {
             ImageProcessorConfig {
                 image_mean: default_mean(),
@@ -431,17 +533,9 @@ impl ModelConfig {
 
         let cal_path = model_dir.join("calibration.json");
         let calibration = if cal_path.exists() {
-            let s = std::fs::read_to_string(&cal_path)?;
-            let mut cal: CalibrationConfig = serde_json::from_str(&s)?;
-            if cal.source.is_empty() {
-                cal.source = cal_path.display().to_string();
-            }
-            cal
+            CalibrationConfig::load(&cal_path)?
         } else {
-            CalibrationConfig {
-                temperatures: HashMap::new(),
-                source: "none".to_string(),
-            }
+            CalibrationConfig::none()
         };
 
         if !raw.text_config.rope_parameters.mrope_interleaved {
@@ -473,6 +567,7 @@ impl ModelConfig {
             text: raw.text_config,
             vision: raw.vision_config,
             image_processor,
+            video_processor,
             image_token_id: raw.image_token_id,
             video_token_id: raw.video_token_id,
             vision_start_token_id: raw.vision_start_token_id,

@@ -3,6 +3,7 @@ mod config;
 mod cuda;
 mod engine;
 mod media;
+mod metrics;
 mod prompt;
 mod scheduler;
 mod schema;
@@ -13,7 +14,7 @@ mod weights;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use engine::{ElephantEngine, EngineConfig};
+use engine::{ElephantEngine, EngineConfig, ForkMode};
 use scheduler::BatchScheduler;
 use schema::SystemOneRequest;
 use server::{AppState, build_router};
@@ -97,6 +98,31 @@ struct CommonEngineArgs {
     /// Maximum encoded size of one image in bytes (URL downloads and base64 data)
     #[arg(long, env = "TUSK_MAX_IMAGE_BYTES", default_value_t = 32 * 1024 * 1024)]
     max_image_bytes: usize,
+
+    /// calibration.json with temperatures (default: the one next to the weights, if any)
+    #[arg(long, env = "TUSK_CALIBRATION")]
+    calibration: Option<PathBuf>,
+
+    /// How question branches run: one packed batch, one forward each, or measured at startup
+    #[arg(long, env = "TUSK_FORK_MODE", value_enum, default_value_t = ForkModeArg::Auto)]
+    fork_mode: ForkModeArg,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ForkModeArg {
+    Auto,
+    Batched,
+    Sequential,
+}
+
+impl From<ForkModeArg> for ForkMode {
+    fn from(a: ForkModeArg) -> Self {
+        match a {
+            ForkModeArg::Auto => ForkMode::Auto,
+            ForkModeArg::Batched => ForkMode::Batched,
+            ForkModeArg::Sequential => ForkMode::Sequential,
+        }
+    }
 }
 
 impl CommonEngineArgs {
@@ -121,6 +147,8 @@ impl CommonEngineArgs {
             allow_local_paths: self.allow_local_paths,
             allow_remote_media: self.allow_remote_media,
             max_image_bytes: self.max_image_bytes,
+            calibration_path: self.calibration.clone(),
+            fork_mode: self.fork_mode.into(),
         }
     }
 }
@@ -282,6 +310,7 @@ fn main() -> Result<()> {
                 model_name,
                 aliases: Arc::new(alias_set),
                 default_debias: debias.max(1),
+                metrics: metrics::Metrics::new(),
             };
             let app = build_router(state);
             let addr: SocketAddr = format!("{host}:{port}")

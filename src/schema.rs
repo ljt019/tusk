@@ -74,7 +74,7 @@ pub enum MediaItem {
     Video {
         frames: Vec<Value>,
         #[serde(default)]
-        fps: Option<f32>,
+        fps: Option<f64>,
     },
 }
 

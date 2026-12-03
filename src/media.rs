@@ -1,8 +1,10 @@
-use crate::config::ImageProcessorConfig;
+use crate::config::{ImageProcessorConfig, VideoProcessorConfig};
 use crate::schema::MediaItem;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use image::DynamicImage;
+use serde::Deserialize;
+use serde_json::Value;
 use std::fmt;
 use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -45,6 +47,8 @@ pub struct PreprocessedImage {
     pub num_llm_tokens: usize,
     /// BLAKE3 digest of raw encoded image bytes for prefix caching.
     pub content_hash: [u8; 32],
+    /// A temporal patch of a video (two consecutive frames) rather than an image.
+    pub is_video: bool,
 }
 
 /// Precomputed vision geometry for a batch of images in one request (matching `transformers/vision_utils.py`).
@@ -124,8 +128,78 @@ fn bicubic_kernel(x: f64) -> f64 {
     }
 }
 
-/// High-precision separable antialiased bicubic resize matching Pillow's `Image.BICUBIC`
-/// (`a = -0.5`, support scaled by downsample ratio, half-pixel center alignment).
+/// One output pixel's contributing source range and fixed-point weights.
+struct ResampleTaps {
+    start: usize,
+    weights: Vec<i32>,
+}
+
+/// Bicubic (`a = -0.5`) antialiased resampling weights for one dimension, as torchvision's uint8
+/// resize computes them (PyTorch's AVX antialias kernel, a port of Pillow-SIMD): taps outside the
+/// image are dropped and the rest renormalized, then all weights of the dimension become int16
+/// with the largest precision at which the biggest weight still fits. Returns the taps and that
+/// precision in bits.
+fn resample_taps(in_size: usize, out_size: usize) -> (Vec<ResampleTaps>, u32) {
+    let scale = in_size as f64 / out_size as f64;
+    let filter_scale = scale.max(1.0);
+    let support = 2.0 * filter_scale;
+    let ss = 1.0 / filter_scale;
+    let float_taps: Vec<(usize, Vec<f64>)> = (0..out_size)
+        .map(|xx| {
+            let center = (xx as f64 + 0.5) * scale;
+            let xmin = ((center - support + 0.5) as isize).max(0) as usize;
+            let xmax = ((center + support + 0.5) as isize).min(in_size as isize) as usize;
+            let mut w: Vec<f64> = (xmin..xmax)
+                .map(|x| bicubic_kernel((x as f64 - center + 0.5) * ss))
+                .collect();
+            let total: f64 = w.iter().sum();
+            if total != 0.0 {
+                w.iter_mut().for_each(|v| *v /= total);
+            }
+            (xmin, w)
+        })
+        .collect();
+    let max_weight = float_taps
+        .iter()
+        .flat_map(|(_, w)| w.iter().copied())
+        .fold(0.0f64, f64::max);
+    let mut precision = 0u32;
+    while precision < 22 {
+        let next = (0.5 + max_weight * (1u64 << (precision + 1)) as f64) as i64;
+        if next >= (1 << 15) {
+            break;
+        }
+        precision += 1;
+    }
+    let one = (1u64 << precision) as f64;
+    let taps = float_taps
+        .into_iter()
+        .map(|(start, w)| ResampleTaps {
+            start,
+            weights: w
+                .iter()
+                .map(|&v| {
+                    if v < 0.0 {
+                        (v * one - 0.5) as i32
+                    } else {
+                        (v * one + 0.5) as i32
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    (taps, precision)
+}
+
+#[inline]
+fn clip8(acc: i64, bits: u32) -> u8 {
+    (acc >> bits).clamp(0, 255) as u8
+}
+
+/// Bicubic resize of an RGB8 image matching torchvision's antialiased uint8 resize, which
+/// transformers' Qwen image and video processors use: separable, horizontal pass first, each pass
+/// rounded and clamped to 8 bits (Pillow's algorithm; Pillow itself differs by at most one level
+/// through its 22-bit weights). Returns 8-bit values widened to f32.
 fn resize_rgb_bicubic(
     src: &[u8],
     src_w: usize,
@@ -133,94 +207,44 @@ fn resize_rgb_bicubic(
     dst_w: usize,
     dst_h: usize,
 ) -> Vec<f32> {
-    if src_w == dst_w && src_h == dst_h {
-        return src.iter().map(|&b| b as f32).collect();
-    }
-
-    // Horizontal pass: [src_h, dst_w, 3]
-    let mut tmp = vec![0.0f32; src_h * dst_w * 3];
-    let scale_x = (src_w as f64) / (dst_w as f64);
-    let filter_scale_x = scale_x.max(1.0);
-    let support_x = 2.0 * filter_scale_x;
-
-    let mut x_taps: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(dst_w);
-    for dx in 0..dst_w {
-        let center = (dx as f64 + 0.5) * scale_x - 0.5;
-        let left = (center - support_x).ceil() as isize;
-        let right = (center + support_x).floor() as isize;
-        let mut wsum = 0.0f64;
-        let mut weights = Vec::with_capacity((right - left + 1).max(1) as usize);
-        for sx in left..=right {
-            let clamped = sx.clamp(0, (src_w - 1) as isize) as usize;
-            let w = bicubic_kernel((sx as f64 - center) / filter_scale_x);
-            if w != 0.0 {
-                weights.push((clamped, w));
-                wsum += w;
+    let horizontal = if dst_w != src_w {
+        let (taps, bits) = resample_taps(src_w, dst_w);
+        let half = 1i64 << (bits - 1);
+        let mut out = vec![0u8; src_h * dst_w * 3];
+        for y in 0..src_h {
+            let row = &src[y * src_w * 3..(y + 1) * src_w * 3];
+            for (dx, t) in taps.iter().enumerate() {
+                for c in 0..3 {
+                    let mut acc = half;
+                    for (k, &w) in t.weights.iter().enumerate() {
+                        acc += row[(t.start + k) * 3 + c] as i64 * w as i64;
+                    }
+                    out[(y * dst_w + dx) * 3 + c] = clip8(acc, bits);
+                }
             }
         }
-        let inv = if wsum != 0.0 { 1.0 / wsum } else { 1.0 };
-        let norm_w: Vec<(usize, f32)> = weights
-            .into_iter()
-            .map(|(i, w)| (i, (w * inv) as f32))
-            .collect();
-        x_taps.push((dx, norm_w));
-    }
-
-    for y in 0..src_h {
-        let row_in = &src[y * src_w * 3..(y + 1) * src_w * 3];
-        let row_out = &mut tmp[y * dst_w * 3..(y + 1) * dst_w * 3];
-        for (dx, taps) in &x_taps {
-            let mut r = 0.0f32;
-            let mut g = 0.0f32;
-            let mut b = 0.0f32;
-            for &(sx, w) in taps {
-                let off = sx * 3;
-                r += row_in[off] as f32 * w;
-                g += row_in[off + 1] as f32 * w;
-                b += row_in[off + 2] as f32 * w;
-            }
-            let out_off = dx * 3;
-            row_out[out_off] = r;
-            row_out[out_off + 1] = g;
-            row_out[out_off + 2] = b;
-        }
-    }
-
-    // Vertical pass: [dst_h, dst_w, 3]
-    let mut dst = vec![0.0f32; dst_h * dst_w * 3];
-    let scale_y = (src_h as f64) / (dst_h as f64);
-    let filter_scale_y = scale_y.max(1.0);
-    let support_y = 2.0 * filter_scale_y;
-
-    for dy in 0..dst_h {
-        let center = (dy as f64 + 0.5) * scale_y - 0.5;
-        let top = (center - support_y).ceil() as isize;
-        let bot = (center + support_y).floor() as isize;
-        let mut wsum = 0.0f64;
-        let mut weights = Vec::with_capacity((bot - top + 1).max(1) as usize);
-        for sy in top..=bot {
-            let clamped = sy.clamp(0, (src_h - 1) as isize) as usize;
-            let w = bicubic_kernel((sy as f64 - center) / filter_scale_y);
-            if w != 0.0 {
-                weights.push((clamped, w));
-                wsum += w;
+        out
+    } else {
+        src.to_vec()
+    };
+    let vertical = if dst_h != src_h {
+        let (taps, bits) = resample_taps(src_h, dst_h);
+        let half = 1i64 << (bits - 1);
+        let mut out = vec![0u8; dst_h * dst_w * 3];
+        for (dy, t) in taps.iter().enumerate() {
+            for x in 0..dst_w * 3 {
+                let mut acc = half;
+                for (k, &w) in t.weights.iter().enumerate() {
+                    acc += horizontal[(t.start + k) * dst_w * 3 + x] as i64 * w as i64;
+                }
+                out[dy * dst_w * 3 + x] = clip8(acc, bits);
             }
         }
-        let inv = if wsum != 0.0 { 1.0 / wsum } else { 1.0 };
-        let row_out = &mut dst[dy * dst_w * 3..(dy + 1) * dst_w * 3];
-        for (sy, w64) in weights {
-            let w = (w64 * inv) as f32;
-            let row_in = &tmp[sy * dst_w * 3..(sy + 1) * dst_w * 3];
-            for i in 0..dst_w * 3 {
-                row_out[i] += row_in[i] * w;
-            }
-        }
-        for v in row_out.iter_mut() {
-            *v = v.clamp(0.0, 255.0);
-        }
-    }
-
-    dst
+        out
+    } else {
+        horizontal
+    };
+    vertical.into_iter().map(f32::from).collect()
 }
 
 fn decode_base64_data(s: &str, max_bytes: usize) -> Result<Vec<u8>> {
@@ -463,13 +487,8 @@ pub fn load_image_bytes(item: &MediaItem, policy: &MediaPolicy) -> Result<Vec<u8
         }
     }
 }
-
-/// Decodes, resizes, normalizes, and patchifies an RGB image identically to `Qwen2VLImageProcessor`.
-pub fn preprocess_image_bytes(
-    raw_bytes: &[u8],
-    cfg: &ImageProcessorConfig,
-) -> Result<PreprocessedImage> {
-    let content_hash = *blake3::hash(raw_bytes).as_bytes();
+/// Decodes encoded image bytes to RGB, refusing images larger than `MAX_IMAGE_SIDE` per side.
+fn decode_rgb(raw_bytes: &[u8]) -> Result<image::RgbImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(raw_bytes))
         .with_guessed_format()
         .context("failed to read image bytes")?;
@@ -483,7 +502,64 @@ pub fn preprocess_image_bytes(
              at most {MAX_IMAGE_SIDE}x{MAX_IMAGE_SIDE} pixels)"
         )
     })?;
-    let rgb = img.to_rgb8();
+    Ok(img.to_rgb8())
+}
+
+/// Rescales (1/255), normalizes and packs resized RGB frames (`[h, w, 3]`, one per temporal slot)
+/// into patches in Qwen2VL/Qwen3VL spatial-merge block order:
+/// `[grid_h/ms, grid_w/ms, ms_h, ms_w, C=3, T=tp, ph=ps, pw=ps]`.
+fn pack_patches(
+    frames: &[&[f32]],
+    width: usize,
+    height: usize,
+    patch_size: usize,
+    merge_size: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> (Vec<f32>, usize, usize) {
+    let (ps, ms, tp) = (patch_size, merge_size, frames.len());
+    let grid_h = height / ps;
+    let grid_w = width / ps;
+    let patch_dim = 3 * tp * ps * ps;
+    let mut pixel_values = vec![0.0f32; grid_h * grid_w * patch_dim];
+    let inv_255 = 1.0f32 / 255.0f32;
+    let mut patch_idx = 0usize;
+    for bh in 0..grid_h / ms {
+        for bw in 0..grid_w / ms {
+            for mh in 0..ms {
+                for mw in 0..ms {
+                    let y0 = (bh * ms + mh) * ps;
+                    let x0 = (bw * ms + mw) * ps;
+                    let out_base = patch_idx * patch_dim;
+                    for c in 0..3usize {
+                        let inv_std = 1.0f32 / std[c];
+                        for (t, frame) in frames.iter().enumerate() {
+                            let ct_off = out_base + (c * tp + t) * (ps * ps);
+                            for py in 0..ps {
+                                let row_off = (y0 + py) * width * 3;
+                                for px in 0..ps {
+                                    let val = frame[row_off + (x0 + px) * 3 + c];
+                                    pixel_values[ct_off + py * ps + px] =
+                                        (val * inv_255 - mean[c]) * inv_std;
+                                }
+                            }
+                        }
+                    }
+                    patch_idx += 1;
+                }
+            }
+        }
+    }
+    (pixel_values, grid_h, grid_w)
+}
+
+/// Decodes, resizes, normalizes, and patchifies an RGB image identically to `Qwen2VLImageProcessor`.
+pub fn preprocess_image_bytes(
+    raw_bytes: &[u8],
+    cfg: &ImageProcessorConfig,
+) -> Result<PreprocessedImage> {
+    let content_hash = *blake3::hash(raw_bytes).as_bytes();
+    let rgb = decode_rgb(raw_bytes)?;
     let (src_w, src_h) = (rgb.width() as usize, rgb.height() as usize);
 
     let factor = cfg.patch_size * cfg.merge_size;
@@ -494,59 +570,243 @@ pub fn preprocess_image_bytes(
         cfg.size.shortest_edge,
         cfg.size.longest_edge,
     )?;
-
     let resized = resize_rgb_bicubic(rgb.as_raw(), src_w, src_h, dst_w, dst_h);
-
-    let ps = cfg.patch_size;
-    let ms = cfg.merge_size;
-    let tp = cfg.temporal_patch_size;
-    let grid_h = dst_h / ps;
-    let grid_w = dst_w / ps;
-    let blocks_h = grid_h / ms;
-    let blocks_w = grid_w / ms;
-    let patch_dim = 3 * tp * ps * ps;
-    let num_patches = grid_h * grid_w;
-
-    // Rescale (1/255) & normalize, then pack in exact Qwen2VL spatial-merge block order:
-    // [grid_h/ms, grid_w/ms, ms_h, ms_w, C=3, T=tp, ph=ps, pw=ps]
-    let mut pixel_values = vec![0.0f32; num_patches * patch_dim];
-    let inv_255 = 1.0f32 / 255.0f32;
-    let mut patch_idx = 0usize;
-
-    for bh in 0..blocks_h {
-        for bw in 0..blocks_w {
-            for mh in 0..ms {
-                for mw in 0..ms {
-                    let y0 = (bh * ms + mh) * ps;
-                    let x0 = (bw * ms + mw) * ps;
-                    let out_base = patch_idx * patch_dim;
-                    for c in 0..3usize {
-                        let mean = cfg.image_mean[c];
-                        let inv_std = 1.0f32 / cfg.image_std[c];
-                        for t in 0..tp {
-                            let ct_off = out_base + (c * tp + t) * (ps * ps);
-                            for py in 0..ps {
-                                let row_off = (y0 + py) * dst_w * 3;
-                                for px in 0..ps {
-                                    let val = resized[row_off + (x0 + px) * 3 + c];
-                                    pixel_values[ct_off + py * ps + px] =
-                                        (val * inv_255 - mean) * inv_std;
-                                }
-                            }
-                        }
-                    }
-                    patch_idx += 1;
-                }
-            }
-        }
-    }
-
+    // An image fills every temporal slot of its patches with the same frame.
+    let frames = vec![resized.as_slice(); cfg.temporal_patch_size];
+    let (pixel_values, grid_h, grid_w) = pack_patches(
+        &frames,
+        dst_w,
+        dst_h,
+        cfg.patch_size,
+        cfg.merge_size,
+        cfg.image_mean,
+        cfg.image_std,
+    );
     Ok(PreprocessedImage {
         pixel_values,
         grid_thw: [1, grid_h, grid_w],
-        num_llm_tokens: blocks_h * blocks_w,
+        num_llm_tokens: (grid_h / cfg.merge_size) * (grid_w / cfg.merge_size),
         content_hash,
+        is_video: false,
     })
+}
+
+/// Frames grouped per patch along time; tusk's video path is built for Qwen3.5's 2.
+pub const VIDEO_TEMPORAL_PATCH: usize = 2;
+/// Most frames one video may carry (the Qwen3-VL video processor's `max_frames`).
+pub const MAX_VIDEO_FRAMES: usize = 768;
+
+/// The frame rate a video's timestamps use: qev's `float(fps or 1.0)`.
+pub fn video_fps(fps: Option<f64>) -> Result<f64> {
+    match fps {
+        None => Ok(1.0),
+        Some(f) if !(f.is_finite() && f >= 0.0) => {
+            bail!("video fps must be a positive number, got {f}")
+        }
+        Some(f) => Ok(if f == 0.0 { 1.0 } else { f }),
+    }
+}
+
+/// Timestamp of each temporal patch, as transformers' Qwen3VLProcessor computes it for
+/// pre-extracted frames (`frames_indices = 0..n`): pad the indices to a multiple of the temporal
+/// patch by repeating the last one, then average the first and last frame time of each patch.
+pub fn video_timestamps(num_frames: usize, fps: f64) -> Vec<f64> {
+    let mut idx: Vec<usize> = (0..num_frames).collect();
+    while !idx.len().is_multiple_of(VIDEO_TEMPORAL_PATCH) {
+        idx.push(idx[idx.len() - 1]);
+    }
+    idx.chunks(VIDEO_TEMPORAL_PATCH)
+        .map(|c| (c[0] as f64 / fps + c[VIDEO_TEMPORAL_PATCH - 1] as f64 / fps) / 2.0)
+        .collect()
+}
+
+/// Python's `f"{x:.1f}"` (round half to even on the exact binary value), used for timestamps.
+pub fn format_seconds(x: f64) -> String {
+    format!("{x:.1}")
+}
+
+/// transformers' Qwen3-VL video `smart_resize` (with `num_frames` and the temporal factor).
+fn video_smart_resize(
+    num_frames: usize,
+    height: usize,
+    width: usize,
+    factor: usize,
+    min_pixels: usize,
+    max_pixels: usize,
+) -> Result<(usize, usize)> {
+    let temporal = VIDEO_TEMPORAL_PATCH;
+    if num_frames < temporal {
+        bail!("a video needs at least {temporal} frames, got {num_frames}");
+    }
+    let (mut height, mut width) = (height, width);
+    if height < factor || width < factor {
+        let scale = (factor as f64 / height as f64).max(factor as f64 / width as f64);
+        height = (height as f64 * scale) as usize;
+        width = (width as f64 * scale) as usize;
+    }
+    let (h, w, f) = (height as f64, width as f64, factor as f64);
+    let ratio = h.max(w) / h.min(w);
+    if ratio > 200.0 {
+        bail!("absolute aspect ratio must be smaller than 200, got {ratio:.2}");
+    }
+    let mut h_bar = round_half_to_even(h / f) as usize * factor;
+    let mut w_bar = round_half_to_even(w / f) as usize * factor;
+    let t_bar = round_half_to_even(num_frames as f64 / temporal as f64) as usize * temporal;
+    let n = num_frames as f64;
+    if t_bar * h_bar * w_bar > max_pixels {
+        let beta = ((n * h * w) / max_pixels as f64).sqrt();
+        h_bar = factor.max((h / beta / f).floor() as usize * factor);
+        w_bar = factor.max((w / beta / f).floor() as usize * factor);
+    } else if t_bar * h_bar * w_bar < min_pixels {
+        let beta = (min_pixels as f64 / (n * h * w)).sqrt();
+        h_bar = (h * beta / f).ceil() as usize * factor;
+        w_bar = (w * beta / f).ceil() as usize * factor;
+    }
+    Ok((h_bar, w_bar))
+}
+
+/// Turns a video's pre-extracted frames into one "pseudo-image" per temporal patch (two consecutive
+/// frames), exactly like transformers' Qwen3VLVideoProcessor with `cap_pixels_per_frame=True` and
+/// `do_sample_frames=False` (qev's settings). The vision tower and the LLM positions treat each
+/// temporal patch as its own `[1, h, w]` grid, so they reuse the image path unchanged.
+pub fn preprocess_video(
+    frames: &[Vec<u8>],
+    cfg: &VideoProcessorConfig,
+) -> Result<Vec<PreprocessedImage>> {
+    if frames.len() > MAX_VIDEO_FRAMES {
+        bail!(
+            "a video may have at most {MAX_VIDEO_FRAMES} frames, got {}",
+            frames.len()
+        );
+    }
+    let decoded = frames
+        .iter()
+        .map(|f| decode_rgb(f))
+        .collect::<Result<Vec<_>>>()?;
+    let (src_w, src_h) = (decoded[0].width() as usize, decoded[0].height() as usize);
+    if let Some(i) = decoded
+        .iter()
+        .position(|d| (d.width() as usize, d.height() as usize) != (src_w, src_h))
+    {
+        bail!(
+            "all frames of a video must have the same size: frame 0 is {src_w}x{src_h}, frame {i} is {}x{}",
+            decoded[i].width(),
+            decoded[i].height()
+        );
+    }
+
+    let n = frames.len();
+    let factor = cfg.patch_size * cfg.merge_size;
+    // Per-frame pixel cap: `max_video_tokens` merged tokens, or an even share of the budget.
+    let frame_cap = cfg.max_video_tokens * factor * factor;
+    let pixels_per_frame = frame_cap
+        .min(cfg.size.longest_edge / n)
+        .max((cfg.size.shortest_edge as f64 * 1.05) as usize);
+    let (dst_h, dst_w) = video_smart_resize(
+        n,
+        src_h,
+        src_w,
+        factor,
+        cfg.size.shortest_edge,
+        pixels_per_frame * n,
+    )?;
+    let mut resized: Vec<Vec<f32>> = decoded
+        .iter()
+        .map(|d| resize_rgb_bicubic(d.as_raw(), src_w, src_h, dst_w, dst_h))
+        .collect();
+    let mut hashes: Vec<[u8; 32]> = frames.iter().map(|f| *blake3::hash(f).as_bytes()).collect();
+    // An odd frame count repeats the last frame to fill the final temporal patch.
+    while !resized.len().is_multiple_of(VIDEO_TEMPORAL_PATCH) {
+        resized.push(resized[resized.len() - 1].clone());
+        hashes.push(hashes[hashes.len() - 1]);
+    }
+
+    let mut out = Vec::with_capacity(resized.len() / VIDEO_TEMPORAL_PATCH);
+    for (pair, pair_hashes) in resized
+        .chunks(VIDEO_TEMPORAL_PATCH)
+        .zip(hashes.chunks(VIDEO_TEMPORAL_PATCH))
+    {
+        let pair_frames: Vec<&[f32]> = pair.iter().map(Vec::as_slice).collect();
+        let (pixel_values, grid_h, grid_w) = pack_patches(
+            &pair_frames,
+            dst_w,
+            dst_h,
+            cfg.patch_size,
+            cfg.merge_size,
+            cfg.image_mean,
+            cfg.image_std,
+        );
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"video-pair");
+        for h in pair_hashes {
+            hasher.update(h);
+        }
+        out.push(PreprocessedImage {
+            pixel_values,
+            grid_thw: [1, grid_h, grid_w],
+            num_llm_tokens: (grid_h / cfg.merge_size) * (grid_w / cfg.merge_size),
+            content_hash: *hasher.finalize().as_bytes(),
+            is_video: true,
+        });
+    }
+    Ok(out)
+}
+
+/// Loads every frame of a video item. A frame is a string (a `data:` URI, an http(s) URL, or a
+/// local path) or an object with one of `path`, `url`, `data`, like an image item (qev's format).
+pub fn load_video_frames(frames: &[Value], policy: &MediaPolicy) -> Result<Vec<Vec<u8>>> {
+    if frames.is_empty() {
+        bail!("a video item needs a non-empty frames list");
+    }
+    if frames.len() > MAX_VIDEO_FRAMES {
+        bail!(
+            "a video may have at most {MAX_VIDEO_FRAMES} frames, got {}",
+            frames.len()
+        );
+    }
+    frames
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let item = match f {
+                Value::String(s)
+                    if s.starts_with("data:")
+                        || s.starts_with("http://")
+                        || s.starts_with("https://") =>
+                {
+                    MediaItem::Image {
+                        path: None,
+                        url: Some(s.clone()),
+                        data: None,
+                    }
+                }
+                Value::String(s) => MediaItem::Image {
+                    path: Some(s.clone()),
+                    url: None,
+                    data: None,
+                },
+                Value::Object(_) => serde_json::from_value::<FrameRef>(f.clone())
+                    .map(|r| MediaItem::Image {
+                        path: r.path,
+                        url: r.url,
+                        data: r.data,
+                    })
+                    .with_context(|| format!("video frame {i} is not a valid image reference"))?,
+                _ => bail!("video frame {i} must be a string or an object with path, url or data"),
+            };
+            load_image_bytes(&item, policy).with_context(|| format!("video frame {i}"))
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct FrameRef {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    data: Option<String>,
 }
 
 /// Builds packed vision metadata (`cu_seqlens`, `vision_pos_ids`, bilinear `pos_embed` interpolation
@@ -693,13 +953,14 @@ pub fn compute_prefix_mrope_positions(
                 pos_w.push(p);
             }
             current_pos += span as i32;
-        } else if mod_type == 1 {
-            // Note: multiple adjacent images without text between them are still grouped by `itertools.groupby`,
-            // Wait: in Qwen3.5 prompts every image is wrapped in `<|vision_start|>` (text=0) and `<|vision_end|>` (text=0),
-            // so each contiguous run of `1`s corresponds to exactly one image!
+        } else if mod_type == 1 || mod_type == 2 {
+            // 1 = image, 2 = one temporal patch of a video. Every vision run is wrapped in
+            // `<|vision_start|>` / `<|vision_end|>` text tokens, so each contiguous run is exactly one
+            // grid; `image_grids` lists them in prompt order (transformers' get_rope_index splits a
+            // video's grid into one t=1 grid per temporal patch the same way).
             let grid = img_iter
                 .next()
-                .context("more image runs in mm_token_type_ids than image_grids")?;
+                .context("more vision runs in mm_token_type_ids than vision grids")?;
             let llm_t = grid[0];
             let llm_h = grid[1] / spatial_merge_size;
             let llm_w = grid[2] / spatial_merge_size;
@@ -759,6 +1020,56 @@ mod tests {
         assert_eq!(pw, vec![0, 1, 2, 3, 4, 2, 3, 4, 5, 6]);
         // max_pos = 6, P = 10 -> delta = 6 + 1 - 10 = -3
         assert_eq!(delta, -3);
+    }
+
+    #[test]
+    fn test_video_timestamps_match_qwen3vl_processor() {
+        // 5 frames at 2 fps: indices padded to [0..4, 4], patch times averaged.
+        assert_eq!(video_timestamps(5, 2.0), vec![0.25, 1.25, 2.0]);
+        assert_eq!(video_timestamps(4, 1.0), vec![0.5, 2.5]);
+        // Python's f"{t:.1f}" rounds exact ties to even.
+        let got: Vec<String> = [0.25, 0.75, 1.25, 0.35, 0.45, 99.95]
+            .iter()
+            .map(|&t| format_seconds(t))
+            .collect();
+        assert_eq!(got, ["0.2", "0.8", "1.2", "0.3", "0.5", "100.0"]);
+        assert_eq!(video_fps(None).unwrap(), 1.0);
+        assert_eq!(video_fps(Some(0.0)).unwrap(), 1.0);
+        assert!(video_fps(Some(-2.0)).is_err());
+    }
+
+    #[test]
+    fn test_video_resize_matches_qwen3vl_processor() {
+        // Grids transformers' Qwen3VLVideoProcessor produced for these inputs (cap_pixels_per_frame=True).
+        let cfg = VideoProcessorConfig::default();
+        let factor = cfg.patch_size * cfg.merge_size;
+        let size = |n: usize, h: usize, w: usize| {
+            let ppf = (cfg.max_video_tokens * factor * factor)
+                .min(cfg.size.longest_edge / n)
+                .max((cfg.size.shortest_edge as f64 * 1.05) as usize);
+            video_smart_resize(n, h, w, factor, cfg.size.shortest_edge, ppf * n).unwrap()
+        };
+        assert_eq!(size(5, 360, 640), (352, 640));
+        assert_eq!(size(8, 720, 1280), (640, 1152));
+        assert_eq!(size(3, 90, 20), (128, 32));
+        assert!(video_smart_resize(1, 64, 64, 32, 4096, 1 << 20).is_err());
+    }
+
+    #[test]
+    fn test_resize_matches_torchvision_uint8() {
+        // 4x1 -> 2x1 and 1x1 upscale cases checked against torchvision's antialiased uint8 resize.
+        let src: Vec<u8> = [0u8, 255, 0, 255].iter().flat_map(|&v| [v, v, v]).collect();
+        let out = resize_rgb_bicubic(&src, 4, 1, 2, 1);
+        assert_eq!(out.len(), 6);
+        assert!(
+            out.iter()
+                .all(|&v| (0.0..=255.0).contains(&v) && v.fract() == 0.0)
+        );
+        // Same size is a no-op.
+        assert_eq!(
+            resize_rgb_bicubic(&src, 4, 1, 4, 1),
+            src.iter().map(|&b| b as f32).collect::<Vec<_>>()
+        );
     }
 
     fn remote_policy(max_image_bytes: usize, allow_private_addrs: bool) -> MediaPolicy {

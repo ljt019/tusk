@@ -5,21 +5,22 @@ use crate::cuda::{
 };
 use crate::media::{
     MediaPolicy, PreprocessedImage, VisionBatchMeta, build_vision_batch_meta,
-    compute_prefix_mrope_positions, load_image_bytes, preprocess_image_bytes,
+    compute_prefix_mrope_positions, load_image_bytes, load_video_frames, preprocess_image_bytes,
+    preprocess_video,
 };
 use crate::prompt::{
     ElephantTokenizer, NONE_DESCRIPTION, NONE_OPTION, PROMPT_VERSION, RenderedQuestion,
     render_question,
 };
 use crate::schema::{
-    Question, SystemOneRequest, SystemOneResponse, Usage, make_choice, make_noul, make_score,
-    softmax,
+    MediaItem, Question, SystemOneRequest, SystemOneResponse, Usage, make_choice, make_noul,
+    make_score, softmax,
 };
 use crate::vision::encode_vision_batch;
 use crate::weights::{
     EmbedStorage, LinearWeight, LoadOptions, ModelWeights, QuantMode, TokenMixerWeights,
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -43,7 +44,24 @@ pub struct EngineConfig {
     pub allow_local_paths: bool,
     pub allow_remote_media: bool,
     pub max_image_bytes: usize,
+    /// Calibration file overriding the model directory's `calibration.json`.
+    pub calibration_path: Option<PathBuf>,
+    pub fork_mode: ForkMode,
 }
+
+/// How a request's question branches run after the shared prefix (qev's `--fork-mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkMode {
+    /// Measure `Batched` against `Sequential` at startup and use `Batched` if they agree.
+    Auto,
+    /// All branches packed into ragged suffix batches.
+    Batched,
+    /// One forward per branch.
+    Sequential,
+}
+
+/// Max |Δlogit| between batched and sequential branches that `ForkMode::Auto` accepts (qev's default).
+const FORK_TOLERANCE: f64 = 5e-2;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -60,6 +78,10 @@ pub struct EngineInfo {
     pub calibration: String,
     pub resident_vram_bytes: usize,
     pub num_quantized_layers: usize,
+    /// Resolved fork mode: "batched" or "sequential".
+    pub fork_mode: &'static str,
+    /// Batched-vs-sequential difference measured by `ForkMode::Auto`.
+    pub fork_max_abs_diff: Option<f64>,
 }
 
 #[inline]
@@ -450,6 +472,9 @@ impl ScratchBuffers {
     }
 }
 
+/// Per-branch slot logits, plus each branch's final readout hidden state when requested.
+pub type BranchOutputs = (Vec<Vec<f64>>, Option<Vec<Vec<f32>>>);
+
 /// One prepared branch (suffix) to evaluate off a shared read-only `PrefixState`.
 pub struct SuffixBranch {
     pub prefix: Arc<PrefixState>,
@@ -477,6 +502,21 @@ pub struct PreparedRequest {
     pub media_load_s: f64,
 }
 
+impl PreparedRequest {
+    /// One suffix branch per rendered question branch, all sharing `prefix`.
+    pub fn branches(&self, prefix: &Arc<PrefixState>) -> Vec<SuffixBranch> {
+        self.suffixes
+            .iter()
+            .zip(&self.rendered)
+            .map(|(suf, r)| SuffixBranch {
+                prefix: prefix.clone(),
+                suffix_ids: suf.clone(),
+                n_slots: r.n_slots,
+            })
+            .collect()
+    }
+}
+
 pub struct ElephantEngine {
     pub cfg: ModelConfig,
     pub gpu: GpuInfo,
@@ -495,7 +535,11 @@ pub struct ElephantEngine {
 impl ElephantEngine {
     pub fn load(ecfg: EngineConfig) -> Result<Self> {
         let t0 = Instant::now();
-        let cfg = ModelConfig::load(&ecfg.model_spec)?;
+        let mut cfg = ModelConfig::load(&ecfg.model_spec)?;
+        if let Some(path) = &ecfg.calibration_path {
+            cfg.calibration = crate::config::CalibrationConfig::load(path)?;
+        }
+        let fork_mode = ecfg.fork_mode;
         let gpu = init_device(ecfg.device_id)?;
         let stream = CudaStream::new()?;
         let cublas = CublasContext::new(ecfg.device_id)?;
@@ -555,6 +599,8 @@ impl ElephantEngine {
             calibration: cfg.calibration.source.clone(),
             resident_vram_bytes: weights.resident_vram_bytes,
             num_quantized_layers: weights.num_quantized_layers,
+            fork_mode: "batched",
+            fork_max_abs_diff: None,
         };
 
         info!(
@@ -570,7 +616,7 @@ impl ElephantEngine {
             cache_bytes as f64 / (1024.0 * 1024.0)
         );
 
-        Ok(Self {
+        let mut engine = Self {
             cfg,
             gpu,
             tokenizer,
@@ -589,7 +635,9 @@ impl ElephantEngine {
                 max_image_bytes: ecfg.max_image_bytes,
                 allow_private_addrs: false,
             },
-        })
+        };
+        engine.resolve_fork_mode(fork_mode)?;
+        Ok(engine)
     }
 
     pub fn cache_stats(&self) -> CacheStats {
@@ -614,12 +662,26 @@ impl ElephantEngine {
         let mut image_hashes = Vec::with_capacity(media_items.len());
         let mut image_token_counts = Vec::with_capacity(media_items.len());
         let t_media_start = Instant::now();
-        for item in media_items {
-            let raw = load_image_bytes(item, &self.media)?;
-            let prep = preprocess_image_bytes(&raw, &self.cfg.image_processor)?;
-            image_hashes.push(prep.content_hash);
-            image_token_counts.push(prep.num_llm_tokens);
-            images.push(prep);
+        // Images and video temporal patches, in prompt order (each video becomes one entry per
+        // pair of frames; the vision tower and positions treat each like an image).
+        for (i, item) in media_items.iter().enumerate() {
+            let preps = match item {
+                MediaItem::Image { .. } => {
+                    let raw = load_image_bytes(item, &self.media)?;
+                    vec![preprocess_image_bytes(&raw, &self.cfg.image_processor)?]
+                }
+                MediaItem::Video { frames, .. } => {
+                    let raws = load_video_frames(frames, &self.media)
+                        .with_context(|| format!("media[{i}] (video)"))?;
+                    preprocess_video(&raws, &self.cfg.video_processor)
+                        .with_context(|| format!("media[{i}] (video)"))?
+                }
+            };
+            for prep in preps {
+                image_hashes.push(prep.content_hash);
+                image_token_counts.push(prep.num_llm_tokens);
+                images.push(prep);
+            }
         }
         let media_load_s = t_media_start.elapsed().as_secs_f64();
 
@@ -723,6 +785,79 @@ impl ElephantEngine {
     }
 
     /// Runs a single request end-to-end (convenience wrapper over `prefill_prefix` + `run_suffixes_batch`).
+    /// Settles `info.fork_mode`. `Auto` runs a sample request's branches packed and one by one and
+    /// keeps `batched` only if their slot logits agree within `FORK_TOLERANCE`, like qev.
+    fn resolve_fork_mode(&mut self, requested: ForkMode) -> Result<()> {
+        self.info.fork_mode = match requested {
+            ForkMode::Batched => "batched",
+            ForkMode::Sequential => "sequential",
+            ForkMode::Auto => {
+                let diff = self.fork_self_check()?;
+                self.info.fork_max_abs_diff = Some(diff);
+                if diff <= FORK_TOLERANCE {
+                    "batched"
+                } else {
+                    tracing::warn!(
+                        "batched branches differ from sequential by {diff:.3e} (> {FORK_TOLERANCE}); \
+                         using fork_mode=sequential"
+                    );
+                    "sequential"
+                }
+            }
+        };
+        info!(
+            "fork_mode={} (batched vs sequential max |Δlogit| = {})",
+            self.info.fork_mode,
+            self.info
+                .fork_max_abs_diff
+                .map_or("not measured".to_string(), |d| format!("{d:.3e}"))
+        );
+        Ok(())
+    }
+
+    fn fork_self_check(&mut self) -> Result<f64> {
+        let prep = self.prepare_request(crate::verify::sample_text_request(), 1, false)?;
+        let (prefix, _) = self.get_or_prefill_prefix(&prep)?;
+        let branches = prep.branches(&prefix);
+        let (packed, _) = self.run_suffixes_batch(&branches, false)?;
+        let mut max_diff = 0.0_f64;
+        for (b, packed_row) in branches.iter().zip(&packed) {
+            let (solo, _) = self.run_suffixes_batch(std::slice::from_ref(b), false)?;
+            for (a, s) in packed_row.iter().zip(&solo[0]) {
+                max_diff = max_diff.max((a - s).abs());
+            }
+        }
+        // Leave no trace of the probe in the cache or its statistics.
+        self.prefix_cache.reset();
+        Ok(max_diff)
+    }
+
+    /// Whether branches must run one at a time (`fork_mode=sequential`).
+    pub fn fork_sequential(&self) -> bool {
+        self.info.fork_mode == "sequential"
+    }
+
+    /// Runs branches honouring the fork mode: one ragged batch, or one forward per branch.
+    pub fn run_branches(
+        &mut self,
+        branches: &[SuffixBranch],
+        return_hidden: bool,
+    ) -> Result<BranchOutputs> {
+        if !self.fork_sequential() {
+            return self.run_suffixes_batch(branches, return_hidden);
+        }
+        let mut logits = Vec::with_capacity(branches.len());
+        let mut hidden = return_hidden.then(|| Vec::with_capacity(branches.len()));
+        for b in branches {
+            let (l, h) = self.run_suffixes_batch(std::slice::from_ref(b), return_hidden)?;
+            logits.extend(l);
+            if let (Some(dst), Some(src)) = (hidden.as_mut(), h) {
+                dst.extend(src);
+            }
+        }
+        Ok((logits, hidden))
+    }
+
     pub fn decide(
         &mut self,
         req: SystemOneRequest,
@@ -732,17 +867,8 @@ impl ElephantEngine {
         let prep = self.prepare_request(req, debias, debug)?;
         let t_fwd = Instant::now();
         let (prefix_state, cache_hit) = self.get_or_prefill_prefix(&prep)?;
-        let branches: Vec<SuffixBranch> = prep
-            .suffixes
-            .iter()
-            .zip(prep.rendered.iter())
-            .map(|(suf, r)| SuffixBranch {
-                prefix: prefix_state.clone(),
-                suffix_ids: suf.clone(),
-                n_slots: r.n_slots,
-            })
-            .collect();
-        let (slot_logits, hidden_opt) = self.run_suffixes_batch(&branches, debug)?;
+        let branches = prep.branches(&prefix_state);
+        let (slot_logits, hidden_opt) = self.run_branches(&branches, debug)?;
         let forward_s = t_fwd.elapsed().as_secs_f64();
         self.assemble_response(
             &prep,
@@ -1012,7 +1138,7 @@ impl ElephantEngine {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, &tok)| {
-                    if tok == self.cfg.image_token_id {
+                    if tok == self.cfg.image_token_id || tok == self.cfg.video_token_id {
                         Some(i as i32)
                     } else {
                         None
@@ -1053,6 +1179,25 @@ impl ElephantEngine {
             .unwrap_or(2);
         let (pos_t, pos_h, pos_w, rope_delta) =
             compute_prefix_mrope_positions(mm_token_type_ids, image_grids, merge_sz)?;
+        debug_dump_json(
+            "prefix_positions",
+            &serde_json::json!({
+                "mm_token_type_ids": mm_token_type_ids,
+                "pos": [&pos_t, &pos_h, &pos_w],
+                "rope_delta": rope_delta,
+                "grids": image_grids,
+            }),
+        )?;
+        if let Some(meta) = vis_meta
+            && let Some(dir) = std::env::var_os("TUSK_DUMP_DIR")
+        {
+            let bytes: Vec<u8> = meta
+                .pixel_values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            std::fs::write(std::path::Path::new(&dir).join("pixel_values.bin"), bytes)?;
+        }
         let d_pos_t = DeviceBuffer::from_slice(&pos_t)?;
         let d_pos_h = DeviceBuffer::from_slice(&pos_h)?;
         let d_pos_w = DeviceBuffer::from_slice(&pos_w)?;
@@ -1434,7 +1579,7 @@ impl ElephantEngine {
         &mut self,
         branches: &[SuffixBranch],
         return_hidden_f32: bool,
-    ) -> Result<(Vec<Vec<f64>>, Option<Vec<Vec<f32>>>)> {
+    ) -> Result<BranchOutputs> {
         if branches.is_empty() {
             return Ok((Vec::new(), None));
         }
@@ -2100,12 +2245,15 @@ impl ElephantEngine {
             "prompt_sha256": prompt_sha256,
             "attention": self.info.attention,
             "quant_mode": self.info.quant_mode,
+            "fork_mode": self.info.fork_mode,
             "prefix_tokens": prep.prefix_ids.len(),
             "prefix_cache_hit": cache_hit,
             "branches": prep.rendered.len(),
             "media": {
-                "images": prep.images.len(),
-                "videos": 0,
+                "images": prep.images.iter().filter(|p| !p.is_video).count(),
+                "videos": prep.req.media.as_deref().unwrap_or(&[]).iter()
+                    .filter(|m| matches!(m, MediaItem::Video { .. })).count(),
+                "video_patches": prep.images.iter().filter(|p| p.is_video).count(),
                 "load_s": prep.media_load_s,
             },
             "timing": {
