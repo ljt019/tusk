@@ -1,6 +1,6 @@
 use crate::config::VisionConfig;
 use crate::cuda::mlp::Gelu;
-use crate::cuda::{self, AsDev, AsDevMut, CublasContext, CudaSlice, Stream, bf16};
+use crate::cuda::{self, CublasContext, CudaSlice, RowIndicesBuf, SeqLensBuf, Stream, bf16};
 use crate::media::VisionBatchMeta;
 use crate::weights::VisionWeights;
 use anyhow::{Context, Result, bail};
@@ -32,11 +32,16 @@ pub fn encode_vision_batch(
     // Upload pixel values (fp32 -> bf16 on GPU) and geometry arrays
     let d_pix_f32 = cuda::upload(stream, &meta.pixel_values)?;
     let mut d_pix_bf16 = cuda::alloc::<bf16>(stream, n * patch_dim)?;
-    cuda::mlp::f32_to_bf16(d_pix_f32.dev(), d_pix_bf16.dev_mut(), n * patch_dim, stream)
-        .context("vision.pixels_to_bf16")?;
-    let d_cu = cuda::upload(stream, &meta.cu_seqlens)?;
+    cuda::mlp::f32_to_bf16(
+        d_pix_f32.as_view(),
+        d_pix_bf16.as_view_mut(),
+        n * patch_dim,
+        stream,
+    )
+    .context("vision.pixels_to_bf16")?;
+    let d_cu = SeqLensBuf::upload(stream, &meta.cu_seqlens)?;
     let d_pos_hw = cuda::upload(stream, &meta.vision_pos_ids)?;
-    let d_interp_idx = cuda::upload(stream, &meta.interp_indices)?;
+    let d_interp_idx = RowIndicesBuf::upload(stream, &meta.interp_indices, vw.pos_embed.len() / h)?;
     let d_interp_w = cuda::upload(stream, &meta.interp_weights)?;
 
     let mut hidden = cuda::alloc::<bf16>(stream, n * h)?;
@@ -55,7 +60,7 @@ pub fn encode_vision_batch(
                 (m, n, k): (usize, usize, usize),
                 label: &str| {
         cublas
-            .gemm_bf16(x.dev(), w.dev(), y.dev_mut(), m, n, k, stream)
+            .gemm_bf16(x.as_view(), w.as_view(), y.as_view_mut(), m, n, k, stream)
             .with_context(|| format!("cuBLAS BF16 GEMM in {label} (M={m}, N={n}, K={k})"))
     };
 
@@ -67,35 +72,38 @@ pub fn encode_vision_batch(
         (n, h, patch_dim),
         "vision.patch_embed",
     )?;
-    cuda::norm::add_bias(hidden.dev_mut(), vw.patch_embed_b.dev(), n, h, stream)
-        .context("vision.patch_embed.bias")?;
+    cuda::norm::add_bias(
+        hidden.as_view_mut(),
+        vw.patch_embed_b.as_view(),
+        n,
+        h,
+        stream,
+    )
+    .context("vision.patch_embed.bias")?;
 
     // 2. Bilinear-interpolated learned position embedding
-    // SAFETY: `interp_indices` are rows of the [num_grid^2, h] position-embedding table.
-    unsafe {
-        cuda::rope::vision_pos_embed_add(
-            hidden.dev_mut(),
-            vw.pos_embed.dev(),
-            d_interp_idx.dev(),
-            d_interp_w.dev(),
-            n,
-            h,
-            stream,
-        )
-    }
+    cuda::rope::vision_pos_embed_add(
+        hidden.as_view_mut(),
+        vw.pos_embed.as_view(),
+        &d_interp_idx.as_view(),
+        d_interp_w.as_view(),
+        n,
+        h,
+        stream,
+    )
     .context("vision.pos_embed_add")?;
 
-    let num_segs = meta.cu_seqlens.len() - 1;
     let eps = 1e-6f32;
+    let cu_view = d_cu.as_view();
 
     // 3. 27 bidirectional ViT blocks
     for blk in &vw.blocks {
         // norm1 -> qkv + bias -> 2D axial RoPE -> varlen bidirectional attn -> proj + bias -> residual add
         cuda::norm::layernorm(
-            hidden.dev(),
-            blk.norm1_w.dev(),
-            blk.norm1_b.dev(),
-            norm_buf.dev_mut(),
+            hidden.as_view(),
+            blk.norm1_w.as_view(),
+            blk.norm1_b.as_view(),
+            norm_buf.as_view_mut(),
             n,
             h,
             eps,
@@ -109,14 +117,14 @@ pub fn encode_vision_batch(
             (n, 3 * h, h),
             "vision.attn.qkv",
         )?;
-        cuda::norm::add_bias(qkv_buf.dev_mut(), blk.qkv_b.dev(), n, 3 * h, stream)
+        cuda::norm::add_bias(qkv_buf.as_view_mut(), blk.qkv_b.as_view(), n, 3 * h, stream)
             .context("vision.attn.qkv.bias")?;
         cuda::rope::vision_qkv_rope(
-            qkv_buf.dev(),
-            d_pos_hw.dev(),
-            q_buf.dev_mut(),
-            k_buf.dev_mut(),
-            v_buf.dev_mut(),
+            qkv_buf.as_view(),
+            d_pos_hw.as_view(),
+            q_buf.as_view_mut(),
+            k_buf.as_view_mut(),
+            v_buf.as_view_mut(),
             n,
             num_heads,
             head_dim,
@@ -124,20 +132,15 @@ pub fn encode_vision_batch(
             stream,
         )
         .context("vision.rope")?;
-        // SAFETY: `cu_seqlens` partitions the n patches into segments of at most max_seqlen.
-        unsafe {
-            cuda::attention::vision_attn_varlen_d72(
-                q_buf.dev(),
-                k_buf.dev(),
-                v_buf.dev(),
-                d_cu.dev(),
-                attn_out.dev_mut(),
-                num_segs,
-                meta.max_seqlen,
-                num_heads,
-                stream,
-            )
-        }
+        cuda::attention::vision_attn_varlen_d72(
+            q_buf.as_view(),
+            k_buf.as_view(),
+            v_buf.as_view(),
+            &cu_view,
+            attn_out.as_view_mut(),
+            num_heads,
+            stream,
+        )
         .context("vision.attn")?;
         gemm(
             &attn_out,
@@ -146,17 +149,17 @@ pub fn encode_vision_batch(
             (n, h, h),
             "vision.attn.proj",
         )?;
-        cuda::norm::add_bias(proj_out.dev_mut(), blk.proj_b.dev(), n, h, stream)
+        cuda::norm::add_bias(proj_out.as_view_mut(), blk.proj_b.as_view(), n, h, stream)
             .context("vision.attn.proj.bias")?;
-        cuda::norm::add_inplace(hidden.dev_mut(), proj_out.dev(), n * h, stream)
+        cuda::norm::add_inplace(hidden.as_view_mut(), proj_out.as_view(), n * h, stream)
             .context("vision.attn.residual")?;
 
         // norm2 -> fc1 + bias + GELU(tanh) -> fc2 + bias -> residual add
         cuda::norm::layernorm(
-            hidden.dev(),
-            blk.norm2_w.dev(),
-            blk.norm2_b.dev(),
-            norm_buf.dev_mut(),
+            hidden.as_view(),
+            blk.norm2_w.as_view(),
+            blk.norm2_b.as_view(),
+            norm_buf.as_view_mut(),
             n,
             h,
             eps,
@@ -172,8 +175,8 @@ pub fn encode_vision_batch(
         )?;
         cuda::mlp::gelu_bias(
             Gelu::Tanh,
-            mlp_mid.dev_mut(),
-            blk.fc1_b.dev(),
+            mlp_mid.as_view_mut(),
+            blk.fc1_b.as_view(),
             n,
             inter,
             stream,
@@ -186,19 +189,19 @@ pub fn encode_vision_batch(
             (n, h, inter),
             "vision.mlp.fc2",
         )?;
-        cuda::norm::add_bias(proj_out.dev_mut(), blk.fc2_b.dev(), n, h, stream)
+        cuda::norm::add_bias(proj_out.as_view_mut(), blk.fc2_b.as_view(), n, h, stream)
             .context("vision.mlp.fc2.bias")?;
-        cuda::norm::add_inplace(hidden.dev_mut(), proj_out.dev(), n * h, stream)
+        cuda::norm::add_inplace(hidden.as_view_mut(), proj_out.as_view(), n * h, stream)
             .context("vision.mlp.residual")?;
     }
 
     // 4. PatchMerger (use_postshuffle_norm=False):
     //    LayerNorm(1152) on each patch -> view as [num_merged, 4608] -> fc1 + bias + exact GELU -> fc2 + bias
     cuda::norm::layernorm(
-        hidden.dev(),
-        vw.merger_norm_w.dev(),
-        vw.merger_norm_b.dev(),
-        norm_buf.dev_mut(),
+        hidden.as_view(),
+        vw.merger_norm_w.as_view(),
+        vw.merger_norm_b.as_view(),
+        norm_buf.as_view_mut(),
         n,
         h,
         eps,
@@ -219,8 +222,8 @@ pub fn encode_vision_batch(
     )?;
     cuda::mlp::gelu_bias(
         Gelu::Exact,
-        merger_mid.dev_mut(),
-        vw.merger_fc1_b.dev(),
+        merger_mid.as_view_mut(),
+        vw.merger_fc1_b.as_view(),
         num_merged,
         merger_in,
         stream,
@@ -234,8 +237,8 @@ pub fn encode_vision_batch(
         "vision.merger.fc2",
     )?;
     cuda::norm::add_bias(
-        merged_out.dev_mut(),
-        vw.merger_fc2_b.dev(),
+        merged_out.as_view_mut(),
+        vw.merger_fc2_b.as_view(),
         num_merged,
         out_h,
         stream,

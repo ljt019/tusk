@@ -1,7 +1,7 @@
 //! Host launchers for crates/tusk-kernels/src/norm.rs.
 
 use super::launch::{kernel, launch};
-use super::{Dev, DevMut, Stream, bf16, check_len, opt_addr, opt_addr_mut};
+use super::{CudaView, CudaViewMut, Stream, bf16, check_len, dev_addr, opt_addr};
 use crate::weights::QuantMode;
 use anyhow::{Result, bail};
 
@@ -9,8 +9,8 @@ use anyhow::{Result, bail};
 /// `scales` `[m_pad]`; rows `[m, m_pad)` are zeroed.
 pub struct QuantOut<'a> {
     pub mode: QuantMode,
-    pub q: DevMut<'a, u8>,
-    pub scales: DevMut<'a, f32>,
+    pub q: CudaViewMut<'a, u8>,
+    pub scales: CudaViewMut<'a, f32>,
 }
 
 fn quant_parts(
@@ -27,7 +27,7 @@ fn quant_parts(
             }
             check_len(what, qo.q.len(), m_pad * width)?;
             check_len(what, qo.scales.len(), m_pad)?;
-            Ok((qo.mode.kernel_code(), qo.q.addr(), qo.scales.addr()))
+            Ok((qo.mode.kernel_code(), dev_addr(&qo.q), dev_addr(&qo.scales)))
         }
     }
 }
@@ -35,10 +35,10 @@ fn quant_parts(
 /// Zero-centered RMSNorm (`x * rsqrt(mean(x^2) + eps) * (1 + w)`) of `residual` rows, after an
 /// optional fused `residual += delta`, writing bf16 `out` and/or a quantized copy.
 pub fn rmsnorm_zc_fused(
-    residual: DevMut<bf16>,
-    delta: Option<Dev<bf16>>,
-    weight: Dev<bf16>,
-    out: Option<DevMut<bf16>>,
+    residual: CudaViewMut<bf16>,
+    delta: Option<CudaView<bf16>>,
+    weight: CudaView<bf16>,
+    out: Option<CudaViewMut<bf16>>,
     quant: Option<QuantOut>,
     m: usize,
     m_pad: usize,
@@ -63,16 +63,16 @@ pub fn rmsnorm_zc_fused(
     }
     let (mode, q, sc) = quant_parts("rmsnorm quantized output", &quant, m_pad, h)?;
     launch!(kernel!("rmsnorm_zc_fused_kernel"), m_pad as u32, 256u32, 0, stream;
-        residual.addr(), opt_addr(&delta), weight.addr(), opt_addr_mut(&out), q, sc,
+        dev_addr(&residual), opt_addr(&delta), dev_addr(&weight), opt_addr(&out), q, sc,
         m as i32, m_pad as i32, h as i32, eps, mode)
 }
 
 /// Gated RMSNorm (`w * norm(x) * silu(z)`, per value head) with an optional fused quantization.
 pub fn rmsnorm_gated_quant(
-    x: Dev<bf16>,
-    z: Dev<bf16>,
-    weight: Dev<bf16>,
-    out: Option<DevMut<bf16>>,
+    x: CudaView<bf16>,
+    z: CudaView<bf16>,
+    weight: CudaView<bf16>,
+    out: Option<CudaViewMut<bf16>>,
     quant: Option<QuantOut>,
     m: usize,
     m_pad: usize,
@@ -99,16 +99,16 @@ pub fn rmsnorm_gated_quant(
     }
     let (mode, q, sc) = quant_parts("gated rmsnorm quantized output", &quant, m_pad, h)?;
     launch!(kernel!("rmsnorm_gated_quant_kernel"), m_pad as u32, 256u32, 0, stream;
-        x.addr(), z.addr(), weight.addr(), opt_addr_mut(&out), q, sc, m as i32, m_pad as i32,
+        dev_addr(&x), dev_addr(&z), dev_addr(&weight), opt_addr(&out), q, sc, m as i32, m_pad as i32,
         num_v_heads as i32, head_v_dim as i32, eps, mode)
 }
 
 /// LayerNorm with weight and bias over rows of `h`.
 pub fn layernorm(
-    x: Dev<bf16>,
-    weight: Dev<bf16>,
-    bias: Dev<bf16>,
-    out: DevMut<bf16>,
+    x: CudaView<bf16>,
+    weight: CudaView<bf16>,
+    bias: CudaView<bf16>,
+    out: CudaViewMut<bf16>,
     m: usize,
     h: usize,
     eps: f32,
@@ -122,11 +122,17 @@ pub fn layernorm(
     check_len("layernorm bias", bias.len(), h)?;
     check_len("layernorm out", out.len(), m * h)?;
     launch!(kernel!("layernorm_bf16_kernel"), m as u32, 256u32, 0, stream;
-        x.addr(), weight.addr(), bias.addr(), out.addr(), m as i32, h as i32, eps)
+        dev_addr(&x), dev_addr(&weight), dev_addr(&bias), dev_addr(&out),
+        m as i32, h as i32, eps)
 }
 
 /// `dst[i] += src[i]` for the first `n` elements.
-pub fn add_inplace(dst: DevMut<bf16>, src: Dev<bf16>, n: usize, stream: &Stream) -> Result<()> {
+pub fn add_inplace(
+    dst: CudaViewMut<bf16>,
+    src: CudaView<bf16>,
+    n: usize,
+    stream: &Stream,
+) -> Result<()> {
     if n == 0 {
         return Ok(());
     }
@@ -134,13 +140,13 @@ pub fn add_inplace(dst: DevMut<bf16>, src: Dev<bf16>, n: usize, stream: &Stream)
     check_len("add_inplace src", src.len(), n)?;
     let blocks = n.div_ceil(256) as u32;
     launch!(kernel!("add_inplace_bf16_kernel"), blocks, 256u32, 0, stream;
-        dst.addr(), src.addr(), n as i64)
+        dev_addr(&dst), dev_addr(&src), n as i64)
 }
 
 /// `x[m, n] += bias[n]`.
 pub fn add_bias(
-    x: DevMut<bf16>,
-    bias: Dev<bf16>,
+    x: CudaViewMut<bf16>,
+    bias: CudaView<bf16>,
     m: usize,
     n: usize,
     stream: &Stream,
@@ -153,9 +159,9 @@ pub fn add_bias(
     if n.is_multiple_of(8) {
         let n_vec = (n / 8) as u32;
         launch!(kernel!("add_bias_bf16_vec8_kernel"), (m as u32, n_vec.div_ceil(256)), 256u32, 0, stream;
-            x.addr(), bias.addr(), m as i32, n as i32)
+            dev_addr(&x), dev_addr(&bias), m as i32, n as i32)
     } else {
         launch!(kernel!("add_bias_bf16_scalar_kernel"), (m as u32, (n as u32).div_ceil(256)), 256u32, 0, stream;
-            x.addr(), bias.addr(), m as i32, n as i32)
+            dev_addr(&x), dev_addr(&bias), m as i32, n as i32)
     }
 }

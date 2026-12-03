@@ -5,7 +5,7 @@
 //! layouts live in small RAII wrappers; device operands arrive as typed views, and raw addresses
 //! appear only where they are handed to a cuBLAS call.
 
-use super::{AsDev, AsDevMut, CudaSlice, Dev, DevMut, Stream, bf16, check_len};
+use super::{CudaSlice, CudaView, CudaViewMut, Stream, bf16, check_len, dev_addr};
 use crate::weights::QuantMode;
 use anyhow::{Context, Result, anyhow, bail};
 use cudarc::cublas::{result as blas_r, sys as blas};
@@ -358,9 +358,9 @@ impl CublasContext {
     /// cuBLASLt algorithm per (n, k) so results do not depend on `m`.
     pub fn gemm_bf16(
         &self,
-        x: Dev<bf16>,
-        w: Dev<bf16>,
-        y: DevMut<bf16>,
+        x: CudaView<bf16>,
+        w: CudaView<bf16>,
+        y: CudaViewMut<bf16>,
         m: usize,
         n: usize,
         k: usize,
@@ -373,12 +373,13 @@ impl CublasContext {
             return Ok(());
         }
         super::context()?;
+        let (wa, xa, ya) = (dev_addr(&w), dev_addr(&x), dev_addr(&y));
         let ran = self.with_plan(Kind::Bf16, m, n, k, |plan| -> Result<bool> {
             let Some(algo) = plan.algo else {
                 return Ok(false);
             };
             // SAFETY: the views were checked to hold x[m, k], w[n, k] and y[m, n].
-            unsafe { self.matmul(plan, &algo, &1.0f32, w.addr(), x.addr(), y.addr(), stream) }?;
+            unsafe { self.matmul(plan, &algo, &1.0f32, wa, xa, ya, stream) }?;
             Ok(true)
         })??;
         if ran {
@@ -393,9 +394,9 @@ impl CublasContext {
                 blas::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                 &1.0f32,
                 (m, n, k),
-                w.addr(),
-                x.addr(),
-                y.addr(),
+                wa,
+                xa,
+                ya,
                 stream,
             )
         }
@@ -407,9 +408,9 @@ impl CublasContext {
     pub fn gemm_w8a8(
         &self,
         mode: QuantMode,
-        (x, sx): (Dev<u8>, Dev<f32>),
-        (w, sw): (Dev<u8>, Dev<f32>),
-        y: DevMut<bf16>,
+        (x, sx): (CudaView<u8>, CudaView<f32>),
+        (w, sw): (CudaView<u8>, CudaView<f32>),
+        mut y: CudaViewMut<bf16>,
         m: usize,
         m_cap: usize,
         n: usize,
@@ -431,14 +432,27 @@ impl CublasContext {
             QuantMode::Bf16 => bail!("W8A8 GEMM needs quantized operands"),
         };
         super::context()?;
-        let mut y = y;
-        if self.try_fused(fp8, (x, sx), (w, sw), y.reborrow(), (m, n, k), stream)? {
+        if self.try_fused(
+            fp8,
+            (x.slice(..), sx.slice(..)),
+            (w.slice(..), sw.slice(..)),
+            y.slice_mut(..),
+            (m, n, k),
+            stream,
+        )? {
             return Ok(());
         }
-        if fp8 && self.fp8_outer_vec_supported {
-            if self.fp8_outer_vec((x, sx), (w, sw), y.reborrow(), (m, m_cap, n, k), stream)? {
-                return Ok(());
-            }
+        if fp8
+            && self.fp8_outer_vec_supported
+            && self.fp8_outer_vec(
+                (x.slice(..), sx.slice(..)),
+                (w.slice(..), sw.slice(..)),
+                y.slice_mut(..),
+                (m, m_cap, n, k),
+                stream,
+            )?
+        {
+            return Ok(());
         }
         // cuBLASLt into a 4-byte accumulator plus tusk's rescale kernel, in row chunks that keep
         // the accumulator under its cap.
@@ -446,12 +460,24 @@ impl CublasContext {
         let mut m0 = 0;
         while m0 < m {
             let mc = (m - m0).min(rows);
-            let xc = (x.from(m0 * k), sx.from(m0));
-            let yc = y.reborrow().from(m0 * n);
+            let xc = (x.slice(m0 * k..), sx.slice(m0..));
+            let yc = y.slice_mut(m0 * n..);
             if fp8 {
-                self.fp8_scalar_chunk(xc, (w, sw), yc, (mc, m_cap - m0, n, k), stream)?;
+                self.fp8_scalar_chunk(
+                    xc,
+                    (w.slice(..), sw.slice(..)),
+                    yc,
+                    (mc, m_cap - m0, n, k),
+                    stream,
+                )?;
             } else {
-                self.int8_chunk(xc, (w, sw), yc, (mc, m_cap - m0, n, k), stream)?;
+                self.int8_chunk(
+                    xc,
+                    (w.slice(..), sw.slice(..)),
+                    yc,
+                    (mc, m_cap - m0, n, k),
+                    stream,
+                )?;
             }
             m0 += rows;
         }
@@ -468,9 +494,9 @@ impl CublasContext {
     fn try_fused(
         &self,
         fp8: bool,
-        (x, sx): (Dev<u8>, Dev<f32>),
-        (w, sw): (Dev<u8>, Dev<f32>),
-        y: DevMut<bf16>,
+        (x, sx): (CudaView<u8>, CudaView<f32>),
+        (w, sw): (CudaView<u8>, CudaView<f32>),
+        mut y: CudaViewMut<bf16>,
         (m, n, k): (usize, usize, usize),
         stream: &Stream,
     ) -> Result<bool> {
@@ -483,9 +509,9 @@ impl CublasContext {
         super::gemm_w8a8::gemm_w8a8_fused(
             self.sm,
             fp8,
-            (x.sub(0, m * k), sx.sub(0, m)),
+            (x.slice(..m * k), sx.slice(..m)),
             (w, sw),
-            y.sub(0, m * n),
+            y.slice_mut(..m * n),
             (m, n, k),
             stream,
         )
@@ -521,8 +547,8 @@ impl CublasContext {
             m_eff,
             n,
             k,
-            self.workspace.dev().addr(),
-            self.one.dev().addr(),
+            dev_addr(&self.workspace),
+            dev_addr(&self.one),
         )
     }
 
@@ -667,7 +693,7 @@ impl CublasContext {
         stream: &Stream,
     ) -> Result<(), lt_r::CublasError> {
         let beta = [0u8; 8]; // zero of any 4-byte scale type
-        let ws = self.workspace.dev();
+        let ws = dev_addr(&self.workspace);
         // SAFETY: per the caller's contract; the workspace holds WORKSPACE_BYTES, the size the
         // preference promised the algorithm.
         unsafe {
@@ -685,7 +711,7 @@ impl CublasContext {
                 d as *mut c_void,
                 plan.c.0,
                 algo,
-                ws.addr() as *mut c_void,
+                ws as *mut c_void,
                 WORKSPACE_BYTES,
                 cu_stream_lt(stream),
             )
@@ -747,30 +773,29 @@ impl CublasContext {
         .map_err(|e| anyhow!("cublasGemmEx: {e}"))
     }
 
-    /// `x` with at least `m_eff` rows: as given when the caller already padded (`m_cap >= m_eff`)
-    /// or no padding is needed, else copied into zero-padded scratch.
-    fn padded_x<'a>(
+    /// Device address of `x` with at least `m_eff` rows: as given when the caller already padded
+    /// (`m_cap >= m_eff`) or no padding is needed, else copied into zero-padded scratch.
+    fn padded_x(
         &self,
-        inner: &'a mut Inner,
-        x: Dev<'a, u8>,
+        inner: &mut Inner,
+        x: CudaView<u8>,
         (m, m_eff, m_cap, k): (usize, usize, usize, usize),
         stream: &Stream,
-    ) -> Result<Dev<'a, u8>> {
+    ) -> Result<u64> {
         if m_eff == m || m_cap >= m_eff {
-            return Ok(x.sub(0, m_eff * k));
+            return Ok(dev_addr(&x.slice(..m_eff * k)));
         }
         let pad = scratch(&mut inner.pad_x, m_eff * k, stream)?;
-        let mut pv = pad.dev_mut();
-        super::copy(stream, x.sub(0, m * k), &mut pv.reborrow().sub(0, m * k))?;
-        super::zero(stream, &mut pv.reborrow().sub(m * k, (m_eff - m) * k))?;
-        Ok(pad.dev().sub(0, m_eff * k))
+        super::copy(stream, x.slice(..m * k), pad.slice_mut(..m * k))?;
+        super::zero(stream, pad.slice_mut(m * k..m_eff * k))?;
+        Ok(dev_addr(pad))
     }
 
     fn int8_chunk(
         &self,
-        (x, sx): (Dev<u8>, Dev<f32>),
-        (w, sw): (Dev<u8>, Dev<f32>),
-        y: DevMut<bf16>,
+        (x, sx): (CudaView<u8>, CudaView<f32>),
+        (w, sw): (CudaView<u8>, CudaView<f32>),
+        mut y: CudaViewMut<bf16>,
         (m, m_cap, n, k): (usize, usize, usize, usize),
         stream: &Stream,
     ) -> Result<()> {
@@ -779,20 +804,17 @@ impl CublasContext {
         let (x_use, acc_addr) = {
             let mut inner = self.inner.borrow_mut();
             let inner = &mut *inner;
-            let x_use = self
-                .padded_x(inner, x, (m, m_eff, m_cap, k), stream)?
-                .addr();
+            let x_use = self.padded_x(inner, x, (m, m_eff, m_cap, k), stream)?;
             (
                 x_use,
-                scratch(&mut inner.acc_i32, m_eff * n, stream)?
-                    .dev_mut()
-                    .addr(),
+                dev_addr(scratch(&mut inner.acc_i32, m_eff * n, stream)?),
             )
         };
+        let wa = dev_addr(&w);
         match algo {
             Some(algo) => self.with_plan(Kind::Int8, m_eff, n, k, |plan| {
                 // SAFETY: x_use holds [m_eff, k] int8, w [n, k], acc [m_eff, n] int32.
-                unsafe { self.matmul(plan, &algo, &1i32, w.addr(), x_use, acc_addr, stream) }
+                unsafe { self.matmul(plan, &algo, &1i32, wa, x_use, acc_addr, stream) }
             })??,
             // SAFETY: as above.
             None => unsafe {
@@ -802,7 +824,7 @@ impl CublasContext {
                     blas::cublasComputeType_t::CUBLAS_COMPUTE_32I,
                     &1i32,
                     (m_eff, n, k),
-                    w.addr(),
+                    wa,
                     x_use,
                     acc_addr,
                     stream,
@@ -810,15 +832,23 @@ impl CublasContext {
             }?,
         }
         let inner = self.inner.borrow();
-        let acc = inner.acc_i32.as_ref().unwrap().dev().sub(0, m * n);
-        super::quant::dequant_i32_to_bf16(acc, sx.sub(0, m), sw, y.sub(0, m * n), m, n, stream)
+        let acc = inner.acc_i32.as_ref().unwrap().slice(..m * n);
+        super::quant::dequant_i32_to_bf16(
+            acc,
+            sx.slice(..m),
+            sw,
+            y.slice_mut(..m * n),
+            m,
+            n,
+            stream,
+        )
     }
 
     fn fp8_scalar_chunk(
         &self,
-        (x, sx): (Dev<u8>, Dev<f32>),
-        (w, sw): (Dev<u8>, Dev<f32>),
-        y: DevMut<bf16>,
+        (x, sx): (CudaView<u8>, CudaView<f32>),
+        (w, sw): (CudaView<u8>, CudaView<f32>),
+        mut y: CudaViewMut<bf16>,
         (m, m_cap, n, k): (usize, usize, usize, usize),
         stream: &Stream,
     ) -> Result<()> {
@@ -831,33 +861,38 @@ impl CublasContext {
         let (x_use, acc_addr) = {
             let mut inner = self.inner.borrow_mut();
             let inner = &mut *inner;
-            let x_use = self
-                .padded_x(inner, x, (m, m_eff, m_cap, k), stream)?
-                .addr();
+            let x_use = self.padded_x(inner, x, (m, m_eff, m_cap, k), stream)?;
             (
                 x_use,
-                scratch(&mut inner.acc_f32, m_eff * n, stream)?
-                    .dev_mut()
-                    .addr(),
+                dev_addr(scratch(&mut inner.acc_f32, m_eff * n, stream)?),
             )
         };
+        let wa = dev_addr(&w);
         self.with_plan(Kind::Fp8Scalar, m_eff, n, k, |plan| {
             // SAFETY: x_use holds [m_eff, k] e4m3, w [n, k], acc [m_eff, n] f32.
-            unsafe { self.matmul(plan, &algo, &1.0f32, w.addr(), x_use, acc_addr, stream) }
+            unsafe { self.matmul(plan, &algo, &1.0f32, wa, x_use, acc_addr, stream) }
         })??;
         let inner = self.inner.borrow();
-        let acc = inner.acc_f32.as_ref().unwrap().dev().sub(0, m * n);
+        let acc = inner.acc_f32.as_ref().unwrap().slice(..m * n);
         // The scalar path consumes the original per-row scales directly.
-        super::quant::dequant_f32_to_bf16(acc, sx.sub(0, m), sw, y.sub(0, m * n), m, n, stream)
+        super::quant::dequant_f32_to_bf16(
+            acc,
+            sx.slice(..m),
+            sw,
+            y.slice_mut(..m * n),
+            m,
+            n,
+            stream,
+        )
     }
 
     /// The cuBLASLt outer-vector-scaled FP8 path. `false` when this shape should use the scalar
     /// path instead.
     fn fp8_outer_vec(
         &self,
-        (x, sx): (Dev<u8>, Dev<f32>),
-        (w, sw): (Dev<u8>, Dev<f32>),
-        y: DevMut<bf16>,
+        (x, sx): (CudaView<u8>, CudaView<f32>),
+        (w, sw): (CudaView<u8>, CudaView<f32>),
+        mut y: CudaViewMut<bf16>,
         (m, m_cap, n, k): (usize, usize, usize, usize),
         stream: &Stream,
     ) -> Result<bool> {
@@ -871,28 +906,25 @@ impl CublasContext {
             let mut inner = self.inner.borrow_mut();
             let inner = &mut *inner;
             if copyback {
-                let x_use = self
-                    .padded_x(inner, x, (m, m_eff, m_cap, k), stream)?
-                    .addr();
+                let x_use = self.padded_x(inner, x, (m, m_eff, m_cap, k), stream)?;
                 let pad_sx = scratch(&mut inner.pad_sx, m_eff, stream)?;
-                let mut psx = pad_sx.dev_mut();
-                super::copy(stream, sx.sub(0, m), &mut psx.reborrow().sub(0, m))?;
-                super::zero(stream, &mut psx.reborrow().sub(m, m_eff - m))?;
-                let y_use = scratch(&mut inner.pad_y, m_eff * n, stream)?
-                    .dev_mut()
-                    .addr();
-                (x_use, psx.addr(), y_use)
+                super::copy(stream, sx.slice(..m), pad_sx.slice_mut(..m))?;
+                super::zero(stream, pad_sx.slice_mut(m..m_eff))?;
+                let sx_use = dev_addr(pad_sx);
+                let y_use = dev_addr(scratch(&mut inner.pad_y, m_eff * n, stream)?);
+                (x_use, sx_use, y_use)
             } else {
-                (x.addr(), sx.addr(), y.addr())
+                (dev_addr(&x), dev_addr(&sx), dev_addr(&y))
             }
         };
+        let (wa, swa) = (dev_addr(&w), dev_addr(&sw));
         let st = self.with_plan(Kind::Fp8OuterVec, m_eff, n, k, |plan| -> Result<_> {
             plan.desc
-                .set(DescAttr::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, sw.addr())?;
+                .set(DescAttr::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, swa)?;
             plan.desc
                 .set(DescAttr::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, sx_use)?;
             // SAFETY: x_use / sx_use hold m_eff rows, w [n, k], sw [n], y_use [m_eff, n] bf16.
-            let r = unsafe { self.matmul(plan, &algo, &1.0f32, w.addr(), x_use, y_use, stream) };
+            let r = unsafe { self.matmul(plan, &algo, &1.0f32, wa, x_use, y_use, stream) };
             if let Err(lt_r::CublasError(
                 Status::CUBLAS_STATUS_NOT_SUPPORTED | Status::CUBLAS_STATUS_ARCH_MISMATCH,
             )) = r
@@ -906,8 +938,8 @@ impl CublasContext {
             Ok(()) => {
                 if copyback {
                     let inner = self.inner.borrow();
-                    let py = inner.pad_y.as_ref().unwrap().dev().sub(0, m * n);
-                    super::copy(stream, py, &mut y.sub(0, m * n))?;
+                    let py = inner.pad_y.as_ref().unwrap().slice(..m * n);
+                    super::copy(stream, py, y.slice_mut(..m * n))?;
                 }
                 Ok(true)
             }

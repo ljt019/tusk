@@ -13,7 +13,7 @@
 //! a matching table at startup and otherwise uses the built-in one.
 
 use crate::cuda::gemm_w8a8 as w8a8;
-use crate::cuda::{self, AsDev, AsDevMut, CublasContext, Dev, DevMut, GpuInfo, Stream, bf16};
+use crate::cuda::{self, CublasContext, CudaView, CudaViewMut, GpuInfo, Stream, bf16};
 use crate::weights::QuantMode;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -191,9 +191,9 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
                 fp8,
                 false,
                 &stream,
-                w.dev(),
-                wq.dev_mut(),
-                sw.dev_mut(),
+                w.as_view(),
+                wq.as_view_mut(),
+                sw.as_view_mut(),
                 n,
                 k,
             )
@@ -204,7 +204,7 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
             let copies: Vec<cuda::CudaSlice<u8>> = (0..((256usize << 20) / (n * k)).max(2))
                 .map(|_| {
                     let mut c = cuda::alloc::<u8>(&stream, n * k)?;
-                    cuda::copy(&stream, wq.dev(), &mut c.dev_mut())
+                    cuda::copy(&stream, wq.as_view(), c.as_view_mut())
                         .context("copy tuning weights")?;
                     Ok(c)
                 })
@@ -213,7 +213,7 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
             let w_next = || {
                 let i = next.get();
                 next.set(i + 1);
-                copies[i % copies.len()].dev()
+                copies[i % copies.len()].as_view()
             };
 
             let mut row = Vec::with_capacity(ms.len());
@@ -226,25 +226,36 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
                     fp8,
                     true,
                     &stream,
-                    x.dev(),
-                    xq.dev_mut(),
-                    sx.dev_mut(),
+                    x.as_view(),
+                    xq.as_view_mut(),
+                    sx.as_view_mut(),
                     m,
                     k,
                 )
                 .context("quantize tuning activations")?;
-                let (xq, sx, sw) = (xq.dev(), sx.dev(), sw.dev());
 
                 let mut reference: Option<Vec<bf16>> = None;
                 let mut best = (f64::INFINITY, -1i32);
                 for cfg in 0..n_cfg {
-                    let run = |wp: Dev<u8>, y: DevMut<bf16>| {
-                        w8a8::gemm_w8a8_config(fp8, cfg, xq, sx, wp, sw, y, m, n, k, &stream)
+                    let run = |wp: CudaView<u8>, y: CudaViewMut<bf16>| {
+                        w8a8::gemm_w8a8_config(
+                            fp8,
+                            cfg,
+                            xq.as_view(),
+                            sx.as_view(),
+                            wp,
+                            sw.as_view(),
+                            y,
+                            m,
+                            n,
+                            k,
+                            &stream,
+                        )
                     };
-                    if !run(wq.dev(), y.dev_mut())? {
+                    if !run(wq.as_view(), y.as_view_mut())? {
                         continue; // shape does not fit this configuration
                     }
-                    let out = cuda::download(&stream, y.dev(), m * n)?;
+                    let out = cuda::download(&stream, y.as_view(), m * n)?;
                     match &reference {
                         None => reference = Some(out),
                         Some(r) if *r != out => bail!(
@@ -253,7 +264,7 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
                         ),
                         Some(_) => {}
                     }
-                    let t = time(&mut || run(w_next(), y.dev_mut()).map(|_| ()))?;
+                    let t = time(&mut || run(w_next(), y.as_view_mut()).map(|_| ()))?;
                     if t < best.0 {
                         best = (t, cfg as i32);
                     }
@@ -261,17 +272,27 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
                 let choice = if fp8 {
                     best.1
                 } else {
-                    let run_lt = |wp: Dev<u8>, y: DevMut<bf16>| {
-                        cublas.gemm_w8a8(mode, (xq, sx), (wp, sw), y, m, m, n, k, &stream)
+                    let run_lt = |wp: CudaView<u8>, y: CudaViewMut<bf16>| {
+                        cublas.gemm_w8a8(
+                            mode,
+                            (xq.as_view(), sx.as_view()),
+                            (wp, sw.as_view()),
+                            y,
+                            m,
+                            m,
+                            n,
+                            k,
+                            &stream,
+                        )
                     };
-                    run_lt(wq.dev(), y.dev_mut())
+                    run_lt(wq.as_view(), y.as_view_mut())
                         .with_context(|| format!("cuBLASLt INT8 GEMM (M={m} N={n} K={k})"))?;
-                    if reference.as_ref() != Some(&cuda::download(&stream, y.dev(), m * n)?) {
+                    if reference.as_ref() != Some(&cuda::download(&stream, y.as_view(), m * n)?) {
                         bail!(
                             "cuBLASLt INT8 is not bit-identical to the fused kernel (M={m} N={n} K={k}); refusing to tune"
                         );
                     }
-                    let t_lt = time(&mut || run_lt(w_next(), y.dev_mut()))?;
+                    let t_lt = time(&mut || run_lt(w_next(), y.as_view_mut()))?;
                     progress(&format!(
                         "int8 N={n:>5} K={k:>5} M={m:>4}: fused cfg {:>2} {:>8.1} us, cuBLASLt {t_lt:>8.1} us",
                         best.1, best.0
@@ -324,9 +345,9 @@ fn quantize(
     fp8: bool,
     activations: bool,
     stream: &Stream,
-    x: Dev<bf16>,
-    q: DevMut<u8>,
-    scales: DevMut<f32>,
+    x: CudaView<bf16>,
+    q: CudaViewMut<u8>,
+    scales: CudaViewMut<f32>,
     rows: usize,
     k: usize,
 ) -> Result<()> {

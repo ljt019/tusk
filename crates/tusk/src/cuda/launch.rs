@@ -5,7 +5,7 @@
 //! process's context (cudarc), and kernels are looked up by their (unmangled) Rust names and
 //! launched with `cuLaunchKernel` on tusk's own streams.
 
-use cudarc::driver::{CudaModule, CudaStream, DriverError, result, sys};
+use cudarc::driver::{CudaFunction, CudaModule, CudaStream, DriverError, result, sys};
 use cudarc::nvrtc::Ptx;
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
@@ -22,38 +22,29 @@ fn module() -> anyhow::Result<&'static Arc<CudaModule>> {
 }
 
 /// A kernel in the embedded module.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Kernel {
-    f: sys::CUfunction,
+    f: CudaFunction,
     pub name: &'static str,
 }
-// SAFETY: a CUfunction is an immutable handle into a module that lives for the whole process.
-unsafe impl Send for Kernel {}
-unsafe impl Sync for Kernel {}
 
 impl Kernel {
     pub fn lookup(name: &'static str) -> anyhow::Result<Self> {
         let f = module()?
             .load_function(name)
             .map_err(|e| anyhow::anyhow!("kernel {name} not found in the embedded module: {e}"))?;
-        Ok(Kernel {
-            f: f.cu_function(),
-            name,
-        })
+        Ok(Kernel { f, name })
     }
 
     /// Opts this kernel in to `bytes` of dynamic shared memory (beyond the 48 KiB default).
-    pub fn set_max_dynamic_smem(self, bytes: usize) -> anyhow::Result<()> {
+    pub fn set_max_dynamic_smem(&self, bytes: usize) -> anyhow::Result<()> {
         super::context()?;
-        // SAFETY: a live function handle and an attribute that takes an int.
-        unsafe {
-            result::function::set_function_attribute(
-                self.f,
+        self.f
+            .set_attribute(
                 sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 bytes as i32,
             )
-        }
-        .map_err(|e| anyhow::anyhow!("{}: dynamic shared memory opt-in: {e}", self.name))
+            .map_err(|e| anyhow::anyhow!("{}: dynamic shared memory opt-in: {e}", self.name))
     }
 
     /// Launches with `args` pointing at each kernel argument in order. This is cudarc's raw
@@ -65,7 +56,7 @@ impl Kernel {
     /// shape must be what the kernel expects, and every pointer argument must be valid for the
     /// accesses the kernel makes.
     pub unsafe fn launch(
-        self,
+        &self,
         grid: impl Into<Dim3>,
         block: impl Into<Dim3>,
         smem: usize,
@@ -77,7 +68,7 @@ impl Kernel {
         // SAFETY: per this function's contract.
         unsafe {
             result::launch_kernel(
-                self.f,
+                self.f.cu_function(),
                 (g.x, g.y, g.z),
                 (b.x, b.y, b.z),
                 smem as u32,
@@ -154,30 +145,30 @@ impl From<(i32, i32, i32)> for Dim3 {
     }
 }
 
-/// The named kernel, looked up once per call site. Evaluates to `anyhow::Result<Kernel>`.
+/// The named kernel, looked up once per call site. Evaluates to `anyhow::Result<&'static Kernel>`.
 macro_rules! kernel {
     ($name:literal) => {{
         static K: std::sync::OnceLock<$crate::cuda::launch::Kernel> = std::sync::OnceLock::new();
         match K.get() {
-            Some(k) => Ok(*k),
-            None => $crate::cuda::launch::Kernel::lookup($name).map(|k| *K.get_or_init(|| k)),
+            Some(k) => Ok(k),
+            None => $crate::cuda::launch::Kernel::lookup($name).map(|k| K.get_or_init(|| k)),
         }
     }};
 }
 pub(crate) use kernel;
 
 /// Launches a kernel: `launch!(kernel, grid, block, smem, stream; arg, ...)` with `kernel` an
-/// `anyhow::Result<Kernel>` (usually `kernel!("name")`), evaluating to `anyhow::Result<()>`.
-/// Each argument is copied into a temporary that lives until the launch returns and passed by
-/// address, so its Rust type must be exactly the kernel parameter's type (`i32` for `int`,
-/// `f32`, `u64` device addresses for pointers, e.g. `view.addr()`).
+/// `anyhow::Result<&Kernel>` or `anyhow::Result<Kernel>` (usually `kernel!("name")`), evaluating
+/// to `anyhow::Result<()>`. Each argument is copied into a temporary that lives until the launch
+/// returns and passed by address, so its Rust type must be exactly the kernel parameter's type
+/// (`i32` for `int`, `f32`, `u64` device addresses for pointers, e.g. `dev_addr(&view)`).
 macro_rules! launch {
     ($k:expr, $grid:expr, $block:expr, $smem:expr, $stream:expr; $($arg:expr),* $(,)?) => {
         match $k {
             // SAFETY: the caller of `launch!` passes exactly the kernel's parameters.
             Ok(k) => unsafe {
                 $crate::cuda::launch::Kernel::launch(
-                    k,
+                    std::borrow::Borrow::borrow(&k),
                     $grid,
                     $block,
                     $smem as usize,

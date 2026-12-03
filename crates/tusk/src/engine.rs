@@ -1,8 +1,8 @@
 use crate::cache::{CacheStats, PrefixCache, PrefixState};
 use crate::config::{FullAttentionMode, ModelConfig};
 use crate::cuda::{
-    self, Arena, AsDev, AsDevMut, CublasContext, CudaSlice, Dev, DevMut, GpuInfo, Stream, bf16,
-    init_device,
+    self, CublasContext, CudaSlice, CudaView, CudaViewMut, GpuInfo, PrefixLens, PtrPacker,
+    RowIndices, RowIndicesBuf, SeqLens, SeqLensBuf, Stream, TokToBranch, bf16, init_device,
 };
 use crate::media::{
     MediaPolicy, PreprocessedImage, VisionBatchMeta, build_vision_batch_meta,
@@ -89,9 +89,10 @@ fn align16(n: usize) -> usize {
     (n + 15) & !15
 }
 
+/// 128 bf16 elements = 256 bytes, matching GPU cache-line alignment inside `work_arena`.
 #[inline]
-fn align256(n: usize) -> usize {
-    (n + 255) & !255
+fn align128(n: usize) -> usize {
+    (n + 127) & !127
 }
 
 /// Reusable GPU scratchpad grown lazily to max active token batch `align16(T)`.
@@ -106,9 +107,9 @@ struct ScratchBuffers {
     act_q: CudaSlice<u8>,       // [T_pad, max(H, inter)] int8/fp8
     act_scales: CudaSlice<f32>, // [T_pad]
     mixer_out: CudaSlice<bf16>, // [T_pad, H]
-    /// Shared phase arena (GDN / FullAttn / MLP), carved into the regions below.
-    work_arena: CudaSlice<u8>,
-    gdn_qkvz: Region, // gdn_core aliases it (written after qkvz is consumed)
+    /// Shared phase arena (GDN / FullAttn / MLP), carved into non-overlapping bf16 slices via `split_at_mut`.
+    work_arena: CudaSlice<bf16>,
+    gdn_qkvz: Region, // gdn_core reuses offset 0 after qkvz is consumed
     gdn_core: Region,
     gdn_q: Region,
     gdn_k: Region,
@@ -116,7 +117,7 @@ struct ScratchBuffers {
     gdn_z: Region,
     gdn_a: Region,
     gdn_b: Region,
-    attn_qkv_raw: Region, // attn_out aliases it (written after qkv_raw is consumed)
+    attn_qkv_raw: Region, // attn_out reuses offset 0 after qkv_raw is consumed
     attn_out: Region,
     attn_q: Region,
     attn_gate: Region,
@@ -126,7 +127,7 @@ struct ScratchBuffers {
     mlp_mid: Region,
     // Embedding transfer staging
     token_ids_gpu: CudaSlice<u32>,
-    pinned_embeds: Option<cuda::Pinned>,
+    pinned_embeds: Option<cuda::Pinned<bf16>>,
     // Reusable suffix batch metadata buffers (eliminates ~71 allocations per call!)
     d_cu: CudaSlice<i32>,
     d_tok2br: CudaSlice<i32>,
@@ -138,18 +139,24 @@ struct ScratchBuffers {
     d_logits: CudaSlice<f32>,
 }
 
-/// A bf16 region of the work arena: byte offset and element count.
+/// A bf16 region of `work_arena`: element offset and element count.
 #[derive(Clone, Copy, Default)]
 struct Region {
     off: usize,
     len: usize,
 }
 
+impl Region {
+    fn range(self) -> std::ops::Range<usize> {
+        self.off..self.off + self.len
+    }
+}
+
 /// Debug aid: when `TUSK_DUMP_DIR` is set, writes the first `rows` rows of `buf` (bf16 `[rows, h]`)
 /// to `<dir>/<tag>.bin`. Used to compare per-layer hidden states against a reference model.
 fn debug_dump_bf16(
     stream: &Stream,
-    buf: Dev<bf16>,
+    buf: CudaView<bf16>,
     rows: usize,
     h: usize,
     tag: &str,
@@ -172,8 +179,8 @@ static DUMP_LINEAR_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 fn debug_dump_linear(
     stream: &Stream,
     label: &str,
-    (x_q, x_scales): (Dev<u8>, Dev<f32>),
-    y: Dev<bf16>,
+    (x_q, x_scales): (CudaView<u8>, CudaView<f32>),
+    y: CudaView<bf16>,
     (m, n, k): (usize, usize, usize),
 ) -> Result<()> {
     let Some(dir) = std::env::var_os("TUSK_DUMP_DIR") else {
@@ -299,7 +306,7 @@ impl ScratchBuffers {
         }
         cuda::grow(&s, &mut self.mixer_out, t_pad * h)?;
 
-        // Lays out consecutive bf16 regions, each 256-byte aligned, from byte `start`.
+        // Lays out consecutive bf16 regions, each 128-element (256-byte) aligned.
         struct Layout(usize);
         impl Layout {
             fn take(&mut self, elems: usize) -> Region {
@@ -307,12 +314,12 @@ impl ScratchBuffers {
                     off: self.0,
                     len: elems,
                 };
-                self.0 += align256(elems * 2);
+                self.0 += align128(elems);
                 r
             }
         }
 
-        // Phase A: GDN (gdn_core aliases gdn_qkvz at offset 0)
+        // Phase A: GDN (gdn_core reuses offset 0 after gdn_qkvz is consumed)
         let mut a = Layout(0);
         self.gdn_qkvz = a.take(t_pad * (cd + vd));
         self.gdn_core = Region {
@@ -326,7 +333,7 @@ impl ScratchBuffers {
         self.gdn_a = a.take(t_pad * vh);
         self.gdn_b = a.take(t_pad * vh);
 
-        // Phase B: FullAttn (attn_out aliases attn_qkv_raw at offset 0)
+        // Phase B: FullAttn (attn_out reuses offset 0 after attn_qkv_raw is consumed)
         let qkv_raw_w = qh * 2 * hd + 2 * kvh * hd;
         let mut b = Layout(0);
         self.attn_qkv_raw = b.take(t_pad * qkv_raw_w);
@@ -351,7 +358,7 @@ impl ScratchBuffers {
 
         cuda::grow(&s, &mut self.work_arena, a.0.max(b.0).max(c.0))?;
         cuda::grow(&s, &mut self.token_ids_gpu, t_pad)?;
-        cuda::grow_pinned(&mut self.pinned_embeds, t_pad * h * 2)?;
+        cuda::grow_pinned(&mut self.pinned_embeds, t_pad * h)?;
 
         self.cap_tokens = t_pad;
         Ok(())
@@ -376,21 +383,6 @@ impl ScratchBuffers {
         cuda::grow(&s, &mut self.d_logits, num_branches * n_slots)?;
         Ok(())
     }
-}
-
-/// A read view of a work-arena region.
-fn av(arena: &CudaSlice<u8>, r: Region) -> Dev<'_, bf16> {
-    // SAFETY: regions lie inside the arena (laid out in `ScratchBuffers::grow`) and are 256-byte
-    // aligned. The forward pass uses one phase's regions at a time and orders every access on
-    // one stream.
-    unsafe { arena.region(r.off, r.len) }
-}
-
-/// A write view of a work-arena region (see [`av`]).
-fn avm(arena: &CudaSlice<u8>, r: Region) -> DevMut<'_, bf16> {
-    // SAFETY: as for `av`; within a phase the forward pass never hands out views of overlapping
-    // regions to one launch.
-    unsafe { arena.region_mut(r.off, r.len) }
 }
 
 /// Per-branch slot logits, plus each branch's final readout hidden state when requested.
@@ -880,11 +872,11 @@ impl ElephantEngine {
         let sc = &mut self.scratch;
         match &self.weights.embed_tokens {
             EmbedStorage::Gpu(table) => {
-                cuda::write(&self.stream, token_ids, &mut sc.token_ids_gpu.dev_mut())?;
+                cuda::write(&self.stream, token_ids, sc.token_ids_gpu.as_view_mut())?;
                 cuda::mlp::embed_gather(
-                    table.dev(),
-                    sc.token_ids_gpu.dev(),
-                    sc.hidden.dev_mut(),
+                    table.as_view(),
+                    sc.token_ids_gpu.as_view(),
+                    sc.hidden.as_view_mut(),
                     t,
                     h,
                     self.cfg.text.vocab_size,
@@ -897,27 +889,27 @@ impl ElephantEngine {
                 vocab_size,
                 hidden_size,
             } => {
-                let row_bytes = hidden_size * 2;
-                let total_bytes = t * row_bytes;
+                let row_elems = *hidden_size;
+                let total_elems = t * row_elems;
                 let pinned = sc
                     .pinned_embeds
                     .as_mut()
                     .context("pinned embedding staging not allocated")?;
                 // The previous gather's copy out of this staging buffer must have finished.
                 self.stream.synchronize()?;
-                let dst = &mut pinned.as_mut_slice()?[..total_bytes];
-                let rows = table.bytes();
+                let dst = &mut pinned.as_mut_slice()?[..total_elems];
+                let rows = table.bf16();
                 let vmax = *vocab_size;
                 for (i, &tid) in token_ids.iter().enumerate() {
                     let tid = tid as usize;
                     if tid >= vmax {
                         bail!("token id {tid} out of vocab range {vmax}");
                     }
-                    dst[i * row_bytes..(i + 1) * row_bytes]
-                        .copy_from_slice(&rows[tid * row_bytes..(tid + 1) * row_bytes]);
+                    dst[i * row_elems..(i + 1) * row_elems]
+                        .copy_from_slice(&rows[tid * row_elems..(tid + 1) * row_elems]);
                 }
-                let src = &pinned.as_slice()?[..total_bytes];
-                cuda::write_bytes(&self.stream, src, &mut sc.hidden.dev_mut(), 0)?;
+                let src = &pinned.as_slice()?[..total_elems];
+                cuda::write(&self.stream, src, sc.hidden.as_view_mut())?;
             }
         }
         Ok(())
@@ -931,9 +923,9 @@ impl ElephantEngine {
         cublas: &CublasContext,
         stream: &Stream,
         w: &LinearWeight,
-        x: Dev<bf16>,
+        x: CudaView<bf16>,
         (act_q, act_scales): (&mut CudaSlice<u8>, &mut CudaSlice<f32>),
-        y: DevMut<bf16>,
+        mut y: CudaViewMut<bf16>,
         m: usize,
         m_cap: usize,
         label: &str,
@@ -947,7 +939,7 @@ impl ElephantEngine {
         };
         match &w.data {
             LinearData::Bf16(wd) => cublas
-                .gemm_bf16(x, wd.dev(), y, m, n, k, stream)
+                .gemm_bf16(x, wd.as_view(), y, m, n, k, stream)
                 .with_context(gemm_ctx)?,
             LinearData::Quant { q, scales } => {
                 if w.quant == QuantMode::Int8 {
@@ -955,8 +947,8 @@ impl ElephantEngine {
                     // Every producer writes the activation as bf16 in INT8 mode; quantize it here.
                     cuda::quant::hadamard_quantize_rows_int8(
                         x,
-                        act_q.dev_mut(),
-                        act_scales.dev_mut(),
+                        act_q.as_view_mut(),
+                        act_scales.as_view_mut(),
                         m,
                         m_cap,
                         k,
@@ -964,13 +956,12 @@ impl ElephantEngine {
                     )
                     .context("hadamard_quantize_activations")?;
                 }
-                let mut y = y;
                 cublas
                     .gemm_w8a8(
                         w.quant,
-                        (act_q.dev(), act_scales.dev()),
-                        (q.dev(), scales.dev()),
-                        y.reborrow(),
+                        (act_q.as_view(), act_scales.as_view()),
+                        (q.as_view(), scales.as_view()),
+                        y.slice_mut(..),
                         m,
                         m_cap,
                         n,
@@ -981,8 +972,8 @@ impl ElephantEngine {
                 debug_dump_linear(
                     stream,
                     label,
-                    (act_q.dev(), act_scales.dev()),
-                    y.as_dev(),
+                    (act_q.as_view(), act_scales.as_view()),
+                    y.as_view(),
                     (m, n, k),
                 )?;
             }
@@ -994,7 +985,7 @@ impl ElephantEngine {
     /// INT8 need nothing here.
     fn quantize_activations(
         quant: QuantMode,
-        x: Dev<bf16>,
+        x: CudaView<bf16>,
         (act_q, act_scales): (&mut CudaSlice<u8>, &mut CudaSlice<f32>),
         m: usize,
         m_pad: usize,
@@ -1004,8 +995,8 @@ impl ElephantEngine {
         match quant {
             QuantMode::Fp8 => cuda::quant::quantize_tokens_fp8(
                 x,
-                act_q.dev_mut(),
-                act_scales.dev_mut(),
+                act_q.as_view_mut(),
+                act_scales.as_view_mut(),
                 m,
                 m_pad,
                 k,
@@ -1061,18 +1052,15 @@ impl ElephantEngine {
                     meta.total_llm_tokens
                 );
             }
-            let d_vis_pos = cuda::upload(&self.stream, &vis_positions)?;
-            // SAFETY: every position is a prefix token index, and `hidden` holds the prefix rows.
-            unsafe {
-                cuda::mlp::scatter_vision_embeds(
-                    self.scratch.hidden.dev_mut(),
-                    vis_embeds.dev(),
-                    d_vis_pos.dev(),
-                    vis_positions.len(),
-                    self.cfg.text.hidden_size,
-                    &self.stream,
-                )
-            }
+            let d_vis_pos = RowIndicesBuf::upload(&self.stream, &vis_positions, p_len)?;
+            cuda::mlp::scatter_vision_embeds(
+                self.scratch.hidden.as_view_mut(),
+                vis_embeds.as_view(),
+                &d_vis_pos.as_view(),
+                vis_positions.len(),
+                self.cfg.text.hidden_size,
+                &self.stream,
+            )
             .context("scatter_vision_embeds")?;
         }
 
@@ -1108,7 +1096,8 @@ impl ElephantEngine {
         let d_pos_t = cuda::upload(st, &pos_t)?;
         let d_pos_h = cuda::upload(st, &pos_h)?;
         let d_pos_w = cuda::upload(st, &pos_w)?;
-        let d_cu_prefix = cuda::upload(st, &[0i32, p_len as i32])?;
+        let d_cu_prefix = SeqLensBuf::upload(st, &[0i32, p_len as i32])?;
+        let cu_prefix_view = d_cu_prefix.as_view();
 
         let h = self.cfg.text.hidden_size;
         let inter = self.cfg.text.intermediate_size;
@@ -1148,8 +1137,8 @@ impl ElephantEngine {
             () => {
                 (!bf16_acts).then(|| cuda::norm::QuantOut {
                     mode: qmode,
-                    q: sc.act_q.dev_mut(),
-                    scales: sc.act_scales.dev_mut(),
+                    q: sc.act_q.as_view_mut(),
+                    scales: sc.act_scales.as_view_mut(),
                 })
             };
         }
@@ -1164,10 +1153,10 @@ impl ElephantEngine {
             // Fused residual add of previous layer's MLP down_proj (li > 0) + input RMSNorm + quant!
             let need_bf16_norm = matches!(layer.mixer, TokenMixerWeights::Gdn(_)) || bf16_acts;
             cuda::norm::rmsnorm_zc_fused(
-                sc.hidden.dev_mut(),
-                (li > 0).then(|| sc.mixer_out.dev()),
-                layer.input_layernorm_w.dev(),
-                need_bf16_norm.then(|| sc.normed.dev_mut()),
+                sc.hidden.as_view_mut(),
+                (li > 0).then(|| sc.mixer_out.as_view()),
+                layer.input_layernorm_w.as_view(),
+                need_bf16_norm.then(|| sc.normed.as_view_mut()),
                 qout!(),
                 p_len,
                 p_pad,
@@ -1176,7 +1165,13 @@ impl ElephantEngine {
                 st,
             )
             .context("prefix.input_layernorm")?;
-            debug_dump_bf16(st, sc.hidden.dev(), p_len, h, &format!("prefix_L{li:02}"))?;
+            debug_dump_bf16(
+                st,
+                sc.hidden.as_view(),
+                p_len,
+                h,
+                &format!("prefix_L{li:02}"),
+            )?;
 
             match &layer.mixer {
                 TokenMixerWeights::Gdn(gdn) => {
@@ -1185,76 +1180,88 @@ impl ElephantEngine {
                         cb,
                         st,
                         &gdn.qkvz_proj,
-                        sc.normed.dev(),
+                        sc.normed.as_view(),
                         act!(),
-                        avm(&sc.work_arena, sc.gdn_qkvz),
+                        sc.work_arena.slice_mut(sc.gdn_qkvz.range()),
                         p_len,
                         p_pad,
                         "prefix.gdn.qkvz_proj",
                     )?;
                     // Fused batch-invariant BF16 gate projections: in_proj_a [P, 32] & in_proj_b [P, 32]
-                    cuda::gdn::gdn_ab_proj(
-                        sc.normed.dev(),
-                        gdn.in_proj_a.dev(),
-                        gdn.in_proj_b.dev(),
-                        avm(&sc.work_arena, sc.gdn_a),
-                        avm(&sc.work_arena, sc.gdn_b),
-                        p_len,
-                        vh_gdn,
-                        h,
-                        st,
-                    )
-                    .context("prefix.gdn.ab_proj")?;
+                    {
+                        let (_, mut tail) = sc.work_arena.split_at_mut(sc.gdn_a.off);
+                        let (mut a_buf, mut b_buf) = tail.split_at_mut(sc.gdn_b.off - sc.gdn_a.off);
+                        cuda::gdn::gdn_ab_proj(
+                            sc.normed.as_view(),
+                            gdn.in_proj_a.as_view(),
+                            gdn.in_proj_b.as_view(),
+                            a_buf.slice_mut(..sc.gdn_a.len),
+                            b_buf.slice_mut(..sc.gdn_b.len),
+                            p_len,
+                            vh_gdn,
+                            h,
+                            st,
+                        )
+                        .context("prefix.gdn.ab_proj")?;
+                    }
 
                     // Allocate prefix conv state [conv_dim, 3] bf16 & recurrent state [vh, 128, 128] fp32
                     let mut conv_state = cuda::alloc::<bf16>(st, cd * 3)?;
                     let mut rec_state = cuda::alloc::<f32>(st, vh_gdn * 128 * 128)?;
                     cache_bytes += conv_state.num_bytes() + rec_state.num_bytes();
 
-                    cuda::gdn::gdn_conv1d_prefix(
-                        av(&sc.work_arena, sc.gdn_qkvz),
-                        gdn.conv1d_w.dev(),
-                        Some(conv_state.dev_mut()),
-                        cuda::gdn::ConvOut {
-                            q: avm(&sc.work_arena, sc.gdn_q),
-                            k: avm(&sc.work_arena, sc.gdn_k),
-                            v: avm(&sc.work_arena, sc.gdn_v),
-                            z: avm(&sc.work_arena, sc.gdn_z),
-                        },
-                        p_len,
-                        kd,
-                        vd,
-                        st,
-                    )
-                    .context("prefix.gdn_conv1d")?;
-                    // SAFETY: one branch spanning the p_len tokens, starting from a zero state.
-                    unsafe {
+                    {
+                        let (qkvz, mut rest) = sc.work_arena.split_at_mut(sc.gdn_q.off);
+                        let (mut q, mut rest) = rest.split_at_mut(sc.gdn_k.off - sc.gdn_q.off);
+                        let (mut k, mut rest) = rest.split_at_mut(sc.gdn_v.off - sc.gdn_k.off);
+                        let (mut v, mut rest) = rest.split_at_mut(sc.gdn_z.off - sc.gdn_v.off);
+                        cuda::gdn::gdn_conv1d_prefix(
+                            qkvz.slice(..sc.gdn_qkvz.len),
+                            gdn.conv1d_w.as_view(),
+                            Some(conv_state.as_view_mut()),
+                            cuda::gdn::ConvOut {
+                                q: q.slice_mut(..sc.gdn_q.len),
+                                k: k.slice_mut(..sc.gdn_k.len),
+                                v: v.slice_mut(..sc.gdn_v.len),
+                                z: rest.slice_mut(..sc.gdn_z.len),
+                            },
+                            p_len,
+                            kd,
+                            vd,
+                            st,
+                        )
+                        .context("prefix.gdn_conv1d")?;
+                    }
+                    {
+                        let (mut core_area, tail) = sc.work_arena.split_at_mut(sc.gdn_q.off);
+                        let tail = tail.into_view();
+                        let base = sc.gdn_q.off;
+                        let r_tail = |r: Region| tail.slice(r.off - base..r.off - base + r.len);
                         cuda::gdn::gdn_recurrence(
                             cuda::gdn::RecurrenceIn {
-                                q: av(&sc.work_arena, sc.gdn_q),
-                                k: av(&sc.work_arena, sc.gdn_k),
-                                v: av(&sc.work_arena, sc.gdn_v),
-                                a_proj: av(&sc.work_arena, sc.gdn_a),
-                                b_proj: av(&sc.work_arena, sc.gdn_b),
-                                a_log: gdn.a_log.dev(),
-                                dt_bias: gdn.dt_bias.dev(),
+                                q: r_tail(sc.gdn_q),
+                                k: r_tail(sc.gdn_k),
+                                v: r_tail(sc.gdn_v),
+                                a_proj: r_tail(sc.gdn_a),
+                                b_proj: r_tail(sc.gdn_b),
+                                a_log: gdn.a_log.as_view(),
+                                dt_bias: gdn.dt_bias.as_view(),
                             },
-                            d_cu_prefix.dev(),
+                            &cu_prefix_view,
                             None,
-                            Some(rec_state.dev_mut()),
-                            avm(&sc.work_arena, sc.gdn_core),
-                            1,
+                            Some(rec_state.as_view_mut()),
+                            core_area.slice_mut(..sc.gdn_core.len),
                             kh_gdn,
                             vh_gdn,
                             st,
                         )
+                        .context("prefix.gdn_recurrence")?;
                     }
-                    .context("prefix.gdn_recurrence")?;
                     cuda::norm::rmsnorm_gated_quant(
-                        av(&sc.work_arena, sc.gdn_core),
-                        av(&sc.work_arena, sc.gdn_z),
-                        gdn.norm_w.dev(),
-                        bf16_acts.then(|| sc.normed.dev_mut()),
+                        sc.work_arena.slice(sc.gdn_core.range()),
+                        sc.work_arena.slice(sc.gdn_z.range()),
+                        gdn.norm_w.as_view(),
+                        bf16_acts.then(|| sc.normed.as_view_mut()),
                         qout!(),
                         p_len,
                         p_pad,
@@ -1269,9 +1276,9 @@ impl ElephantEngine {
                         cb,
                         st,
                         &gdn.out_proj,
-                        sc.normed.dev(),
+                        sc.normed.as_view(),
                         act!(),
-                        sc.mixer_out.dev_mut(),
+                        sc.mixer_out.as_view_mut(),
                         p_len,
                         p_pad,
                         "prefix.gdn.out_proj",
@@ -1285,9 +1292,9 @@ impl ElephantEngine {
                         cb,
                         st,
                         &attn.qkv_proj,
-                        sc.normed.dev(),
+                        sc.normed.as_view(),
                         act!(),
-                        avm(&sc.work_arena, sc.attn_qkv_raw),
+                        sc.work_arena.slice_mut(sc.attn_qkv_raw.range()),
                         p_len,
                         p_pad,
                         "prefix.attn.qkv_proj",
@@ -1298,47 +1305,57 @@ impl ElephantEngine {
                     let mut v_cache = cuda::alloc::<bf16>(st, kvh * p_len * hd)?;
                     cache_bytes += k_cache.num_bytes() + v_cache.num_bytes();
 
-                    cuda::rope::attn_qkv_prep(
-                        &cuda::rope::QkvPrepShape {
-                            t: p_len,
-                            num_q_heads: qh,
-                            num_kv_heads: kvh,
-                            head_dim: hd,
-                            rotary_dim: rot_dim,
-                            sec1: sec1 as i32,
-                            sec2: sec2 as i32,
-                            rope_theta,
-                            eps,
-                            kv_head_major: true, // head-major prefix cache!
-                        },
-                        av(&sc.work_arena, sc.attn_qkv_raw),
-                        attn.q_norm_w.dev(),
-                        attn.k_norm_w.dev(),
-                        (d_pos_t.dev(), d_pos_h.dev(), d_pos_w.dev()),
-                        avm(&sc.work_arena, sc.attn_q),
-                        avm(&sc.work_arena, sc.attn_gate),
-                        k_cache.dev_mut(),
-                        v_cache.dev_mut(),
-                        st,
-                    )
-                    .context("prefix.attn_qkv_prep")?;
-                    cuda::attention::attn_prefill_d256(
-                        av(&sc.work_arena, sc.attn_q),
-                        av(&sc.work_arena, sc.attn_gate),
-                        k_cache.dev(),
-                        v_cache.dev(),
-                        avm(&sc.work_arena, sc.attn_out),
-                        p_len,
-                        qh,
-                        kvh,
-                        is_causal,
-                        st,
-                    )
-                    .context("prefix.attn_prefill")?;
+                    {
+                        let (raw, mut rest) = sc.work_arena.split_at_mut(sc.attn_q.off);
+                        let (mut q, mut rest) = rest.split_at_mut(sc.attn_gate.off - sc.attn_q.off);
+                        cuda::rope::attn_qkv_prep(
+                            &cuda::rope::QkvPrepShape {
+                                t: p_len,
+                                num_q_heads: qh,
+                                num_kv_heads: kvh,
+                                head_dim: hd,
+                                rotary_dim: rot_dim,
+                                sec1: sec1 as i32,
+                                sec2: sec2 as i32,
+                                rope_theta,
+                                eps,
+                                kv_head_major: true, // head-major prefix cache!
+                            },
+                            raw.slice(..sc.attn_qkv_raw.len),
+                            attn.q_norm_w.as_view(),
+                            attn.k_norm_w.as_view(),
+                            (d_pos_t.as_view(), d_pos_h.as_view(), d_pos_w.as_view()),
+                            q.slice_mut(..sc.attn_q.len),
+                            rest.slice_mut(..sc.attn_gate.len),
+                            k_cache.as_view_mut(),
+                            v_cache.as_view_mut(),
+                            st,
+                        )
+                        .context("prefix.attn_qkv_prep")?;
+                    }
+                    {
+                        let (mut out_area, tail) = sc.work_arena.split_at_mut(sc.attn_q.off);
+                        let tail = tail.into_view();
+                        let base = sc.attn_q.off;
+                        let r_tail = |r: Region| tail.slice(r.off - base..r.off - base + r.len);
+                        cuda::attention::attn_prefill_d256(
+                            r_tail(sc.attn_q),
+                            r_tail(sc.attn_gate),
+                            k_cache.as_view(),
+                            v_cache.as_view(),
+                            out_area.slice_mut(..sc.attn_out.len),
+                            p_len,
+                            qh,
+                            kvh,
+                            is_causal,
+                            st,
+                        )
+                        .context("prefix.attn_prefill")?;
+                    }
 
                     Self::quantize_activations(
                         qmode,
-                        av(&sc.work_arena, sc.attn_out),
+                        sc.work_arena.slice(sc.attn_out.range()),
                         act!(),
                         p_len,
                         p_pad,
@@ -1349,9 +1366,9 @@ impl ElephantEngine {
                         cb,
                         st,
                         &attn.o_proj,
-                        av(&sc.work_arena, sc.attn_out),
+                        sc.work_arena.slice(sc.attn_out.range()),
                         act!(),
-                        sc.mixer_out.dev_mut(),
+                        sc.mixer_out.as_view_mut(),
                         p_len,
                         p_pad,
                         "prefix.attn.o_proj",
@@ -1364,10 +1381,10 @@ impl ElephantEngine {
 
             // Fused residual += mixer_out + post_attention_layernorm + dynamic quant -> gate_up_proj
             cuda::norm::rmsnorm_zc_fused(
-                sc.hidden.dev_mut(),
-                Some(sc.mixer_out.dev()),
-                layer.post_attention_layernorm_w.dev(),
-                bf16_acts.then(|| sc.normed.dev_mut()),
+                sc.hidden.as_view_mut(),
+                Some(sc.mixer_out.as_view()),
+                layer.post_attention_layernorm_w.as_view(),
+                bf16_acts.then(|| sc.normed.as_view_mut()),
                 qout!(),
                 p_len,
                 p_pad,
@@ -1381,33 +1398,36 @@ impl ElephantEngine {
                 cb,
                 st,
                 &layer.gate_up_proj,
-                sc.normed.dev(),
+                sc.normed.as_view(),
                 act!(),
-                avm(&sc.work_arena, sc.mlp_gate_up),
+                sc.work_arena.slice_mut(sc.mlp_gate_up.range()),
                 p_len,
                 p_pad,
                 "prefix.mlp.gate_up",
             )?;
 
-            cuda::mlp::swiglu_quant(
-                av(&sc.work_arena, sc.mlp_gate_up),
-                bf16_acts.then(|| avm(&sc.work_arena, sc.mlp_mid)),
-                qout!(),
-                p_len,
-                p_pad,
-                inter,
-                st,
-            )
-            .context("prefix.mlp.swiglu")?;
+            {
+                let (gate_up, mut mid) = sc.work_arena.split_at_mut(sc.mlp_mid.off);
+                cuda::mlp::swiglu_quant(
+                    gate_up.slice(..sc.mlp_gate_up.len),
+                    bf16_acts.then(|| mid.slice_mut(..sc.mlp_mid.len)),
+                    qout!(),
+                    p_len,
+                    p_pad,
+                    inter,
+                    st,
+                )
+                .context("prefix.mlp.swiglu")?;
+            }
 
             // down_proj writes into mixer_out, which is fused as `delta` into next layer's input_layernorm!
             Self::run_linear(
                 cb,
                 st,
                 &layer.down_proj,
-                av(&sc.work_arena, sc.mlp_mid),
+                sc.work_arena.slice(sc.mlp_mid.range()),
                 act!(),
-                sc.mixer_out.dev_mut(),
+                sc.mixer_out.as_view_mut(),
                 p_len,
                 p_pad,
                 "prefix.mlp.down",
@@ -1441,11 +1461,6 @@ impl ElephantEngine {
         let num_branches = branches.len();
         let total_t: usize = branches.iter().map(|b| b.suffix_ids.len()).sum();
         let t_pad = align16(total_t);
-        let max_branch_len: usize = branches
-            .iter()
-            .map(|b| b.suffix_ids.len())
-            .max()
-            .unwrap_or(0);
         let h = self.cfg.text.hidden_size;
         let n_slots_all = self.tokenizer.slot_ids.len();
         let n_full = self.cfg.text.num_full_attention_layers();
@@ -1481,39 +1496,6 @@ impl ElephantEngine {
 
         self.embed_tokens_into_hidden(&all_ids)?;
 
-        // Pack all per-layer pointer tables into ONE contiguous H2D transfer (zero allocations!)
-        let mut host_ptrs: Vec<u64> = Vec::with_capacity(n_ptr_tables * num_branches);
-        for fl in 0..n_full {
-            host_ptrs.extend(branches.iter().map(|br| br.prefix.full_k[fl].dev().addr()));
-        }
-        for fl in 0..n_full {
-            host_ptrs.extend(branches.iter().map(|br| br.prefix.full_v[fl].dev().addr()));
-        }
-        for gl in 0..n_gdn {
-            host_ptrs.extend(
-                branches
-                    .iter()
-                    .map(|br| br.prefix.gdn_recurrent[gl].dev().addr()),
-            );
-        }
-        for gl in 0..n_gdn {
-            host_ptrs.extend(
-                branches
-                    .iter()
-                    .map(|br| br.prefix.gdn_conv[gl].dev().addr()),
-            );
-        }
-
-        let st = &self.stream;
-        let cb = &self.cublas;
-        let sc = &mut self.scratch;
-        cuda::write(st, &cu_seqlens, &mut sc.d_cu.dev_mut())?;
-        cuda::write(st, &token_to_branch, &mut sc.d_tok2br.dev_mut())?;
-        cuda::write(st, &prefix_lens, &mut sc.d_prefix_lens.dev_mut())?;
-        cuda::write(st, &pos_1d, &mut sc.d_pos.dev_mut())?;
-        cuda::write(st, &end_indices, &mut sc.d_ends.dev_mut())?;
-        cuda::write(st, &host_ptrs, &mut sc.d_ptr_table.dev_mut())?;
-
         let inter = self.cfg.text.intermediate_size;
         let eps = self.cfg.text.rms_norm_eps;
         let qh = self.cfg.text.num_attention_heads;
@@ -1526,9 +1508,60 @@ impl ElephantEngine {
 
         let kd = self.cfg.text.gdn_key_dim();
         let vd = self.cfg.text.gdn_value_dim();
+        let cd = self.cfg.text.gdn_conv_dim();
         let kh_gdn = self.cfg.text.linear_num_key_heads;
         let vh_gdn = self.cfg.text.linear_num_value_heads;
         let v_dim_head = self.cfg.text.linear_value_head_dim;
+
+        let st = &self.stream;
+        let cb = &self.cublas;
+        let sc = &mut self.scratch;
+        let d_cu = SeqLens::write_into(st, &mut sc.d_cu, &cu_seqlens)?;
+        let d_tok2br =
+            TokToBranch::write_into(st, &mut sc.d_tok2br, &cu_seqlens, &token_to_branch)?;
+        let d_prefix_lens = PrefixLens::write_into(st, &mut sc.d_prefix_lens, &prefix_lens)?;
+        cuda::write(st, &pos_1d, sc.d_pos.as_view_mut())?;
+        let d_ends = RowIndices::write_into(st, &mut sc.d_ends, &end_indices, total_t)?;
+
+        // Pack all per-layer pointer tables into ONE contiguous H2D transfer (zero allocations!)
+        let mut packer = PtrPacker::with_capacity(n_ptr_tables * num_branches);
+        let k_slots: Vec<_> = (0..n_full)
+            .map(|fl| {
+                packer.push_scaled(
+                    branches.iter().map(|br| br.prefix.full_k[fl].as_view()),
+                    &d_prefix_lens,
+                    kvh * hd,
+                )
+            })
+            .collect::<Result<_>>()?;
+        let v_slots: Vec<_> = (0..n_full)
+            .map(|fl| {
+                packer.push_scaled(
+                    branches.iter().map(|br| br.prefix.full_v[fl].as_view()),
+                    &d_prefix_lens,
+                    kvh * hd,
+                )
+            })
+            .collect::<Result<_>>()?;
+        let rec_slots: Vec<_> = (0..n_gdn)
+            .map(|gl| {
+                packer.push_fixed(
+                    branches
+                        .iter()
+                        .map(|br| br.prefix.gdn_recurrent[gl].as_view()),
+                    vh_gdn * 128 * 128,
+                )
+            })
+            .collect::<Result<_>>()?;
+        let conv_slots: Vec<_> = (0..n_gdn)
+            .map(|gl| {
+                packer.push_fixed(
+                    branches.iter().map(|br| br.prefix.gdn_conv[gl].as_view()),
+                    cd * 3,
+                )
+            })
+            .collect::<Result<_>>()?;
+        let packed_ptrs = packer.write_into(st, &mut sc.d_ptr_table)?;
 
         let qmode = self.weights.quant_mode;
         // Fused kernels quantize activations for FP8; for BF16 and INT8 they write bf16 (INT8
@@ -1538,20 +1571,14 @@ impl ElephantEngine {
             () => {
                 (!bf16_acts).then(|| cuda::norm::QuantOut {
                     mode: qmode,
-                    q: sc.act_q.dev_mut(),
-                    scales: sc.act_scales.dev_mut(),
+                    q: sc.act_q.as_view_mut(),
+                    scales: sc.act_scales.as_view_mut(),
                 })
             };
         }
         macro_rules! act {
             () => {
                 (&mut sc.act_q, &mut sc.act_scales)
-            };
-        }
-        // The per-branch device-address table for `slot` (see `host_ptrs`).
-        macro_rules! ptr_table {
-            ($slot:expr) => {
-                sc.d_ptr_table.dev().sub($slot * num_branches, num_branches)
             };
         }
 
@@ -1562,10 +1589,10 @@ impl ElephantEngine {
             // Fused residual add of previous layer's MLP down_proj (li > 0) + input RMSNorm + quant!
             let need_bf16_norm = matches!(layer.mixer, TokenMixerWeights::Gdn(_)) || bf16_acts;
             cuda::norm::rmsnorm_zc_fused(
-                sc.hidden.dev_mut(),
-                (li > 0).then(|| sc.mixer_out.dev()),
-                layer.input_layernorm_w.dev(),
-                need_bf16_norm.then(|| sc.normed.dev_mut()),
+                sc.hidden.as_view_mut(),
+                (li > 0).then(|| sc.mixer_out.as_view()),
+                layer.input_layernorm_w.as_view(),
+                need_bf16_norm.then(|| sc.normed.as_view_mut()),
                 qout!(),
                 total_t,
                 t_pad,
@@ -1574,7 +1601,13 @@ impl ElephantEngine {
                 st,
             )
             .context("suffix.input_layernorm")?;
-            debug_dump_bf16(st, sc.hidden.dev(), total_t, h, &format!("suffix_L{li:02}"))?;
+            debug_dump_bf16(
+                st,
+                sc.hidden.as_view(),
+                total_t,
+                h,
+                &format!("suffix_L{li:02}"),
+            )?;
 
             match &layer.mixer {
                 TokenMixerWeights::Gdn(gdn) => {
@@ -1582,62 +1615,71 @@ impl ElephantEngine {
                         cb,
                         st,
                         &gdn.qkvz_proj,
-                        sc.normed.dev(),
+                        sc.normed.as_view(),
                         act!(),
-                        avm(&sc.work_arena, sc.gdn_qkvz),
+                        sc.work_arena.slice_mut(sc.gdn_qkvz.range()),
                         total_t,
                         t_pad,
                         "suffix.gdn.qkvz_proj",
                     )?;
-                    cuda::gdn::gdn_ab_proj(
-                        sc.normed.dev(),
-                        gdn.in_proj_a.dev(),
-                        gdn.in_proj_b.dev(),
-                        avm(&sc.work_arena, sc.gdn_a),
-                        avm(&sc.work_arena, sc.gdn_b),
-                        total_t,
-                        vh_gdn,
-                        h,
-                        st,
-                    )
-                    .context("suffix.gdn.ab_proj")?;
-
-                    // SAFETY: d_cu / d_tok2br describe the packed branches, and the tables hold
-                    // each branch's prefix conv state and recurrent state addresses (`host_ptrs`).
-                    unsafe {
-                        cuda::gdn::gdn_conv1d_suffix_ragged(
-                            av(&sc.work_arena, sc.gdn_qkvz),
-                            gdn.conv1d_w.dev(),
-                            sc.d_cu.dev(),
-                            sc.d_tok2br.dev(),
-                            ptr_table!(2 * n_full + n_gdn + gdn_idx),
-                            cuda::gdn::ConvOut {
-                                q: avm(&sc.work_arena, sc.gdn_q),
-                                k: avm(&sc.work_arena, sc.gdn_k),
-                                v: avm(&sc.work_arena, sc.gdn_v),
-                                z: avm(&sc.work_arena, sc.gdn_z),
-                            },
+                    {
+                        let (_, mut tail) = sc.work_arena.split_at_mut(sc.gdn_a.off);
+                        let (mut a_buf, mut b_buf) = tail.split_at_mut(sc.gdn_b.off - sc.gdn_a.off);
+                        cuda::gdn::gdn_ab_proj(
+                            sc.normed.as_view(),
+                            gdn.in_proj_a.as_view(),
+                            gdn.in_proj_b.as_view(),
+                            a_buf.slice_mut(..sc.gdn_a.len),
+                            b_buf.slice_mut(..sc.gdn_b.len),
                             total_t,
+                            vh_gdn,
+                            h,
+                            st,
+                        )
+                        .context("suffix.gdn.ab_proj")?;
+                    }
+                    {
+                        let (qkvz, mut rest) = sc.work_arena.split_at_mut(sc.gdn_q.off);
+                        let (mut q, mut rest) = rest.split_at_mut(sc.gdn_k.off - sc.gdn_q.off);
+                        let (mut k, mut rest) = rest.split_at_mut(sc.gdn_v.off - sc.gdn_k.off);
+                        let (mut v, mut rest) = rest.split_at_mut(sc.gdn_z.off - sc.gdn_v.off);
+                        cuda::gdn::gdn_conv1d_suffix_ragged(
+                            qkvz.slice(..sc.gdn_qkvz.len),
+                            gdn.conv1d_w.as_view(),
+                            &d_cu,
+                            &d_tok2br,
+                            packed_ptrs.get(conv_slots[gdn_idx]),
+                            cuda::gdn::ConvOut {
+                                q: q.slice_mut(..sc.gdn_q.len),
+                                k: k.slice_mut(..sc.gdn_k.len),
+                                v: v.slice_mut(..sc.gdn_v.len),
+                                z: rest.slice_mut(..sc.gdn_z.len),
+                            },
                             kd,
                             vd,
                             st,
                         )
                         .context("suffix.gdn_conv1d")?;
+                    }
+                    {
+                        let (mut core_area, tail) = sc.work_arena.split_at_mut(sc.gdn_q.off);
+                        let tail = tail.into_view();
+                        let base = sc.gdn_q.off;
+                        let r_tail = |r: Region| tail.slice(r.off - base..r.off - base + r.len);
                         cuda::gdn::gdn_recurrence(
                             cuda::gdn::RecurrenceIn {
-                                q: av(&sc.work_arena, sc.gdn_q),
-                                k: av(&sc.work_arena, sc.gdn_k),
-                                v: av(&sc.work_arena, sc.gdn_v),
-                                a_proj: av(&sc.work_arena, sc.gdn_a),
-                                b_proj: av(&sc.work_arena, sc.gdn_b),
-                                a_log: gdn.a_log.dev(),
-                                dt_bias: gdn.dt_bias.dev(),
+                                q: r_tail(sc.gdn_q),
+                                k: r_tail(sc.gdn_k),
+                                v: r_tail(sc.gdn_v),
+                                a_proj: r_tail(sc.gdn_a),
+                                b_proj: r_tail(sc.gdn_b),
+                                a_log: gdn.a_log.as_view(),
+                                dt_bias: gdn.dt_bias.as_view(),
                             },
-                            sc.d_cu.dev(),
-                            Some(ptr_table!(2 * n_full + gdn_idx)),
+                            &d_cu,
+                            Some(packed_ptrs.get(rec_slots[gdn_idx])),
                             None,
-                            avm(&sc.work_arena, sc.gdn_core),
-                            num_branches,
+                            core_area.slice_mut(..sc.gdn_core.len),
                             kh_gdn,
                             vh_gdn,
                             st,
@@ -1645,10 +1687,10 @@ impl ElephantEngine {
                         .context("suffix.gdn_recurrence")?;
                     }
                     cuda::norm::rmsnorm_gated_quant(
-                        av(&sc.work_arena, sc.gdn_core),
-                        av(&sc.work_arena, sc.gdn_z),
-                        gdn.norm_w.dev(),
-                        bf16_acts.then(|| sc.normed.dev_mut()),
+                        sc.work_arena.slice(sc.gdn_core.range()),
+                        sc.work_arena.slice(sc.gdn_z.range()),
+                        gdn.norm_w.as_view(),
+                        bf16_acts.then(|| sc.normed.as_view_mut()),
                         qout!(),
                         total_t,
                         t_pad,
@@ -1662,9 +1704,9 @@ impl ElephantEngine {
                         cb,
                         st,
                         &gdn.out_proj,
-                        sc.normed.dev(),
+                        sc.normed.as_view(),
                         act!(),
-                        sc.mixer_out.dev_mut(),
+                        sc.mixer_out.as_view_mut(),
                         total_t,
                         t_pad,
                         "suffix.gdn.out_proj",
@@ -1676,66 +1718,73 @@ impl ElephantEngine {
                         cb,
                         st,
                         &attn.qkv_proj,
-                        sc.normed.dev(),
+                        sc.normed.as_view(),
                         act!(),
-                        avm(&sc.work_arena, sc.attn_qkv_raw),
+                        sc.work_arena.slice_mut(sc.attn_qkv_raw.range()),
                         total_t,
                         t_pad,
                         "suffix.attn.qkv_proj",
                     )?;
                     // Suffix positions are 1D (T == H == W == pos_1d)
-                    let pos = sc.d_pos.dev();
-                    cuda::rope::attn_qkv_prep(
-                        &cuda::rope::QkvPrepShape {
-                            t: total_t,
-                            num_q_heads: qh,
-                            num_kv_heads: kvh,
-                            head_dim: hd,
-                            rotary_dim: rot_dim,
-                            sec1: sec1 as i32,
-                            sec2: sec2 as i32,
-                            rope_theta,
-                            eps,
-                            kv_head_major: false, // token-major for ragged suffixes
-                        },
-                        av(&sc.work_arena, sc.attn_qkv_raw),
-                        attn.q_norm_w.dev(),
-                        attn.k_norm_w.dev(),
-                        (pos, pos, pos),
-                        avm(&sc.work_arena, sc.attn_q),
-                        avm(&sc.work_arena, sc.attn_gate),
-                        avm(&sc.work_arena, sc.attn_k_suf),
-                        avm(&sc.work_arena, sc.attn_v_suf),
-                        st,
-                    )
-                    .context("suffix.attn_qkv_prep")?;
-                    // SAFETY: d_cu / d_prefix_lens describe the packed branches, and the tables
-                    // hold each branch's prefix K/V cache addresses (`host_ptrs`).
-                    unsafe {
+                    {
+                        let (raw, mut rest) = sc.work_arena.split_at_mut(sc.attn_q.off);
+                        let (mut q, mut rest) = rest.split_at_mut(sc.attn_gate.off - sc.attn_q.off);
+                        let (mut gate, mut rest) =
+                            rest.split_at_mut(sc.attn_k_suf.off - sc.attn_gate.off);
+                        let (mut k_suf, mut rest) =
+                            rest.split_at_mut(sc.attn_v_suf.off - sc.attn_k_suf.off);
+                        cuda::rope::attn_qkv_prep(
+                            &cuda::rope::QkvPrepShape {
+                                t: total_t,
+                                num_q_heads: qh,
+                                num_kv_heads: kvh,
+                                head_dim: hd,
+                                rotary_dim: rot_dim,
+                                sec1: sec1 as i32,
+                                sec2: sec2 as i32,
+                                rope_theta,
+                                eps,
+                                kv_head_major: false, // token-major for ragged suffixes
+                            },
+                            raw.slice(..sc.attn_qkv_raw.len),
+                            attn.q_norm_w.as_view(),
+                            attn.k_norm_w.as_view(),
+                            (sc.d_pos.as_view(), sc.d_pos.as_view(), sc.d_pos.as_view()),
+                            q.slice_mut(..sc.attn_q.len),
+                            gate.slice_mut(..sc.attn_gate.len),
+                            k_suf.slice_mut(..sc.attn_k_suf.len),
+                            rest.slice_mut(..sc.attn_v_suf.len),
+                            st,
+                        )
+                        .context("suffix.attn_qkv_prep")?;
+                    }
+                    {
+                        let (mut out_area, tail) = sc.work_arena.split_at_mut(sc.attn_q.off);
+                        let tail = tail.into_view();
+                        let base = sc.attn_q.off;
+                        let r_tail = |r: Region| tail.slice(r.off - base..r.off - base + r.len);
                         cuda::attention::attn_suffix_splitkv_d256(
                             cuda::attention::SuffixIn {
-                                q: av(&sc.work_arena, sc.attn_q),
-                                gate: av(&sc.work_arena, sc.attn_gate),
-                                k: av(&sc.work_arena, sc.attn_k_suf),
-                                v: av(&sc.work_arena, sc.attn_v_suf),
+                                q: r_tail(sc.attn_q),
+                                gate: r_tail(sc.attn_gate),
+                                k: r_tail(sc.attn_k_suf),
+                                v: r_tail(sc.attn_v_suf),
                             },
-                            sc.d_cu.dev(),
-                            sc.d_prefix_lens.dev(),
-                            ptr_table!(full_idx),
-                            ptr_table!(n_full + full_idx),
-                            avm(&sc.work_arena, sc.attn_out),
-                            num_branches,
-                            max_branch_len,
+                            &d_cu,
+                            &d_prefix_lens,
+                            packed_ptrs.get(k_slots[full_idx]),
+                            packed_ptrs.get(v_slots[full_idx]),
+                            out_area.slice_mut(..sc.attn_out.len),
                             qh,
                             kvh,
                             is_causal,
                             st,
                         )
+                        .context("suffix.attn_splitkv")?;
                     }
-                    .context("suffix.attn_splitkv")?;
                     Self::quantize_activations(
                         qmode,
-                        av(&sc.work_arena, sc.attn_out),
+                        sc.work_arena.slice(sc.attn_out.range()),
                         act!(),
                         total_t,
                         t_pad,
@@ -1746,9 +1795,9 @@ impl ElephantEngine {
                         cb,
                         st,
                         &attn.o_proj,
-                        av(&sc.work_arena, sc.attn_out),
+                        sc.work_arena.slice(sc.attn_out.range()),
                         act!(),
-                        sc.mixer_out.dev_mut(),
+                        sc.mixer_out.as_view_mut(),
                         total_t,
                         t_pad,
                         "suffix.attn.o_proj",
@@ -1759,10 +1808,10 @@ impl ElephantEngine {
 
             // Fused residual += mixer_out + post_attention_layernorm + quant
             cuda::norm::rmsnorm_zc_fused(
-                sc.hidden.dev_mut(),
-                Some(sc.mixer_out.dev()),
-                layer.post_attention_layernorm_w.dev(),
-                bf16_acts.then(|| sc.normed.dev_mut()),
+                sc.hidden.as_view_mut(),
+                Some(sc.mixer_out.as_view()),
+                layer.post_attention_layernorm_w.as_view(),
+                bf16_acts.then(|| sc.normed.as_view_mut()),
                 qout!(),
                 total_t,
                 t_pad,
@@ -1776,24 +1825,27 @@ impl ElephantEngine {
                 cb,
                 st,
                 &layer.gate_up_proj,
-                sc.normed.dev(),
+                sc.normed.as_view(),
                 act!(),
-                avm(&sc.work_arena, sc.mlp_gate_up),
+                sc.work_arena.slice_mut(sc.mlp_gate_up.range()),
                 total_t,
                 t_pad,
                 "suffix.mlp.gate_up",
             )?;
 
-            cuda::mlp::swiglu_quant(
-                av(&sc.work_arena, sc.mlp_gate_up),
-                bf16_acts.then(|| avm(&sc.work_arena, sc.mlp_mid)),
-                qout!(),
-                total_t,
-                t_pad,
-                inter,
-                st,
-            )
-            .context("suffix.mlp.swiglu")?;
+            {
+                let (gate_up, mut mid) = sc.work_arena.split_at_mut(sc.mlp_mid.off);
+                cuda::mlp::swiglu_quant(
+                    gate_up.slice(..sc.mlp_gate_up.len),
+                    bf16_acts.then(|| mid.slice_mut(..sc.mlp_mid.len)),
+                    qout!(),
+                    total_t,
+                    t_pad,
+                    inter,
+                    st,
+                )
+                .context("suffix.mlp.swiglu")?;
+            }
 
             // down_proj writes into mixer_out, fused as `delta` into next layer's input_layernorm
             // (and into gather_final_norm_f32 after the last layer)!
@@ -1801,9 +1853,9 @@ impl ElephantEngine {
                 cb,
                 st,
                 &layer.down_proj,
-                av(&sc.work_arena, sc.mlp_mid),
+                sc.work_arena.slice(sc.mlp_mid.range()),
                 act!(),
-                sc.mixer_out.dev_mut(),
+                sc.mixer_out.as_view_mut(),
                 total_t,
                 t_pad,
                 "suffix.mlp.down",
@@ -1811,27 +1863,24 @@ impl ElephantEngine {
         }
 
         // Gather ONLY the `num_branches` final readout tokens (fusing last layer's residual add + final RMSNorm) in fp32!
-        // SAFETY: `end_indices` are rows of the packed suffix tokens.
-        unsafe {
-            cuda::mlp::gather_final_norm(
-                sc.hidden.dev(),
-                Some(sc.mixer_out.dev()),
-                self.weights.final_norm_w.dev(),
-                sc.d_ends.dev(),
-                sc.d_h_readout.dev_mut(),
-                num_branches,
-                h,
-                eps,
-                st,
-            )
-        }
+        cuda::mlp::gather_final_norm(
+            sc.hidden.as_view(),
+            Some(sc.mixer_out.as_view()),
+            self.weights.final_norm_w.as_view(),
+            &d_ends,
+            sc.d_h_readout.as_view_mut(),
+            num_branches,
+            h,
+            eps,
+            st,
+        )
         .context("suffix.gather_final_norm")?;
 
         // Batch-invariant fp32 readout against 4 MiB slot_w [256, 4096]
         cuda::mlp::slot_readout(
-            sc.d_h_readout.dev(),
-            self.weights.slot_w_f32.dev(),
-            sc.d_logits.dev_mut(),
+            sc.d_h_readout.as_view(),
+            self.weights.slot_w_f32.as_view(),
+            sc.d_logits.as_view_mut(),
             num_branches,
             n_slots_all,
             h,
@@ -1839,9 +1888,13 @@ impl ElephantEngine {
         )
         .context("suffix.slot_readout_f32")?;
 
-        let host_logits = cuda::download(st, sc.d_logits.dev(), num_branches * n_slots_all)?;
+        let host_logits = cuda::download(st, sc.d_logits.as_view(), num_branches * n_slots_all)?;
         let mut host_hidden_opt = if return_hidden_f32 {
-            Some(cuda::download(st, sc.d_h_readout.dev(), num_branches * h)?)
+            Some(cuda::download(
+                st,
+                sc.d_h_readout.as_view(),
+                num_branches * h,
+            )?)
         } else {
             None
         };

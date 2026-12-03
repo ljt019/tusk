@@ -709,8 +709,8 @@ mod gpu_tests {
     use crate::cuda::gdn::{self, ConvOut, RecurrenceIn};
     use crate::cuda::norm::{self, QuantOut};
     use crate::cuda::{
-        AsDev, AsDevMut, CublasContext, CudaSlice, Pod, Stream, gemm_w8a8, init_device, mlp,
-        new_stream, quant, read,
+        CublasContext, CudaSlice, Pod, PrefixLens, PtrPacker, SeqLensBuf, Stream, TokToBranch,
+        gemm_w8a8, init_device, mlp, new_stream, quant, read,
     };
     use crate::weights::QuantMode;
     use half::bf16;
@@ -762,9 +762,9 @@ mod gpu_tests {
         let mut d_w_i8 = zeros::<u8>(&stream, n * k);
         let mut d_sw_i8 = zeros::<f32>(&stream, n);
         quant::hadamard_quantize_rows_int8(
-            d_w_bf16.dev(),
-            d_w_i8.dev_mut(),
-            d_sw_i8.dev_mut(),
+            d_w_bf16.as_view(),
+            d_w_i8.as_view_mut(),
+            d_sw_i8.as_view_mut(),
             n,
             n,
             k,
@@ -781,9 +781,9 @@ mod gpu_tests {
 
             // BF16 GEMM reference
             let rc = cublas.gemm_bf16(
-                d_x_bf16.dev(),
-                d_w_bf16.dev(),
-                d_y_bf16.dev_mut(),
+                d_x_bf16.as_view(),
+                d_w_bf16.as_view(),
+                d_y_bf16.as_view_mut(),
                 m,
                 n,
                 k,
@@ -797,9 +797,9 @@ mod gpu_tests {
             let mut d_sx_i8 = zeros::<f32>(&stream, m_pad);
             let mut d_y_i8 = zeros::<bf16>(&stream, m_pad * n);
             quant::hadamard_quantize_rows_int8(
-                d_x_bf16.dev(),
-                d_x_i8.dev_mut(),
-                d_sx_i8.dev_mut(),
+                d_x_bf16.as_view(),
+                d_x_i8.as_view_mut(),
+                d_sx_i8.as_view_mut(),
                 m,
                 m_pad,
                 k,
@@ -808,9 +808,9 @@ mod gpu_tests {
             .expect("quantize_tokens_int8");
             let rc2 = cublas.gemm_w8a8(
                 QuantMode::Int8,
-                (d_x_i8.dev(), d_sx_i8.dev()),
-                (d_w_i8.dev(), d_sw_i8.dev()),
-                d_y_i8.dev_mut(),
+                (d_x_i8.as_view(), d_sx_i8.as_view()),
+                (d_w_i8.as_view(), d_sw_i8.as_view()),
+                d_y_i8.as_view_mut(),
                 m,
                 m_pad,
                 n,
@@ -823,8 +823,8 @@ mod gpu_tests {
 
             let mut h_bf16 = vec![bf16::ZERO; m * n];
             let mut h_i8 = vec![bf16::ZERO; m * n];
-            read(&stream, d_y_bf16.dev(), &mut h_bf16).unwrap();
-            read(&stream, d_y_i8.dev(), &mut h_i8).unwrap();
+            read(&stream, d_y_bf16.as_view(), &mut h_bf16).unwrap();
+            read(&stream, d_y_i8.as_view(), &mut h_i8).unwrap();
 
             // Check against CPU fp64 reference
             let x_b = bf16_to_f32_vec(&x_bf16);
@@ -860,18 +860,18 @@ mod gpu_tests {
                 let mut d_sx_fp8 = zeros::<f32>(&stream, m_pad);
                 let mut d_y_fp8 = zeros::<bf16>(&stream, m_pad * n);
                 quant::quantize_rows_fp8(
-                    d_w_bf16.dev(),
-                    d_w_fp8.dev_mut(),
-                    d_sw_fp8.dev_mut(),
+                    d_w_bf16.as_view(),
+                    d_w_fp8.as_view_mut(),
+                    d_sw_fp8.as_view_mut(),
                     n,
                     k,
                     &stream,
                 )
                 .expect("quantize_rows_fp8");
                 quant::quantize_tokens_fp8(
-                    d_x_bf16.dev(),
-                    d_x_fp8.dev_mut(),
-                    d_sx_fp8.dev_mut(),
+                    d_x_bf16.as_view(),
+                    d_x_fp8.as_view_mut(),
+                    d_sx_fp8.as_view_mut(),
                     m,
                     m_pad,
                     k,
@@ -880,9 +880,9 @@ mod gpu_tests {
                 .expect("quantize_tokens_fp8");
                 let rc3 = cublas.gemm_w8a8(
                     QuantMode::Fp8,
-                    (d_x_fp8.dev(), d_sx_fp8.dev()),
-                    (d_w_fp8.dev(), d_sw_fp8.dev()),
-                    d_y_fp8.dev_mut(),
+                    (d_x_fp8.as_view(), d_sx_fp8.as_view()),
+                    (d_w_fp8.as_view(), d_sw_fp8.as_view()),
+                    d_y_fp8.as_view_mut(),
                     m,
                     m_pad,
                     n,
@@ -894,9 +894,9 @@ mod gpu_tests {
                 let mut d_y_fp8_unpad = zeros::<bf16>(&stream, m * n);
                 let rc4 = cublas.gemm_w8a8(
                     QuantMode::Fp8,
-                    (d_x_fp8.dev(), d_sx_fp8.dev()),
-                    (d_w_fp8.dev(), d_sw_fp8.dev()),
-                    d_y_fp8_unpad.dev_mut(),
+                    (d_x_fp8.as_view(), d_sx_fp8.as_view()),
+                    (d_w_fp8.as_view(), d_sw_fp8.as_view()),
+                    d_y_fp8_unpad.as_view_mut(),
                     m,
                     m,
                     n,
@@ -909,14 +909,14 @@ mod gpu_tests {
                 stream.synchronize().unwrap();
                 let mut h_fp8_a = vec![bf16::ZERO; m * n];
                 let mut h_fp8_b = vec![bf16::ZERO; m * n];
-                read(&stream, d_y_fp8.dev(), &mut h_fp8_a).unwrap();
-                read(&stream, d_y_fp8_unpad.dev(), &mut h_fp8_b).unwrap();
+                read(&stream, d_y_fp8.as_view(), &mut h_fp8_a).unwrap();
+                read(&stream, d_y_fp8_unpad.as_view(), &mut h_fp8_b).unwrap();
                 assert_eq!(
                     h_fp8_a, h_fp8_b,
                     "FP8 zero-copy vs unpadded mismatch for M={m}"
                 );
                 let mut h_fp8 = vec![bf16::ZERO; m * n];
-                read(&stream, d_y_fp8.dev(), &mut h_fp8).unwrap();
+                read(&stream, d_y_fp8.as_view(), &mut h_fp8).unwrap();
                 let mut max_fp8_err = 0.0_f64;
                 for idx in 0..(m * n) {
                     let diff = (h_fp8[idx].to_f32() - h_bf16[idx].to_f32()).abs() as f64;
@@ -948,10 +948,10 @@ mod gpu_tests {
         let mut d_out = zeros::<bf16>(&stream, m * h);
 
         norm::rmsnorm_zc_fused(
-            d_res.dev_mut(),
-            Some(d_delta.dev()),
-            d_w.dev(),
-            Some(d_out.dev_mut()),
+            d_res.as_view_mut(),
+            Some(d_delta.as_view()),
+            d_w.as_view(),
+            Some(d_out.as_view_mut()),
             None,
             m,
             m,
@@ -962,7 +962,7 @@ mod gpu_tests {
         .expect("rmsnorm_zc_fused");
         stream.synchronize().unwrap();
         let mut got = vec![bf16::ZERO; m * h];
-        read(&stream, d_out.dev(), &mut got).unwrap();
+        read(&stream, d_out.as_view(), &mut got).unwrap();
 
         for r in 0..m {
             let mut ss = 0.0_f64;
@@ -995,10 +995,10 @@ mod gpu_tests {
         let mut d_gout = zeros::<bf16>(&stream, m * vh * hd);
 
         norm::rmsnorm_gated_quant(
-            d_x.dev(),
-            d_z.dev(),
-            d_gw.dev(),
-            Some(d_gout.dev_mut()),
+            d_x.as_view(),
+            d_z.as_view(),
+            d_gw.as_view(),
+            Some(d_gout.as_view_mut()),
             None,
             m,
             m,
@@ -1010,7 +1010,7 @@ mod gpu_tests {
         .expect("rmsnorm_gated_quant");
         stream.synchronize().unwrap();
         let mut ggot = vec![bf16::ZERO; m * vh * hd];
-        read(&stream, d_gout.dev(), &mut ggot).unwrap();
+        read(&stream, d_gout.as_view(), &mut ggot).unwrap();
 
         for r in 0..m {
             for hi in 0..vh {
@@ -1070,49 +1070,44 @@ mod gpu_tests {
         let mut d_k_full = zeros::<bf16>(&stream, total * kd);
         let mut d_v_full = zeros::<bf16>(&stream, total * vd);
         let mut d_z_full = zeros::<bf16>(&stream, total * vd);
-        let mut d_cu_full = up(&stream, &[0i32, total as i32]);
+        let d_cu_full = SeqLensBuf::upload(&stream, &[0i32, total as i32]).unwrap();
         let mut d_out_full = zeros::<bf16>(&stream, total * vd);
 
-        // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
-        // which outlive the launches (the stream is synchronized before they drop).
-        unsafe {
-            gdn::gdn_conv1d_prefix(
-                d_qkvz_full.dev(),
-                d_conv_w.dev(),
-                Some(d_conv_st_full.dev_mut()),
-                ConvOut {
-                    q: d_q_full.dev_mut(),
-                    k: d_k_full.dev_mut(),
-                    v: d_v_full.dev_mut(),
-                    z: d_z_full.dev_mut(),
-                },
-                total,
-                kd,
-                vd,
-                &stream,
-            )
-            .expect("gdn_conv_full");
-            gdn::gdn_recurrence(
-                RecurrenceIn {
-                    q: d_q_full.dev(),
-                    k: d_k_full.dev(),
-                    v: d_v_full.dev(),
-                    a_proj: d_a_full.dev(),
-                    b_proj: d_b_full.dev(),
-                    a_log: d_a_log.dev(),
-                    dt_bias: d_dt_bias.dev(),
-                },
-                d_cu_full.dev(),
-                None,
-                None,
-                d_out_full.dev_mut(),
-                1,
-                kh,
-                vh,
-                &stream,
-            )
-            .expect("gdn_rec_full");
-        }
+        gdn::gdn_conv1d_prefix(
+            d_qkvz_full.as_view(),
+            d_conv_w.as_view(),
+            Some(d_conv_st_full.as_view_mut()),
+            ConvOut {
+                q: d_q_full.as_view_mut(),
+                k: d_k_full.as_view_mut(),
+                v: d_v_full.as_view_mut(),
+                z: d_z_full.as_view_mut(),
+            },
+            total,
+            kd,
+            vd,
+            &stream,
+        )
+        .expect("gdn_conv_full");
+        gdn::gdn_recurrence(
+            RecurrenceIn {
+                q: d_q_full.as_view(),
+                k: d_k_full.as_view(),
+                v: d_v_full.as_view(),
+                a_proj: d_a_full.as_view(),
+                b_proj: d_b_full.as_view(),
+                a_log: d_a_log.as_view(),
+                dt_bias: d_dt_bias.as_view(),
+            },
+            &d_cu_full.as_view(),
+            None,
+            None,
+            d_out_full.as_view_mut(),
+            kh,
+            vh,
+            &stream,
+        )
+        .expect("gdn_rec_full");
 
         // --- Path B: Split Prefix [0..P) -> cached conv_state + rec_state -> Ragged Suffix [P..P+S) ---
         let mut d_qkvz_p = up(&stream, &qkvz_all[..p_len * (cd + vd)]);
@@ -1124,7 +1119,7 @@ mod gpu_tests {
         let mut d_k_p = zeros::<bf16>(&stream, p_len * kd);
         let mut d_v_p = zeros::<bf16>(&stream, p_len * vd);
         let mut d_z_p = zeros::<bf16>(&stream, p_len * vd);
-        let mut d_cu_p = up(&stream, &[0i32, p_len as i32]);
+        let d_cu_p = SeqLensBuf::upload(&stream, &[0i32, p_len as i32]).unwrap();
         let mut d_out_p = zeros::<bf16>(&stream, p_len * vd);
 
         let mut d_qkvz_s = up(&stream, &qkvz_all[p_len * (cd + vd)..]);
@@ -1134,96 +1129,97 @@ mod gpu_tests {
         let mut d_k_s = zeros::<bf16>(&stream, s_len * kd);
         let mut d_v_s = zeros::<bf16>(&stream, s_len * vd);
         let mut d_z_s = zeros::<bf16>(&stream, s_len * vd);
-        let mut d_cu_s = up(&stream, &[0i32, s_len as i32]);
-        let mut d_t2b = up(&stream, &vec![0i32; s_len]);
-        let mut d_conv_ptrs = up(&stream, &[d_conv_st_p.dev().addr()]);
-        let mut d_rec_ptrs = up(&stream, &[d_rec_st_p.dev().addr()]);
+        let cu_s = [0i32, s_len as i32];
+        let d_cu_s = SeqLensBuf::upload(&stream, &cu_s).unwrap();
+        let mut d_t2b_buf = zeros::<i32>(&stream, s_len);
+        let d_t2b =
+            TokToBranch::write_into(&stream, &mut d_t2b_buf, &cu_s, &vec![0i32; s_len]).unwrap();
         let mut d_out_s = zeros::<bf16>(&stream, s_len * vd);
 
-        // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
-        // which outlive the launches (the stream is synchronized before they drop).
-        unsafe {
-            gdn::gdn_conv1d_prefix(
-                d_qkvz_p.dev(),
-                d_conv_w.dev(),
-                Some(d_conv_st_p.dev_mut()),
-                ConvOut {
-                    q: d_q_p.dev_mut(),
-                    k: d_k_p.dev_mut(),
-                    v: d_v_p.dev_mut(),
-                    z: d_z_p.dev_mut(),
-                },
-                p_len,
-                kd,
-                vd,
-                &stream,
-            )
-            .expect("gdn_conv_p");
-            gdn::gdn_recurrence(
-                RecurrenceIn {
-                    q: d_q_p.dev(),
-                    k: d_k_p.dev(),
-                    v: d_v_p.dev(),
-                    a_proj: d_a_p.dev(),
-                    b_proj: d_b_p.dev(),
-                    a_log: d_a_log.dev(),
-                    dt_bias: d_dt_bias.dev(),
-                },
-                d_cu_p.dev(),
-                None,
-                Some(d_rec_st_p.dev_mut()),
-                d_out_p.dev_mut(),
-                1,
-                kh,
-                vh,
-                &stream,
-            )
-            .expect("gdn_rec_p");
-            gdn::gdn_conv1d_suffix_ragged(
-                d_qkvz_s.dev(),
-                d_conv_w.dev(),
-                d_cu_s.dev(),
-                d_t2b.dev(),
-                d_conv_ptrs.dev(),
-                ConvOut {
-                    q: d_q_s.dev_mut(),
-                    k: d_k_s.dev_mut(),
-                    v: d_v_s.dev_mut(),
-                    z: d_z_s.dev_mut(),
-                },
-                s_len,
-                kd,
-                vd,
-                &stream,
-            )
-            .expect("gdn_conv_s");
-            gdn::gdn_recurrence(
-                RecurrenceIn {
-                    q: d_q_s.dev(),
-                    k: d_k_s.dev(),
-                    v: d_v_s.dev(),
-                    a_proj: d_a_s.dev(),
-                    b_proj: d_b_s.dev(),
-                    a_log: d_a_log.dev(),
-                    dt_bias: d_dt_bias.dev(),
-                },
-                d_cu_s.dev(),
-                Some(d_rec_ptrs.dev()),
-                None,
-                d_out_s.dev_mut(),
-                1,
-                kh,
-                vh,
-                &stream,
-            )
-            .expect("gdn_rec_s");
-        }
+        gdn::gdn_conv1d_prefix(
+            d_qkvz_p.as_view(),
+            d_conv_w.as_view(),
+            Some(d_conv_st_p.as_view_mut()),
+            ConvOut {
+                q: d_q_p.as_view_mut(),
+                k: d_k_p.as_view_mut(),
+                v: d_v_p.as_view_mut(),
+                z: d_z_p.as_view_mut(),
+            },
+            p_len,
+            kd,
+            vd,
+            &stream,
+        )
+        .expect("gdn_conv_p");
+        gdn::gdn_recurrence(
+            RecurrenceIn {
+                q: d_q_p.as_view(),
+                k: d_k_p.as_view(),
+                v: d_v_p.as_view(),
+                a_proj: d_a_p.as_view(),
+                b_proj: d_b_p.as_view(),
+                a_log: d_a_log.as_view(),
+                dt_bias: d_dt_bias.as_view(),
+            },
+            &d_cu_p.as_view(),
+            None,
+            Some(d_rec_st_p.as_view_mut()),
+            d_out_p.as_view_mut(),
+            kh,
+            vh,
+            &stream,
+        )
+        .expect("gdn_rec_p");
+        let mut ptr_buf = zeros::<u64>(&stream, 2);
+        let mut packer = PtrPacker::with_capacity(2);
+        let conv_slot = packer.push_fixed([d_conv_st_p.as_view()], cd * 3).unwrap();
+        let rec_slot = packer
+            .push_fixed([d_rec_st_p.as_view()], vh * 128 * 128)
+            .unwrap();
+        let packed = packer.write_into(&stream, &mut ptr_buf).unwrap();
+        gdn::gdn_conv1d_suffix_ragged(
+            d_qkvz_s.as_view(),
+            d_conv_w.as_view(),
+            &d_cu_s.as_view(),
+            &d_t2b,
+            packed.get(conv_slot),
+            ConvOut {
+                q: d_q_s.as_view_mut(),
+                k: d_k_s.as_view_mut(),
+                v: d_v_s.as_view_mut(),
+                z: d_z_s.as_view_mut(),
+            },
+            kd,
+            vd,
+            &stream,
+        )
+        .expect("gdn_conv_s");
+        gdn::gdn_recurrence(
+            RecurrenceIn {
+                q: d_q_s.as_view(),
+                k: d_k_s.as_view(),
+                v: d_v_s.as_view(),
+                a_proj: d_a_s.as_view(),
+                b_proj: d_b_s.as_view(),
+                a_log: d_a_log.as_view(),
+                dt_bias: d_dt_bias.as_view(),
+            },
+            &d_cu_s.as_view(),
+            Some(packed.get(rec_slot)),
+            None,
+            d_out_s.as_view_mut(),
+            kh,
+            vh,
+            &stream,
+        )
+        .expect("gdn_rec_s");
         stream.synchronize().unwrap();
 
         let mut h_full = vec![bf16::ZERO; total * vd];
         let mut h_suf = vec![bf16::ZERO; s_len * vd];
-        read(&stream, d_out_full.dev(), &mut h_full).unwrap();
-        read(&stream, d_out_s.dev(), &mut h_suf).unwrap();
+        read(&stream, d_out_full.as_view(), &mut h_full).unwrap();
+        read(&stream, d_out_s.as_view(), &mut h_suf).unwrap();
 
         let mut max_diff = 0.0_f32;
         for i in 0..(s_len * vd) {
@@ -1278,55 +1274,58 @@ mod gpu_tests {
         let mut d_vs = up(&stream, &vs);
         let mut d_os = zeros::<bf16>(&stream, s_len * qh * hd);
 
-        let mut d_cu = up(&stream, &[0i32, s_len as i32]);
-        let mut d_plens = up(&stream, &[p_len as i32]);
-        let mut d_kptrs = up(&stream, &[d_kp.dev().addr()]);
-        let mut d_vptrs = up(&stream, &[d_vp.dev().addr()]);
+        let d_cu = SeqLensBuf::upload(&stream, &[0i32, s_len as i32]).unwrap();
+        let plens = [p_len as i32];
+        let mut d_plens_buf = zeros::<i32>(&stream, 1);
+        let d_plens = PrefixLens::write_into(&stream, &mut d_plens_buf, &plens).unwrap();
+        let mut ptr_buf = zeros::<u64>(&stream, 2);
+        let mut packer = PtrPacker::with_capacity(2);
+        let k_slot = packer
+            .push_scaled([d_kp.as_view()], &d_plens, kvh * hd)
+            .unwrap();
+        let v_slot = packer
+            .push_scaled([d_vp.as_view()], &d_plens, kvh * hd)
+            .unwrap();
+        let packed = packer.write_into(&stream, &mut ptr_buf).unwrap();
 
         for is_causal in [0i32, 1i32] {
-            // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
-            // which outlive the launches (the stream is synchronized before they drop).
-            unsafe {
-                attention::attn_prefill_d256(
-                    d_qp.dev(),
-                    d_gp.dev(),
-                    d_kp.dev(),
-                    d_vp.dev(),
-                    d_op.dev_mut(),
-                    p_len,
-                    qh,
-                    kvh,
-                    is_causal != 0,
-                    &stream,
-                )
-                .expect("attn_prefill_d256");
-                attention::attn_suffix_splitkv_d256(
-                    SuffixIn {
-                        q: d_qs.dev(),
-                        gate: d_gs.dev(),
-                        k: d_ks.dev(),
-                        v: d_vs.dev(),
-                    },
-                    d_cu.dev(),
-                    d_plens.dev(),
-                    d_kptrs.dev(),
-                    d_vptrs.dev(),
-                    d_os.dev_mut(),
-                    1,
-                    s_len,
-                    qh,
-                    kvh,
-                    is_causal != 0,
-                    &stream,
-                )
-                .expect("attn_suffix_splitkv_d256");
-            }
+            attention::attn_prefill_d256(
+                d_qp.as_view(),
+                d_gp.as_view(),
+                d_kp.as_view(),
+                d_vp.as_view(),
+                d_op.as_view_mut(),
+                p_len,
+                qh,
+                kvh,
+                is_causal != 0,
+                &stream,
+            )
+            .expect("attn_prefill_d256");
+            attention::attn_suffix_splitkv_d256(
+                SuffixIn {
+                    q: d_qs.as_view(),
+                    gate: d_gs.as_view(),
+                    k: d_ks.as_view(),
+                    v: d_vs.as_view(),
+                },
+                &d_cu.as_view(),
+                &d_plens,
+                packed.get(k_slot),
+                packed.get(v_slot),
+                d_os.as_view_mut(),
+                qh,
+                kvh,
+                is_causal != 0,
+                &stream,
+            )
+            .expect("attn_suffix_splitkv_d256");
             stream.synchronize().unwrap();
 
             let mut hop = vec![bf16::ZERO; p_len * qh * hd];
             let mut hos = vec![bf16::ZERO; s_len * qh * hd];
-            read(&stream, d_op.dev(), &mut hop).unwrap();
-            read(&stream, d_os.dev(), &mut hos).unwrap();
+            read(&stream, d_op.as_view(), &mut hop).unwrap();
+            read(&stream, d_os.as_view(), &mut hos).unwrap();
 
             // Verify prefix output against CPU fp64 reference
             let mut max_p_err = 0.0_f64;
@@ -1444,11 +1443,19 @@ mod gpu_tests {
         let run = |x: &[bf16], rows: usize| -> Vec<bf16> {
             let mut d_x = up(stream, x);
             let mut d_y = zeros::<bf16>(stream, rows * n);
-            let rc = cublas.gemm_bf16(d_x.dev(), d_w.dev(), d_y.dev_mut(), rows, n, k, stream);
+            let rc = cublas.gemm_bf16(
+                d_x.as_view(),
+                d_w.as_view(),
+                d_y.as_view_mut(),
+                rows,
+                n,
+                k,
+                stream,
+            );
             rc.unwrap_or_else(|e| panic!("BF16 GEMM failed: {e:#}"));
             stream.synchronize().unwrap();
             let mut y = vec![bf16::ZERO; rows * n];
-            read(stream, d_y.dev(), &mut y).unwrap();
+            read(stream, d_y.as_view(), &mut y).unwrap();
             y
         };
         let packed = run(&x_bf16, total_t);
@@ -1485,12 +1492,19 @@ mod gpu_tests {
         let mut d_wq = zeros::<u8>(stream, n * k);
         let mut d_sw = zeros::<f32>(stream, n);
         let st = if fp8 {
-            quant::quantize_rows_fp8(d_w.dev(), d_wq.dev_mut(), d_sw.dev_mut(), n, k, stream)
+            quant::quantize_rows_fp8(
+                d_w.as_view(),
+                d_wq.as_view_mut(),
+                d_sw.as_view_mut(),
+                n,
+                k,
+                stream,
+            )
         } else {
             quant::hadamard_quantize_rows_int8(
-                d_w.dev(),
-                d_wq.dev_mut(),
-                d_sw.dev_mut(),
+                d_w.as_view(),
+                d_wq.as_view_mut(),
+                d_sw.as_view_mut(),
                 n,
                 n,
                 k,
@@ -1507,9 +1521,9 @@ mod gpu_tests {
             let mut d_y = zeros::<bf16>(stream, rows * n);
             let st = if fp8 {
                 quant::quantize_tokens_fp8(
-                    d_x.dev(),
-                    d_xq.dev_mut(),
-                    d_sx.dev_mut(),
+                    d_x.as_view(),
+                    d_xq.as_view_mut(),
+                    d_sx.as_view_mut(),
                     rows,
                     rows,
                     k,
@@ -1517,9 +1531,9 @@ mod gpu_tests {
                 )
             } else {
                 quant::hadamard_quantize_rows_int8(
-                    d_x.dev(),
-                    d_xq.dev_mut(),
-                    d_sx.dev_mut(),
+                    d_x.as_view(),
+                    d_xq.as_view_mut(),
+                    d_sx.as_view_mut(),
                     rows,
                     rows,
                     k,
@@ -1530,9 +1544,9 @@ mod gpu_tests {
             let rc = if fp8 {
                 cublas.gemm_w8a8(
                     QuantMode::Fp8,
-                    (d_xq.dev(), d_sx.dev()),
-                    (d_wq.dev(), d_sw.dev()),
-                    d_y.dev_mut(),
+                    (d_xq.as_view(), d_sx.as_view()),
+                    (d_wq.as_view(), d_sw.as_view()),
+                    d_y.as_view_mut(),
                     rows,
                     rows,
                     n,
@@ -1542,9 +1556,9 @@ mod gpu_tests {
             } else {
                 cublas.gemm_w8a8(
                     QuantMode::Int8,
-                    (d_xq.dev(), d_sx.dev()),
-                    (d_wq.dev(), d_sw.dev()),
-                    d_y.dev_mut(),
+                    (d_xq.as_view(), d_sx.as_view()),
+                    (d_wq.as_view(), d_sw.as_view()),
+                    d_y.as_view_mut(),
                     rows,
                     rows,
                     n,
@@ -1555,7 +1569,7 @@ mod gpu_tests {
             rc.unwrap_or_else(|e| panic!("W8A8 GEMM failed (fp8={fp8}): {e:#}"));
             stream.synchronize().unwrap();
             let mut y = vec![bf16::ZERO; rows * n];
-            read(stream, d_y.dev(), &mut y).unwrap();
+            read(stream, d_y.as_view(), &mut y).unwrap();
             y
         };
 
@@ -1608,9 +1622,9 @@ mod gpu_tests {
                 let bytes = (m * k * 3 + m * 4) as f64; // bf16 in, int8 + scales out
                 let t_kernel = time(&mut || {
                     quant::hadamard_quantize_rows_int8(
-                        x.dev(),
-                        q.dev_mut(),
-                        s.dev_mut(),
+                        x.as_view(),
+                        q.as_view_mut(),
+                        s.as_view_mut(),
                         m,
                         m,
                         k,
@@ -1620,17 +1634,12 @@ mod gpu_tests {
                 });
                 // Same traffic as a plain copy: read m*k*2 bytes, write m*k bytes (copy half of x
                 // twice would double-count writes), so copy m*k*1.5 bytes each way.
-                let mut dst = zeros::<bf16>(&stream, m * k);
                 let copy_bytes = m * k * 3 / 2;
+                let src_bytes = zeros::<u8>(&stream, copy_bytes);
+                let mut dst_bytes = zeros::<u8>(&stream, copy_bytes);
                 let t_copy = time(&mut || {
-                    // SAFETY: the first `copy_bytes` bytes of each buffer, used by nothing else.
-                    let (src, mut d) = unsafe {
-                        (
-                            crate::cuda::Dev::<u8>::from_raw(x.dev().addr(), copy_bytes),
-                            crate::cuda::DevMut::<u8>::from_raw(dst.dev().addr(), copy_bytes),
-                        )
-                    };
-                    crate::cuda::copy(&stream, src, &mut d).unwrap();
+                    crate::cuda::copy(&stream, src_bytes.as_view(), dst_bytes.as_view_mut())
+                        .unwrap();
                 });
                 let gbs = bytes / t_kernel / 1e9;
                 let copy_gbs = (2 * copy_bytes) as f64 / t_copy / 1e9;
@@ -1678,15 +1687,30 @@ mod gpu_tests {
             let (mut d_wq, mut d_sw) = (zeros::<u8>(&stream, n * k), zeros::<f32>(&stream, n));
             let (mut d_xq, mut d_sx) = (zeros::<u8>(&stream, m * k), zeros::<f32>(&stream, m));
             let mut d_y = zeros::<bf16>(&stream, m * n);
-            quant::quantize_rows_fp8(d_w.dev(), d_wq.dev_mut(), d_sw.dev_mut(), n, k, &stream)
-                .expect("qw");
-            quant::quantize_tokens_fp8(d_x.dev(), d_xq.dev_mut(), d_sx.dev_mut(), m, m, k, &stream)
-                .expect("qx");
+            quant::quantize_rows_fp8(
+                d_w.as_view(),
+                d_wq.as_view_mut(),
+                d_sw.as_view_mut(),
+                n,
+                k,
+                &stream,
+            )
+            .expect("qw");
+            quant::quantize_tokens_fp8(
+                d_x.as_view(),
+                d_xq.as_view_mut(),
+                d_sx.as_view_mut(),
+                m,
+                m,
+                k,
+                &stream,
+            )
+            .expect("qx");
             let rc = cublas.gemm_w8a8(
                 QuantMode::Fp8,
-                (d_xq.dev(), d_sx.dev()),
-                (d_wq.dev(), d_sw.dev()),
-                d_y.dev_mut(),
+                (d_xq.as_view(), d_sx.as_view()),
+                (d_wq.as_view(), d_sw.as_view()),
+                d_y.as_view_mut(),
                 m,
                 m,
                 n,
@@ -1698,11 +1722,11 @@ mod gpu_tests {
             let (mut wq, mut xq) = (vec![0u8; n * k], vec![0u8; m * k]);
             let (mut sw, mut sx) = (vec![0f32; n], vec![0f32; m]);
             let mut y = vec![bf16::ZERO; m * n];
-            read(&stream, d_wq.dev(), &mut wq).unwrap();
-            read(&stream, d_xq.dev(), &mut xq).unwrap();
-            read(&stream, d_sw.dev(), &mut sw).unwrap();
-            read(&stream, d_sx.dev(), &mut sx).unwrap();
-            read(&stream, d_y.dev(), &mut y).unwrap();
+            read(&stream, d_wq.as_view(), &mut wq).unwrap();
+            read(&stream, d_xq.as_view(), &mut xq).unwrap();
+            read(&stream, d_sw.as_view(), &mut sw).unwrap();
+            read(&stream, d_sx.as_view(), &mut sx).unwrap();
+            read(&stream, d_y.as_view(), &mut y).unwrap();
             let (wf, xf): (Vec<f64>, Vec<f64>) = (
                 wq.iter().map(|&b| e4m3_to_f64(b)).collect(),
                 xq.iter().map(|&b| e4m3_to_f64(b)).collect(),
@@ -1765,12 +1789,19 @@ mod gpu_tests {
                 let w = up(&stream, &f32_to_bf16_vec(&det_vec(n * k, 1, 0.05)));
                 let (mut wq, mut sw) = (zeros::<u8>(&stream, n * k), zeros::<f32>(&stream, n));
                 if fp8 {
-                    quant::quantize_rows_fp8(w.dev(), wq.dev_mut(), sw.dev_mut(), n, k, &stream)
+                    quant::quantize_rows_fp8(
+                        w.as_view(),
+                        wq.as_view_mut(),
+                        sw.as_view_mut(),
+                        n,
+                        k,
+                        &stream,
+                    )
                 } else {
                     quant::hadamard_quantize_rows_int8(
-                        w.dev(),
-                        wq.dev_mut(),
-                        sw.dev_mut(),
+                        w.as_view(),
+                        wq.as_view_mut(),
+                        sw.as_view_mut(),
                         n,
                         n,
                         k,
@@ -1785,7 +1816,7 @@ mod gpu_tests {
                 let copies: Vec<CudaSlice<u8>> = (0..n_copies)
                     .map(|_| {
                         let mut c = zeros::<u8>(&stream, n * k);
-                        crate::cuda::copy(&stream, wq.dev(), &mut c.dev_mut()).unwrap();
+                        crate::cuda::copy(&stream, wq.as_view(), c.as_view_mut()).unwrap();
                         c
                     })
                     .collect();
@@ -1793,7 +1824,7 @@ mod gpu_tests {
                 let wcopy = || {
                     let i = next_copy.get();
                     next_copy.set(i + 1);
-                    copies[i % copies.len()].dev()
+                    copies[i % copies.len()].as_view()
                 };
                 for &m in &ms {
                     let mut x = up(&stream, &f32_to_bf16_vec(&det_vec(m * k, 2, 1.0)));
@@ -1801,9 +1832,9 @@ mod gpu_tests {
                     let mut y = zeros::<bf16>(&stream, m * n);
                     if fp8 {
                         quant::quantize_tokens_fp8(
-                            x.dev(),
-                            xq.dev_mut(),
-                            sx.dev_mut(),
+                            x.as_view(),
+                            xq.as_view_mut(),
+                            sx.as_view_mut(),
                             m,
                             m,
                             k,
@@ -1812,9 +1843,9 @@ mod gpu_tests {
                         .unwrap();
                     } else {
                         quant::hadamard_quantize_rows_int8(
-                            x.dev(),
-                            xq.dev_mut(),
-                            sx.dev_mut(),
+                            x.as_view(),
+                            xq.as_view_mut(),
+                            sx.as_view_mut(),
                             m,
                             m,
                             k,
@@ -1829,11 +1860,11 @@ mod gpu_tests {
                             gemm_w8a8::gemm_w8a8_config(
                                 fp8,
                                 cfg,
-                                xq.dev(),
-                                sx.dev(),
+                                xq.as_view(),
+                                sx.as_view(),
                                 wcopy(),
-                                sw.dev(),
-                                y.dev_mut(),
+                                sw.as_view(),
+                                y.as_view_mut(),
                                 m,
                                 n,
                                 k,
@@ -1847,7 +1878,7 @@ mod gpu_tests {
                         }
                         stream.synchronize().unwrap();
                         let mut out = vec![bf16::ZERO; m * n];
-                        read(&stream, y.dev(), &mut out).unwrap();
+                        read(&stream, y.as_view(), &mut out).unwrap();
                         match &reference {
                             None => reference = Some(out),
                             Some(r) => assert!(
@@ -1877,9 +1908,9 @@ mod gpu_tests {
                         cublas
                             .gemm_w8a8(
                                 mode,
-                                (xq.dev(), sx.dev()),
-                                (wcopy(), sw.dev()),
-                                y.dev_mut(),
+                                (xq.as_view(), sx.as_view()),
+                                (wcopy(), sw.as_view()),
+                                y.as_view_mut(),
                                 m,
                                 m,
                                 n,
@@ -1892,7 +1923,7 @@ mod gpu_tests {
                     stream.synchronize().unwrap();
                     if !fp8 {
                         let mut out = vec![bf16::ZERO; m * n];
-                        read(&stream, y.dev(), &mut out).unwrap();
+                        read(&stream, y.as_view(), &mut out).unwrap();
                         let r = reference.as_ref().unwrap();
                         assert!(
                             r.iter().zip(&out).all(|(a, b)| a.to_bits() == b.to_bits()),
@@ -1975,9 +2006,9 @@ mod gpu_tests {
             let mut wq8 = zeros::<u8>(&stream, n * k);
             let mut sw8 = zeros::<f32>(&stream, n);
             quant::hadamard_quantize_rows_int8(
-                w.dev(),
-                wq.dev_mut(),
-                sw.dev_mut(),
+                w.as_view(),
+                wq.as_view_mut(),
+                sw.as_view_mut(),
                 n,
                 n,
                 k,
@@ -1985,8 +2016,15 @@ mod gpu_tests {
             )
             .unwrap();
             if fp8 {
-                quant::quantize_rows_fp8(w.dev(), wq8.dev_mut(), sw8.dev_mut(), n, k, &stream)
-                    .unwrap();
+                quant::quantize_rows_fp8(
+                    w.as_view(),
+                    wq8.as_view_mut(),
+                    sw8.as_view_mut(),
+                    n,
+                    k,
+                    &stream,
+                )
+                .unwrap();
             }
             for &m in &[63usize, 629, 2105] {
                 let x = up(&stream, &f32_to_bf16_vec(&det_vec(m * k, 2, 1.0)));
@@ -1996,9 +2034,9 @@ mod gpu_tests {
                 let mut sx8 = zeros::<f32>(&stream, m);
                 let mut y = zeros::<bf16>(&stream, m * n);
                 quant::hadamard_quantize_rows_int8(
-                    x.dev(),
-                    xq.dev_mut(),
-                    sx.dev_mut(),
+                    x.as_view(),
+                    xq.as_view_mut(),
+                    sx.as_view_mut(),
                     m,
                     m,
                     k,
@@ -2007,9 +2045,9 @@ mod gpu_tests {
                 .unwrap();
                 if fp8 {
                     quant::quantize_tokens_fp8(
-                        x.dev(),
-                        xq8.dev_mut(),
-                        sx8.dev_mut(),
+                        x.as_view(),
+                        xq8.as_view_mut(),
+                        sx8.as_view_mut(),
                         m,
                         m,
                         k,
@@ -2022,9 +2060,9 @@ mod gpu_tests {
                 let t_i8 = time(&mut || {
                     cublas.gemm_w8a8(
                         QuantMode::Int8,
-                        (xq.dev(), sx.dev()),
-                        (wq.dev(), sw.dev()),
-                        y.dev_mut(),
+                        (xq.as_view(), sx.as_view()),
+                        (wq.as_view(), sw.as_view()),
+                        y.as_view_mut(),
                         m,
                         m,
                         n,
@@ -2036,9 +2074,9 @@ mod gpu_tests {
                     time(&mut || {
                         cublas.gemm_w8a8(
                             QuantMode::Fp8,
-                            (xq8.dev(), sx8.dev()),
-                            (wq8.dev(), sw8.dev()),
-                            y.dev_mut(),
+                            (xq8.as_view(), sx8.as_view()),
+                            (wq8.as_view(), sw8.as_view()),
+                            y.as_view_mut(),
                             m,
                             m,
                             n,
@@ -2047,8 +2085,9 @@ mod gpu_tests {
                         )
                     })
                 });
-                let t_bf =
-                    time(&mut || cublas.gemm_bf16(x.dev(), w.dev(), y.dev_mut(), m, n, k, &stream));
+                let t_bf = time(&mut || {
+                    cublas.gemm_bf16(x.as_view(), w.as_view(), y.as_view_mut(), m, n, k, &stream)
+                });
                 let path = |fp8: bool| match gemm_w8a8::choose(
                     gpu.sm_code(),
                     fp8,
@@ -2121,9 +2160,9 @@ mod gpu_tests {
             let mut d_sx = zeros::<f32>(&stream, m);
             let mut d_y = zeros::<bf16>(&stream, m * n);
             quant::hadamard_quantize_rows_int8(
-                d_w.dev(),
-                d_wq.dev_mut(),
-                d_sw.dev_mut(),
+                d_w.as_view(),
+                d_wq.as_view_mut(),
+                d_sw.as_view_mut(),
                 n,
                 n,
                 k,
@@ -2131,9 +2170,9 @@ mod gpu_tests {
             )
             .expect("qw");
             quant::hadamard_quantize_rows_int8(
-                d_x.dev(),
-                d_xq.dev_mut(),
-                d_sx.dev_mut(),
+                d_x.as_view(),
+                d_xq.as_view_mut(),
+                d_sx.as_view_mut(),
                 m,
                 m,
                 k,
@@ -2142,9 +2181,9 @@ mod gpu_tests {
             .expect("qx");
             let rc = cublas.gemm_w8a8(
                 QuantMode::Int8,
-                (d_xq.dev(), d_sx.dev()),
-                (d_wq.dev(), d_sw.dev()),
-                d_y.dev_mut(),
+                (d_xq.as_view(), d_sx.as_view()),
+                (d_wq.as_view(), d_sw.as_view()),
+                d_y.as_view_mut(),
                 m,
                 m,
                 n,
@@ -2158,11 +2197,11 @@ mod gpu_tests {
             let mut sw = vec![0f32; n];
             let mut sx = vec![0f32; m];
             let mut y = vec![bf16::ZERO; m * n];
-            read(&stream, d_wq.dev(), &mut wq).unwrap();
-            read(&stream, d_xq.dev(), &mut xq).unwrap();
-            read(&stream, d_sw.dev(), &mut sw).unwrap();
-            read(&stream, d_sx.dev(), &mut sx).unwrap();
-            read(&stream, d_y.dev(), &mut y).unwrap();
+            read(&stream, d_wq.as_view(), &mut wq).unwrap();
+            read(&stream, d_xq.as_view(), &mut xq).unwrap();
+            read(&stream, d_sw.as_view(), &mut sw).unwrap();
+            read(&stream, d_sx.as_view(), &mut sx).unwrap();
+            read(&stream, d_y.as_view(), &mut y).unwrap();
             let (wq, xq): (Vec<i8>, Vec<i8>) = (
                 wq.iter().map(|&b| b as i8).collect(),
                 xq.iter().map(|&b| b as i8).collect(),
@@ -2349,10 +2388,18 @@ mod gpu_tests {
                 t2b.extend(std::iter::repeat(bi as i32).take(l));
                 cu.push(*cu.last().unwrap() + l as i32);
             }
-            let mut d_cu = up(&stream, &cu);
-            let mut d_t2b = up(&stream, &t2b);
-            let mut d_cptrs = up(&stream, &[d_cst.dev().addr(); 3]);
-            let mut d_rptrs = up(&stream, &[d_rst.dev().addr(); 3]);
+            let d_cu = SeqLensBuf::upload(&stream, &cu).unwrap();
+            let mut d_t2b_buf = zeros::<i32>(&stream, total_t);
+            let d_t2b = TokToBranch::write_into(&stream, &mut d_t2b_buf, &cu, &t2b).unwrap();
+            let mut ptr_buf = zeros::<u64>(&stream, 6);
+            let mut packer = PtrPacker::with_capacity(6);
+            let c_slot = packer
+                .push_fixed((0..3).map(|_| d_cst.as_view()), cd * 3)
+                .unwrap();
+            let r_slot = packer
+                .push_fixed((0..3).map(|_| d_rst.as_view()), vh * 128 * 128)
+                .unwrap();
+            let packed = packer.write_into(&stream, &mut ptr_buf).unwrap();
 
             let mut d_qkvz = up(&stream, &qkvz_all);
             let mut d_a = up(&stream, &a_all);
@@ -2363,51 +2410,45 @@ mod gpu_tests {
             let mut d_z = zeros::<bf16>(&stream, total_t * vd);
             let mut d_out_all = zeros::<bf16>(&stream, total_t * vd);
 
-            // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
-            // which outlive the launches (the stream is synchronized before they drop).
-            unsafe {
-                gdn::gdn_conv1d_suffix_ragged(
-                    d_qkvz.dev(),
-                    d_cw.dev(),
-                    d_cu.dev(),
-                    d_t2b.dev(),
-                    d_cptrs.dev(),
-                    ConvOut {
-                        q: d_q.dev_mut(),
-                        k: d_k.dev_mut(),
-                        v: d_v.dev_mut(),
-                        z: d_z.dev_mut(),
-                    },
-                    total_t,
-                    kd,
-                    vd,
-                    &stream,
-                )
-                .expect("conv_all");
-                gdn::gdn_recurrence(
-                    RecurrenceIn {
-                        q: d_q.dev(),
-                        k: d_k.dev(),
-                        v: d_v.dev(),
-                        a_proj: d_a.dev(),
-                        b_proj: d_b.dev(),
-                        a_log: d_alog.dev(),
-                        dt_bias: d_dt.dev(),
-                    },
-                    d_cu.dev(),
-                    Some(d_rptrs.dev()),
-                    None,
-                    d_out_all.dev_mut(),
-                    3,
-                    kh,
-                    vh,
-                    &stream,
-                )
-                .expect("rec_all");
-            }
+            gdn::gdn_conv1d_suffix_ragged(
+                d_qkvz.as_view(),
+                d_cw.as_view(),
+                &d_cu.as_view(),
+                &d_t2b,
+                packed.get(c_slot),
+                ConvOut {
+                    q: d_q.as_view_mut(),
+                    k: d_k.as_view_mut(),
+                    v: d_v.as_view_mut(),
+                    z: d_z.as_view_mut(),
+                },
+                kd,
+                vd,
+                &stream,
+            )
+            .expect("conv_all");
+            gdn::gdn_recurrence(
+                RecurrenceIn {
+                    q: d_q.as_view(),
+                    k: d_k.as_view(),
+                    v: d_v.as_view(),
+                    a_proj: d_a.as_view(),
+                    b_proj: d_b.as_view(),
+                    a_log: d_alog.as_view(),
+                    dt_bias: d_dt.as_view(),
+                },
+                &d_cu.as_view(),
+                Some(packed.get(r_slot)),
+                None,
+                d_out_all.as_view_mut(),
+                kh,
+                vh,
+                &stream,
+            )
+            .expect("rec_all");
             stream.synchronize().unwrap();
             let mut ho_all = vec![bf16::ZERO; total_t * vd];
-            read(&stream, d_out_all.dev(), &mut ho_all).unwrap();
+            read(&stream, d_out_all.as_view(), &mut ho_all).unwrap();
 
             let mut off = 0usize;
             for (bi, &blen) in lens.iter().enumerate() {
@@ -2417,56 +2458,57 @@ mod gpu_tests {
                 );
                 let mut d_ab = up(&stream, &a_all[off * vh..(off + blen) * vh]);
                 let mut d_bb = up(&stream, &b_all[off * vh..(off + blen) * vh]);
-                let mut d_cub = up(&stream, &[0i32, blen as i32]);
-                let mut d_t2bb = up(&stream, &vec![0i32; blen]);
-                let mut d_cpb = up(&stream, &[d_cst.dev().addr()]);
-                let mut d_rpb = up(&stream, &[d_rst.dev().addr()]);
+                let cub = [0i32, blen as i32];
+                let d_cub = SeqLensBuf::upload(&stream, &cub).unwrap();
+                let mut d_t2bb_buf = zeros::<i32>(&stream, blen);
+                let d_t2bb =
+                    TokToBranch::write_into(&stream, &mut d_t2bb_buf, &cub, &vec![0i32; blen])
+                        .unwrap();
+                let mut pb = zeros::<u64>(&stream, 2);
+                let mut pk = PtrPacker::with_capacity(2);
+                let cs = pk.push_fixed([d_cst.as_view()], cd * 3).unwrap();
+                let rs = pk.push_fixed([d_rst.as_view()], vh * 128 * 128).unwrap();
+                let p = pk.write_into(&stream, &mut pb).unwrap();
                 let mut d_ob = zeros::<bf16>(&stream, blen * vd);
-                // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
-                // which outlive the launches (the stream is synchronized before they drop).
-                unsafe {
-                    gdn::gdn_conv1d_suffix_ragged(
-                        d_qb.dev(),
-                        d_cw.dev(),
-                        d_cub.dev(),
-                        d_t2bb.dev(),
-                        d_cpb.dev(),
-                        ConvOut {
-                            q: d_q.dev_mut(),
-                            k: d_k.dev_mut(),
-                            v: d_v.dev_mut(),
-                            z: d_z.dev_mut(),
-                        },
-                        blen,
-                        kd,
-                        vd,
-                        &stream,
-                    )
-                    .expect("conv_b");
-                    gdn::gdn_recurrence(
-                        RecurrenceIn {
-                            q: d_q.dev(),
-                            k: d_k.dev(),
-                            v: d_v.dev(),
-                            a_proj: d_ab.dev(),
-                            b_proj: d_bb.dev(),
-                            a_log: d_alog.dev(),
-                            dt_bias: d_dt.dev(),
-                        },
-                        d_cub.dev(),
-                        Some(d_rpb.dev()),
-                        None,
-                        d_ob.dev_mut(),
-                        1,
-                        kh,
-                        vh,
-                        &stream,
-                    )
-                    .expect("rec_b");
-                }
+                gdn::gdn_conv1d_suffix_ragged(
+                    d_qb.as_view(),
+                    d_cw.as_view(),
+                    &d_cub.as_view(),
+                    &d_t2bb,
+                    p.get(cs),
+                    ConvOut {
+                        q: d_q.as_view_mut(),
+                        k: d_k.as_view_mut(),
+                        v: d_v.as_view_mut(),
+                        z: d_z.as_view_mut(),
+                    },
+                    kd,
+                    vd,
+                    &stream,
+                )
+                .expect("conv_b");
+                gdn::gdn_recurrence(
+                    RecurrenceIn {
+                        q: d_q.as_view(),
+                        k: d_k.as_view(),
+                        v: d_v.as_view(),
+                        a_proj: d_ab.as_view(),
+                        b_proj: d_bb.as_view(),
+                        a_log: d_alog.as_view(),
+                        dt_bias: d_dt.as_view(),
+                    },
+                    &d_cub.as_view(),
+                    Some(p.get(rs)),
+                    None,
+                    d_ob.as_view_mut(),
+                    kh,
+                    vh,
+                    &stream,
+                )
+                .expect("rec_b");
                 stream.synchronize().unwrap();
                 let mut hob = vec![bf16::ZERO; blen * vd];
-                read(&stream, d_ob.dev(), &mut hob).unwrap();
+                read(&stream, d_ob.as_view(), &mut hob).unwrap();
                 let mut max_d = 0.0_f32;
                 for i in 0..(blen * vd) {
                     max_d = max_d.max((ho_all[off * vd + i].to_f32() - hob[i].to_f32()).abs());
@@ -2501,39 +2543,41 @@ mod gpu_tests {
             for &l in &lens {
                 cu.push(*cu.last().unwrap() + l as i32);
             }
-            let mut d_cu = up(&stream, &cu);
-            let mut d_pl = up(&stream, &[p_len as i32; 3]);
-            let mut d_kptrs = up(&stream, &[d_kp.dev().addr(); 3]);
-            let mut d_vptrs = up(&stream, &[d_vp.dev().addr(); 3]);
-            let max_blen = *lens.iter().max().unwrap();
+            let d_cu = SeqLensBuf::upload(&stream, &cu).unwrap();
+            let pl = [p_len as i32; 3];
+            let mut d_pl_buf = zeros::<i32>(&stream, 3);
+            let d_pl = PrefixLens::write_into(&stream, &mut d_pl_buf, &pl).unwrap();
+            let mut ptr_buf = zeros::<u64>(&stream, 6);
+            let mut packer = PtrPacker::with_capacity(6);
+            let k_slot = packer
+                .push_scaled((0..3).map(|_| d_kp.as_view()), &d_pl, kvh * hd)
+                .unwrap();
+            let v_slot = packer
+                .push_scaled((0..3).map(|_| d_vp.as_view()), &d_pl, kvh * hd)
+                .unwrap();
+            let packed = packer.write_into(&stream, &mut ptr_buf).unwrap();
 
-            // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
-            // which outlive the launches (the stream is synchronized before they drop).
-            unsafe {
-                attention::attn_suffix_splitkv_d256(
-                    SuffixIn {
-                        q: d_qs.dev(),
-                        gate: d_gs.dev(),
-                        k: d_ks.dev(),
-                        v: d_vs.dev(),
-                    },
-                    d_cu.dev(),
-                    d_pl.dev(),
-                    d_kptrs.dev(),
-                    d_vptrs.dev(),
-                    d_out_all.dev_mut(),
-                    3,
-                    max_blen,
-                    qh,
-                    kvh,
-                    false,
-                    &stream,
-                )
-                .expect("attn_all");
-            }
+            attention::attn_suffix_splitkv_d256(
+                SuffixIn {
+                    q: d_qs.as_view(),
+                    gate: d_gs.as_view(),
+                    k: d_ks.as_view(),
+                    v: d_vs.as_view(),
+                },
+                &d_cu.as_view(),
+                &d_pl,
+                packed.get(k_slot),
+                packed.get(v_slot),
+                d_out_all.as_view_mut(),
+                qh,
+                kvh,
+                false,
+                &stream,
+            )
+            .expect("attn_all");
             stream.synchronize().unwrap();
             let mut ho_all = vec![bf16::ZERO; total_t * qh * hd];
-            read(&stream, d_out_all.dev(), &mut ho_all).unwrap();
+            read(&stream, d_out_all.as_view(), &mut ho_all).unwrap();
 
             let mut off = 0usize;
             for (bi, &blen) in lens.iter().enumerate() {
@@ -2541,38 +2585,37 @@ mod gpu_tests {
                 let d_gb = up(&stream, &gs[off * qh * hd..(off + blen) * qh * hd]);
                 let d_kb = up(&stream, &ks[off * kvh * hd..(off + blen) * kvh * hd]);
                 let d_vb = up(&stream, &vs[off * kvh * hd..(off + blen) * kvh * hd]);
-                let mut d_cub = up(&stream, &[0i32, blen as i32]);
-                let mut d_plb = up(&stream, &[p_len as i32]);
-                let mut d_kpb = up(&stream, &[d_kp.dev().addr()]);
-                let mut d_vpb = up(&stream, &[d_vp.dev().addr()]);
+                let d_cub = SeqLensBuf::upload(&stream, &[0i32, blen as i32]).unwrap();
+                let plb = [p_len as i32];
+                let mut d_plb_buf = zeros::<i32>(&stream, 1);
+                let d_plb = PrefixLens::write_into(&stream, &mut d_plb_buf, &plb).unwrap();
+                let mut pb = zeros::<u64>(&stream, 2);
+                let mut pk = PtrPacker::with_capacity(2);
+                let ks = pk.push_scaled([d_kp.as_view()], &d_plb, kvh * hd).unwrap();
+                let vs = pk.push_scaled([d_vp.as_view()], &d_plb, kvh * hd).unwrap();
+                let p = pk.write_into(&stream, &mut pb).unwrap();
                 let mut d_ob = zeros::<bf16>(&stream, blen * qh * hd);
-                // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
-                // which outlive the launches (the stream is synchronized before they drop).
-                unsafe {
-                    attention::attn_suffix_splitkv_d256(
-                        SuffixIn {
-                            q: d_qb.dev(),
-                            gate: d_gb.dev(),
-                            k: d_kb.dev(),
-                            v: d_vb.dev(),
-                        },
-                        d_cub.dev(),
-                        d_plb.dev(),
-                        d_kpb.dev(),
-                        d_vpb.dev(),
-                        d_ob.dev_mut(),
-                        1,
-                        blen,
-                        qh,
-                        kvh,
-                        false,
-                        &stream,
-                    )
-                    .expect("attn_b");
-                }
+                attention::attn_suffix_splitkv_d256(
+                    SuffixIn {
+                        q: d_qb.as_view(),
+                        gate: d_gb.as_view(),
+                        k: d_kb.as_view(),
+                        v: d_vb.as_view(),
+                    },
+                    &d_cub.as_view(),
+                    &d_plb,
+                    p.get(ks),
+                    p.get(vs),
+                    d_ob.as_view_mut(),
+                    qh,
+                    kvh,
+                    false,
+                    &stream,
+                )
+                .expect("attn_b");
                 stream.synchronize().unwrap();
                 let mut hob = vec![bf16::ZERO; blen * qh * hd];
-                read(&stream, d_ob.dev(), &mut hob).unwrap();
+                read(&stream, d_ob.as_view(), &mut hob).unwrap();
                 let mut max_d = 0.0_f32;
                 for i in 0..(blen * qh * hd) {
                     max_d = max_d.max((ho_all[off * qh * hd + i].to_f32() - hob[i].to_f32()).abs());
@@ -2607,14 +2650,14 @@ mod gpu_tests {
             let mut d_res = up(&stream, &x0);
             {
                 norm::rmsnorm_zc_fused(
-                    d_res.dev_mut(),
-                    Some(d_delta.dev()),
-                    d_w.dev(),
+                    d_res.as_view_mut(),
+                    Some(d_delta.as_view()),
+                    d_w.as_view(),
                     None,
                     Some(QuantOut {
                         mode: QuantMode::Int8,
-                        q: d_q.dev_mut(),
-                        scales: d_s.dev_mut(),
+                        q: d_q.as_view_mut(),
+                        scales: d_s.as_view_mut(),
                     }),
                     m,
                     m_pad,
@@ -2627,8 +2670,8 @@ mod gpu_tests {
             stream.synchronize().unwrap();
             let mut got_q = vec![0u8; m_pad * h];
             let mut got_s = vec![0.0f32; m_pad];
-            read(&stream, d_q.dev(), &mut got_q).unwrap();
-            read(&stream, d_s.dev(), &mut got_s).unwrap();
+            read(&stream, d_q.as_view(), &mut got_q).unwrap();
+            read(&stream, d_s.as_view(), &mut got_s).unwrap();
             if iter == 0 {
                 // Verify padding rows [m..m_pad) are zeroed!
                 for r in m..m_pad {
@@ -2664,10 +2707,10 @@ mod gpu_tests {
         for iter in 0..25 {
             {
                 norm::layernorm(
-                    d_xv.dev(),
-                    d_wv.dev(),
-                    d_bv.dev(),
-                    d_ov.dev_mut(),
+                    d_xv.as_view(),
+                    d_wv.as_view(),
+                    d_bv.as_view(),
+                    d_ov.as_view_mut(),
                     mv,
                     hv,
                     1e-6,
@@ -2677,7 +2720,7 @@ mod gpu_tests {
             }
             stream.synchronize().unwrap();
             let mut got_ln = vec![bf16::ZERO; mv * hv];
-            read(&stream, d_ov.dev(), &mut got_ln).unwrap();
+            read(&stream, d_ov.as_view(), &mut got_ln).unwrap();
             if iter == 0 {
                 ref_ln = got_ln;
             } else {
@@ -2695,9 +2738,9 @@ mod gpu_tests {
         let mut d_out_all = zeros::<f32>(&stream, b_tot * n_slots);
         {
             mlp::slot_readout(
-                d_h.dev(),
-                d_sw.dev(),
-                d_out_all.dev_mut(),
+                d_h.as_view(),
+                d_sw.as_view(),
+                d_out_all.as_view_mut(),
                 b_tot,
                 n_slots,
                 h,
@@ -2707,16 +2750,16 @@ mod gpu_tests {
         }
         stream.synchronize().unwrap();
         let mut h_all = vec![0.0f32; b_tot * n_slots];
-        read(&stream, d_out_all.dev(), &mut h_all).unwrap();
+        read(&stream, d_out_all.as_view(), &mut h_all).unwrap();
 
         for bi in 0..b_tot {
             let mut d_hb = up(&stream, &h_f32[bi * h..(bi + 1) * h]);
             let mut d_ob = zeros::<f32>(&stream, n_slots);
             {
                 mlp::slot_readout(
-                    d_hb.dev(),
-                    d_sw.dev(),
-                    d_ob.dev_mut(),
+                    d_hb.as_view(),
+                    d_sw.as_view(),
+                    d_ob.as_view_mut(),
                     1,
                     n_slots,
                     h,
@@ -2726,7 +2769,7 @@ mod gpu_tests {
             }
             stream.synchronize().unwrap();
             let mut hb = vec![0.0f32; n_slots];
-            read(&stream, d_ob.dev(), &mut hb).unwrap();
+            read(&stream, d_ob.as_view(), &mut hb).unwrap();
             assert_eq!(
                 &h_all[bi * n_slots..(bi + 1) * n_slots],
                 &hb[..],
@@ -2768,54 +2811,57 @@ mod gpu_tests {
         let mut d_ks = up(&stream, &ks);
         let mut d_vs = up(&stream, &vs);
         let mut d_os = zeros::<bf16>(&stream, s_len * qh * hd);
-        let mut d_cu = up(&stream, &[0i32, s_len as i32]);
-        let mut d_pl = up(&stream, &[p_len as i32]);
-        let mut d_kptrs = up(&stream, &[d_kp.dev().addr()]);
-        let mut d_vptrs = up(&stream, &[d_vp.dev().addr()]);
+        let d_cu = SeqLensBuf::upload(&stream, &[0i32, s_len as i32]).unwrap();
+        let pl = [p_len as i32];
+        let mut d_pl_buf = zeros::<i32>(&stream, 1);
+        let d_pl = PrefixLens::write_into(&stream, &mut d_pl_buf, &pl).unwrap();
+        let mut ptr_buf = zeros::<u64>(&stream, 2);
+        let mut packer = PtrPacker::with_capacity(2);
+        let k_slot = packer
+            .push_scaled([d_kp.as_view()], &d_pl, kvh * hd)
+            .unwrap();
+        let v_slot = packer
+            .push_scaled([d_vp.as_view()], &d_pl, kvh * hd)
+            .unwrap();
+        let packed = packer.write_into(&stream, &mut ptr_buf).unwrap();
 
         for is_causal in [0i32, 1i32] {
-            // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
-            // which outlive the launches (the stream is synchronized before they drop).
-            unsafe {
-                attention::attn_prefill_d256(
-                    d_qp.dev(),
-                    d_gp.dev(),
-                    d_kp.dev(),
-                    d_vp.dev(),
-                    d_op.dev_mut(),
-                    p_len,
-                    qh,
-                    kvh,
-                    is_causal != 0,
-                    &stream,
-                )
-                .expect("tc_prefill_multitile");
-                attention::attn_suffix_splitkv_d256(
-                    SuffixIn {
-                        q: d_qs.dev(),
-                        gate: d_gs.dev(),
-                        k: d_ks.dev(),
-                        v: d_vs.dev(),
-                    },
-                    d_cu.dev(),
-                    d_pl.dev(),
-                    d_kptrs.dev(),
-                    d_vptrs.dev(),
-                    d_os.dev_mut(),
-                    1,
-                    s_len,
-                    qh,
-                    kvh,
-                    is_causal != 0,
-                    &stream,
-                )
-                .expect("tc_suffix_multitile");
-            }
+            attention::attn_prefill_d256(
+                d_qp.as_view(),
+                d_gp.as_view(),
+                d_kp.as_view(),
+                d_vp.as_view(),
+                d_op.as_view_mut(),
+                p_len,
+                qh,
+                kvh,
+                is_causal != 0,
+                &stream,
+            )
+            .expect("tc_prefill_multitile");
+            attention::attn_suffix_splitkv_d256(
+                SuffixIn {
+                    q: d_qs.as_view(),
+                    gate: d_gs.as_view(),
+                    k: d_ks.as_view(),
+                    v: d_vs.as_view(),
+                },
+                &d_cu.as_view(),
+                &d_pl,
+                packed.get(k_slot),
+                packed.get(v_slot),
+                d_os.as_view_mut(),
+                qh,
+                kvh,
+                is_causal != 0,
+                &stream,
+            )
+            .expect("tc_suffix_multitile");
             stream.synchronize().unwrap();
             let mut hop = vec![bf16::ZERO; p_len * qh * hd];
             let mut hos = vec![bf16::ZERO; s_len * qh * hd];
-            read(&stream, d_op.dev(), &mut hop).unwrap();
-            read(&stream, d_os.dev(), &mut hos).unwrap();
+            read(&stream, d_op.as_view(), &mut hop).unwrap();
+            read(&stream, d_os.as_view(), &mut hos).unwrap();
 
             // Check sampled boundary tokens (0, 15, 16, 31, 32, 63, 70) in prefill
             let mut max_p_err = 0.0_f64;
@@ -2925,28 +2971,22 @@ mod gpu_tests {
         let mut d_vq = up(&stream, &vq);
         let mut d_vk = up(&stream, &vk);
         let mut d_vv = up(&stream, &vv);
-        let mut d_cu_v = up(&stream, &cu_v);
+        let d_cu_v = SeqLensBuf::upload(&stream, &cu_v).unwrap();
         let mut d_vo = zeros::<bf16>(&stream, total_v * nh * vd);
 
-        // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
-        // which outlive the launches (the stream is synchronized before they drop).
-        unsafe {
-            attention::vision_attn_varlen_d72(
-                d_vq.dev(),
-                d_vk.dev(),
-                d_vv.dev(),
-                d_cu_v.dev(),
-                d_vo.dev_mut(),
-                seg_lens.len(),
-                73,
-                nh,
-                &stream,
-            )
-            .expect("tc_vision_attn_d72");
-        }
+        attention::vision_attn_varlen_d72(
+            d_vq.as_view(),
+            d_vk.as_view(),
+            d_vv.as_view(),
+            &d_cu_v.as_view(),
+            d_vo.as_view_mut(),
+            nh,
+            &stream,
+        )
+        .expect("tc_vision_attn_d72");
         stream.synchronize().unwrap();
         let mut hvo = vec![bf16::ZERO; total_v * nh * vd];
-        read(&stream, d_vo.dev(), &mut hvo).unwrap();
+        read(&stream, d_vo.as_view(), &mut hvo).unwrap();
 
         let mut max_v_err = 0.0_f64;
         for (si, &slen) in seg_lens.iter().enumerate() {

@@ -60,7 +60,6 @@ pub struct VisionBatchMeta {
     pub pixel_values: Vec<f32>,
     /// `cu_seqlens` `[num_frames + 1]` (i32) for bidirectional varlen vision attention.
     pub cu_seqlens: Vec<i32>,
-    pub max_seqlen: usize,
     /// `[total_patches, 2]` (i32) — `(h, w)` patch coordinates in 2x2 merge-block order for 2D axial RoPE.
     pub vision_pos_ids: Vec<i32>,
     /// `[total_patches, 4]` (i32) — 4 bilinear tap indices into `48x48` `pos_embed`.
@@ -828,7 +827,6 @@ pub fn build_vision_batch_meta(
 
     let mut pixel_values = Vec::with_capacity(total_patches * patch_dim);
     let mut cu_seqlens = vec![0i32];
-    let mut max_seqlen = 0usize;
     let mut vision_pos_ids = Vec::with_capacity(total_patches * 2);
     let mut interp_indices = Vec::with_capacity(total_patches * 4);
     let mut interp_weights = Vec::with_capacity(total_patches * 4);
@@ -844,7 +842,6 @@ pub fn build_vision_batch_meta(
         pixel_values.extend_from_slice(&im.pixel_values);
 
         let frame_len = h * w;
-        max_seqlen = max_seqlen.max(frame_len);
         for _ in 0..t {
             let last = *cu_seqlens.last().unwrap();
             cu_seqlens.push(last + frame_len as i32);
@@ -904,7 +901,6 @@ pub fn build_vision_batch_meta(
         total_llm_tokens,
         pixel_values,
         cu_seqlens,
-        max_seqlen,
         vision_pos_ids,
         interp_indices,
         interp_weights,

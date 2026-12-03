@@ -1,7 +1,9 @@
 //! Host launchers for crates/tusk-kernels/src/attention.rs.
 
 use super::launch::{kernel, launch};
-use super::{Dev, DevMut, Stream, bf16, check_len};
+use super::{
+    CudaView, CudaViewMut, PrefixLens, PtrTable, SeqLens, Stream, bf16, check_len, dev_addr,
+};
 use anyhow::{Result, bail};
 
 const HEAD_DIM: usize = 256;
@@ -23,11 +25,11 @@ fn check_heads(num_q_heads: usize, num_kv_heads: usize) -> Result<()> {
 /// block-bidirectional or causal. q/gate/out are `[T, q_heads, 256]`; K/V caches are head-major
 /// `[kv_heads, T, 256]`.
 pub fn attn_prefill_d256(
-    q: Dev<bf16>,
-    gate: Dev<bf16>,
-    k_cache: Dev<bf16>,
-    v_cache: Dev<bf16>,
-    out: DevMut<bf16>,
+    q: CudaView<bf16>,
+    gate: CudaView<bf16>,
+    k_cache: CudaView<bf16>,
+    v_cache: CudaView<bf16>,
+    out: CudaViewMut<bf16>,
     t: usize,
     num_q_heads: usize,
     num_kv_heads: usize,
@@ -54,51 +56,66 @@ pub fn attn_prefill_d256(
         let bq = ATTN_PREFILL_WARPS * 4;
         launch!(kernel!("attn_prefill_d256_gqa4_tc_kernel"), ((t as u32).div_ceil(bq), kvh as u32),
             ATTN_PREFILL_WARPS * 32, 0, stream;
-            q.addr(), gate.addr(), k_cache.addr(), v_cache.addr(), out.addr(), t32, qh, c)
+            dev_addr(&q), dev_addr(&gate), dev_addr(&k_cache), dev_addr(&v_cache), dev_addr(&out),
+            t32, qh, c)
     } else {
         launch!(kernel!("attn_prefill_d256_gen_kernel"),
             ((t as u32).div_ceil(ATTN_WARPS_GEN), qh as u32), ATTN_WARPS_GEN * 32, 0, stream;
-            q.addr(), gate.addr(), k_cache.addr(), v_cache.addr(), out.addr(), t32, qh, kvh, c)
+            dev_addr(&q), dev_addr(&gate), dev_addr(&k_cache), dev_addr(&v_cache), dev_addr(&out),
+            t32, qh, kvh, c)
     }
 }
 
 /// Inputs of [`attn_suffix_splitkv_d256`]: the suffix tokens' q/gate `[T, q_heads, 256]` and
 /// k/v `[T, kv_heads, 256]`, branches packed back to back.
 pub struct SuffixIn<'a> {
-    pub q: Dev<'a, bf16>,
-    pub gate: Dev<'a, bf16>,
-    pub k: Dev<'a, bf16>,
-    pub v: Dev<'a, bf16>,
+    pub q: CudaView<'a, bf16>,
+    pub gate: CudaView<'a, bf16>,
+    pub k: CudaView<'a, bf16>,
+    pub v: CudaView<'a, bf16>,
 }
 
 /// Gated attention of each ragged suffix branch over its cached prefix plus itself.
-///
-/// # Safety
-/// `cu_seqlens` (`[B + 1]`) must describe token ranges inside the inputs and `out`, each no
-/// longer than `max_branch_len`; `prefix_k_ptrs[b]` / `prefix_v_ptrs[b]` must be the device
-/// addresses of branch `b`'s head-major `[kv_heads, prefix_lens[b], 256]` bf16 K/V caches.
-pub unsafe fn attn_suffix_splitkv_d256(
+pub fn attn_suffix_splitkv_d256(
     input: SuffixIn,
-    cu_seqlens: Dev<i32>,
-    prefix_lens: Dev<i32>,
-    prefix_k_ptrs: Dev<u64>,
-    prefix_v_ptrs: Dev<u64>,
-    out: DevMut<bf16>,
-    num_branches: usize,
-    max_branch_len: usize,
+    cu_seqlens: &SeqLens,
+    prefix_lens: &PrefixLens,
+    prefix_k_ptrs: PtrTable<bf16>,
+    prefix_v_ptrs: PtrTable<bf16>,
+    out: CudaViewMut<bf16>,
     num_q_heads: usize,
     num_kv_heads: usize,
     causal: bool,
     stream: &Stream,
 ) -> Result<()> {
+    let num_branches = cu_seqlens.num_seqs();
+    let max_branch_len = cu_seqlens.max_seq_len();
     if num_branches == 0 || max_branch_len == 0 {
         return Ok(());
     }
     check_heads(num_q_heads, num_kv_heads)?;
-    check_len("attn_suffix cu_seqlens", cu_seqlens.len(), num_branches + 1)?;
+    let total_t = cu_seqlens.total_tokens();
+    let q_elems = total_t * num_q_heads * HEAD_DIM;
+    let kv_elems = total_t * num_kv_heads * HEAD_DIM;
+    check_len("attn_suffix q", input.q.len(), q_elems)?;
+    check_len("attn_suffix gate", input.gate.len(), q_elems)?;
+    check_len("attn_suffix k", input.k.len(), kv_elems)?;
+    check_len("attn_suffix v", input.v.len(), kv_elems)?;
+    check_len("attn_suffix out", out.len(), q_elems)?;
     for v in [prefix_lens.len(), prefix_k_ptrs.len(), prefix_v_ptrs.len()] {
         check_len("attn_suffix per-branch table", v, num_branches)?;
     }
+    let kv_stride = num_kv_heads * HEAD_DIM;
+    check_len(
+        "attn_suffix prefix_k stride",
+        prefix_k_ptrs.min_elems(),
+        kv_stride,
+    )?;
+    check_len(
+        "attn_suffix prefix_v stride",
+        prefix_v_ptrs.min_elems(),
+        kv_stride,
+    )?;
     let i = &input;
     let (nb, qh, kvh, c) = (
         num_branches as i32,
@@ -110,39 +127,39 @@ pub unsafe fn attn_suffix_splitkv_d256(
         let bq = ATTN_SUFFIX_WARPS * 4;
         launch!(kernel!("attn_suffix_splitkv_d256_gqa4_tc_kernel"),
             ((max_branch_len as u32).div_ceil(bq), (num_branches * num_kv_heads) as u32), ATTN_SUFFIX_WARPS * 32, 0, stream;
-            i.q.addr(), i.gate.addr(), i.k.addr(), i.v.addr(), cu_seqlens.addr(), prefix_lens.addr(),
-            prefix_k_ptrs.addr(), prefix_v_ptrs.addr(), out.addr(), nb, qh, kvh, c)
+            dev_addr(&i.q), dev_addr(&i.gate), dev_addr(&i.k), dev_addr(&i.v), cu_seqlens.addr(),
+            prefix_lens.addr(), prefix_k_ptrs.addr(), prefix_v_ptrs.addr(), dev_addr(&out), nb, qh, kvh, c)
     } else {
         launch!(kernel!("attn_suffix_splitkv_d256_gen_kernel"),
             ((max_branch_len as u32).div_ceil(ATTN_WARPS_GEN), (num_branches * num_q_heads) as u32),
             ATTN_WARPS_GEN * 32, 0, stream;
-            i.q.addr(), i.gate.addr(), i.k.addr(), i.v.addr(), cu_seqlens.addr(), prefix_lens.addr(),
-            prefix_k_ptrs.addr(), prefix_v_ptrs.addr(), out.addr(), nb, qh, kvh, c)
+            dev_addr(&i.q), dev_addr(&i.gate), dev_addr(&i.k), dev_addr(&i.v), cu_seqlens.addr(),
+            prefix_lens.addr(), prefix_k_ptrs.addr(), prefix_v_ptrs.addr(), dev_addr(&out), nb, qh, kvh, c)
     }
 }
 
 /// Bidirectional attention within each vision segment (head dim 72); q/k/v/out `[N, heads, 72]`.
-///
-/// # Safety
-/// `cu_seqlens` (`[num_segs + 1]`) must describe token ranges inside the inputs and `out`, each
-/// no longer than `max_seg_len`.
-pub unsafe fn vision_attn_varlen_d72(
-    q: Dev<bf16>,
-    k: Dev<bf16>,
-    v: Dev<bf16>,
-    cu_seqlens: Dev<i32>,
-    out: DevMut<bf16>,
-    num_segs: usize,
-    max_seg_len: usize,
+pub fn vision_attn_varlen_d72(
+    q: CudaView<bf16>,
+    k: CudaView<bf16>,
+    v: CudaView<bf16>,
+    cu_seqlens: &SeqLens,
+    out: CudaViewMut<bf16>,
     num_heads: usize,
     stream: &Stream,
 ) -> Result<()> {
+    let num_segs = cu_seqlens.num_seqs();
+    let max_seg_len = cu_seqlens.max_seq_len();
     if num_segs == 0 || max_seg_len == 0 {
         return Ok(());
     }
-    check_len("vision_attn cu_seqlens", cu_seqlens.len(), num_segs + 1)?;
-    let _ = VIS_HEAD_DIM;
+    let need = cu_seqlens.total_tokens() * num_heads * VIS_HEAD_DIM;
+    check_len("vision_attn q", q.len(), need)?;
+    check_len("vision_attn k", k.len(), need)?;
+    check_len("vision_attn v", v.len(), need)?;
+    check_len("vision_attn out", out.len(), need)?;
     launch!(kernel!("vision_attn_varlen_d72_tc_kernel"),
         ((max_seg_len as u32).div_ceil(VIS_BQ), (num_segs * num_heads) as u32), VIS_WARPS * 32, 0, stream;
-        q.addr(), k.addr(), v.addr(), cu_seqlens.addr(), out.addr(), num_segs as i32, num_heads as i32)
+        dev_addr(&q), dev_addr(&k), dev_addr(&v), cu_seqlens.addr(), dev_addr(&out),
+        num_segs as i32, num_heads as i32)
 }

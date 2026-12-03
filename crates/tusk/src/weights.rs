@@ -1,5 +1,5 @@
 use crate::config::{LayerType, ModelConfig};
-use crate::cuda::{self, AsDev, AsDevMut, CudaSlice, GpuInfo, Stream};
+use crate::cuda::{self, CudaSlice, GpuInfo, Stream};
 use anyhow::{Context, Result, bail};
 use half::bf16;
 use memmap2::Mmap;
@@ -366,7 +366,7 @@ impl SafetensorsStore {
         let upload = |dst: &mut CudaSlice<bf16>| -> Result<()> {
             let mut off = 0usize;
             for s in &slices {
-                cuda::write_bytes(stream, s, &mut dst.dev_mut(), off)
+                cuda::write_bytes(stream, s, dst.as_view_mut(), off)
                     .context("upload bf16 linear")?;
                 off += s.len();
             }
@@ -391,12 +391,12 @@ impl SafetensorsStore {
 
         let mut q = cuda::alloc::<u8>(stream, elems)?;
         let mut scales = cuda::alloc::<f32>(stream, total_out)?;
-        let w = staging.dev().sub(0, elems);
+        let w = staging.slice(..elems);
         match quant {
             QuantMode::Fp8 => cuda::quant::quantize_rows_fp8(
                 w,
-                q.dev_mut(),
-                scales.dev_mut(),
+                q.as_view_mut(),
+                scales.as_view_mut(),
                 total_out,
                 in_dim,
                 stream,
@@ -404,8 +404,8 @@ impl SafetensorsStore {
             // INT8 weights are Hadamard-rotated along K; `run_linear` rotates activations to match.
             QuantMode::Int8 => cuda::quant::hadamard_quantize_rows_int8(
                 w,
-                q.dev_mut(),
-                scales.dev_mut(),
+                q.as_view_mut(),
+                scales.as_view_mut(),
                 total_out,
                 total_out,
                 in_dim,

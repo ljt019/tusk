@@ -3,7 +3,7 @@
 //! (`tusk tune-gemm`), and the launchers.
 
 use super::launch::{Kernel, launch};
-use super::{Dev, DevMut, Stream, bf16, check_len};
+use super::{CudaView, CudaViewMut, Stream, bf16, check_len, dev_addr};
 use anyhow::{Result, bail};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -164,7 +164,7 @@ fn choose_config(sm: i32, fp8: bool, m: i32, n: i32, k: i32) -> i32 {
 }
 
 /// The kernel for (fp8, config), looked up and opted in to its dynamic shared memory once.
-fn config_kernel(fp8: bool, config: usize) -> Result<Kernel> {
+fn config_kernel(fp8: bool, config: usize) -> Result<&'static Kernel> {
     static KERNELS: [[OnceLock<Result<Kernel, String>>; NUM_CONFIGS]; 2] =
         [const { [const { OnceLock::new() }; NUM_CONFIGS] }; 2];
     KERNELS[fp8 as usize][config]
@@ -176,17 +176,17 @@ fn config_kernel(fp8: bool, config: usize) -> Result<Kernel> {
                 .map_err(|e| e.to_string())?;
             Ok(k)
         })
-        .clone()
-        .map_err(anyhow::Error::msg)
+        .as_ref()
+        .map_err(|e| anyhow::Error::msg(e.clone()))
 }
 
 /// Launches one configuration. `Ok(false)` if the shape does not fit it.
 fn launch_config(
     fp8: bool,
     config: usize,
-    (x, sx): (Dev<u8>, Dev<f32>),
-    (w, sw): (Dev<u8>, Dev<f32>),
-    y: DevMut<bf16>,
+    (x, sx): (CudaView<u8>, CudaView<f32>),
+    (w, sw): (CudaView<u8>, CudaView<f32>),
+    y: CudaViewMut<bf16>,
     (m, n, k): (usize, usize, usize),
     stream: &Stream,
 ) -> Result<bool> {
@@ -207,8 +207,9 @@ fn launch_config(
     }
     let kernel = config_kernel(fp8, config)?;
     let grid = ((m as u32).div_ceil(cfg.bm), n as u32 / cfg.bn);
-    launch!(Ok::<Kernel, anyhow::Error>(kernel), grid, cfg.threads(), cfg.smem() as usize, stream;
-        x.addr(), sx.addr(), w.addr(), sw.addr(), y.addr(), m as i32, n as i32, k as i32)?;
+    launch!(Ok::<&Kernel, anyhow::Error>(kernel), grid, cfg.threads(), cfg.smem() as usize, stream;
+        dev_addr(&x), dev_addr(&sx), dev_addr(&w), dev_addr(&sw), dev_addr(&y),
+        m as i32, n as i32, k as i32)?;
     Ok(true)
 }
 
@@ -217,9 +218,9 @@ fn launch_config(
 pub(crate) fn gemm_w8a8_fused(
     sm: i32,
     fp8: bool,
-    x: (Dev<u8>, Dev<f32>),
-    w: (Dev<u8>, Dev<f32>),
-    y: DevMut<bf16>,
+    x: (CudaView<u8>, CudaView<f32>),
+    w: (CudaView<u8>, CudaView<f32>),
+    y: CudaViewMut<bf16>,
     (m, n, k): (usize, usize, usize),
     stream: &Stream,
 ) -> Result<bool> {
@@ -237,11 +238,11 @@ pub(crate) fn gemm_w8a8_fused(
 pub fn gemm_w8a8_config(
     fp8: bool,
     config: usize,
-    x: Dev<u8>,
-    sx: Dev<f32>,
-    w: Dev<u8>,
-    sw: Dev<f32>,
-    y: DevMut<bf16>,
+    x: CudaView<u8>,
+    sx: CudaView<f32>,
+    w: CudaView<u8>,
+    sw: CudaView<f32>,
+    y: CudaViewMut<bf16>,
     m: usize,
     n: usize,
     k: usize,
