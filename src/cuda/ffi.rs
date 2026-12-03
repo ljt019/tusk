@@ -101,14 +101,6 @@ unsafe extern "C" {
         k: c_int,
         stream: CudaStream,
     ) -> CudaError;
-    pub fn tusk_quantize_rows_int8(
-        w_bf16: *const c_void,
-        q_int8: *mut c_void,
-        scales: *mut f32,
-        n: c_int,
-        k: c_int,
-        stream: CudaStream,
-    ) -> CudaError;
     pub fn tusk_quantize_tokens_fp8(
         x_bf16: *const c_void,
         xq_fp8: *mut c_void,
@@ -118,9 +110,12 @@ unsafe extern "C" {
         k: c_int,
         stream: CudaStream,
     ) -> CudaError;
-    pub fn tusk_quantize_tokens_int8(
+    /// INT8 per-row quantization after a block-diagonal Hadamard rotation (blocks of 4096 along K;
+    /// a narrower power-of-two K is one block); used for both weight rows and activation rows so
+    /// `x·wᵀ` is preserved. K is at most 12288.
+    pub fn tusk_hadamard_quantize_rows_int8(
         x_bf16: *const c_void,
-        xq_int8: *mut c_void,
+        q_int8: *mut c_void,
         scales: *mut f32,
         m: c_int,
         m_pad: c_int,

@@ -153,6 +153,54 @@ fn debug_dump_bf16(
     Ok(())
 }
 
+/// Order of quantized prefix GEMMs within one prefill, for `TUSK_DUMP_DIR` file names.
+static DUMP_LINEAR_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Debug aid: when `TUSK_DUMP_DIR` is set, writes a quantized prefix GEMM's operands and output
+/// (`x_q` [m, k] 8-bit, `x_scales` [m] f32, `y` [m, n] bf16, concatenated) to
+/// `<dir>/lin_<seq>_<label>_m<m>_n<n>_k<k>.bin`.
+fn debug_dump_linear(
+    stream: &CudaStream,
+    label: &str,
+    x_q: *const c_void,
+    x_scales: *const f32,
+    y: *const c_void,
+    (m, n, k): (usize, usize, usize),
+) -> Result<()> {
+    let Some(dir) = std::env::var_os("TUSK_DUMP_DIR") else {
+        return Ok(());
+    };
+    if !label.starts_with("prefix.") {
+        return Ok(());
+    }
+    stream.synchronize()?;
+    let mut bytes = vec![0u8; m * k + m * 4 + m * n * 2];
+    let parts = [
+        (x_q, m * k, 0),
+        (x_scales as *const c_void, m * 4, m * k),
+        (y, m * n * 2, m * k + m * 4),
+    ];
+    for (src, len, off) in parts {
+        unsafe {
+            cuda_check(
+                ffi::cudaMemcpy(
+                    bytes[off..].as_mut_ptr() as *mut c_void,
+                    src,
+                    len,
+                    ffi::CUDA_MEMCPY_DEVICE_TO_HOST,
+                ),
+                "cudaMemcpy(debug dump)",
+            )?;
+        }
+    }
+    let seq = DUMP_LINEAR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::fs::write(
+        std::path::Path::new(&dir).join(format!("lin_{seq:03}_{label}_m{m}_n{n}_k{k}.bin")),
+        bytes,
+    )?;
+    Ok(())
+}
+
 /// Debug aid: writes a JSON value to `<TUSK_DUMP_DIR>/<tag>.json` when the variable is set.
 fn debug_dump_json(tag: &str, value: &serde_json::Value) -> Result<()> {
     let Some(dir) = std::env::var_os("TUSK_DUMP_DIR") else {
@@ -277,7 +325,8 @@ impl ScratchBuffers {
         // Phase C: MLP layout inside work_arena
         let mut mlp_off = align256(t_pad * 2 * inter * 2);
         let off_mlp_mid = mlp_off;
-        if quant == QuantMode::Bf16 {
+        // bf16 SwiGLU output for the down projection (BF16 and INT8 modes; FP8 quantizes it fused)
+        if quant != QuantMode::Fp8 {
             mlp_off += align256(t_pad * inter * 2);
         }
 
@@ -1014,6 +1063,24 @@ impl ElephantEngine {
         m_cap: usize,
         label: &str,
     ) -> Result<()> {
+        if w.quant == QuantMode::Int8 {
+            // INT8 activations are Hadamard-rotated to match the weights (see quant.cu). Every
+            // producer writes the activation as bf16 in INT8 mode; quantize it here.
+            unsafe {
+                cuda_check(
+                    ffi::tusk_hadamard_quantize_rows_int8(
+                        x_bf16,
+                        x_q as *mut c_void,
+                        x_scales as *mut f32,
+                        m as i32,
+                        m_cap as i32,
+                        w.in_features as i32,
+                        stream.raw(),
+                    ),
+                    "hadamard_quantize_activations",
+                )?;
+            }
+        }
         let rc = unsafe {
             match w.quant {
                 QuantMode::Bf16 => ffi::tusk_gemm_bf16(
@@ -1062,6 +1129,16 @@ impl ElephantEngine {
                 w.in_features
             );
         }
+        if w.quant != QuantMode::Bf16 {
+            debug_dump_linear(
+                stream,
+                label,
+                x_q,
+                x_scales,
+                y_bf16 as *const c_void,
+                (m, w.out_features, w.in_features),
+            )?;
+        }
         Ok(())
     }
 
@@ -1091,20 +1168,8 @@ impl ElephantEngine {
                     "quantize_tokens_fp8",
                 )
             },
-            QuantMode::Int8 => unsafe {
-                cuda_check(
-                    ffi::tusk_quantize_tokens_int8(
-                        x_bf16,
-                        xq,
-                        sx,
-                        m as i32,
-                        m_pad as i32,
-                        k as i32,
-                        stream.raw(),
-                    ),
-                    "quantize_tokens_int8",
-                )
-            },
+            // INT8 quantizes (with the Hadamard rotation) inside `run_linear`.
+            QuantMode::Int8 => Ok(()),
         }
     }
 
@@ -1122,6 +1187,7 @@ impl ElephantEngine {
             "prefix_meta",
             &serde_json::json!({ "prefix_ids": prefix_ids }),
         )?;
+        DUMP_LINEAR_SEQ.store(0, std::sync::atomic::Ordering::Relaxed);
         self.scratch
             .ensure(p_len, &self.cfg, self.weights.quant_mode)?;
 
@@ -1233,13 +1299,19 @@ impl ElephantEngine {
         let mut cache_bytes = 0usize;
 
         let qmode = self.weights.quant_mode;
-        let qcode = qmode.ffi_code();
+        // Fused kernels quantize activations for FP8; for BF16 and INT8 they write bf16 (INT8
+        // quantizes with a Hadamard rotation in `run_linear`).
+        let bf16_acts = qmode != QuantMode::Fp8;
+        let qcode = if bf16_acts {
+            ffi::TUSK_QUANT_BF16
+        } else {
+            qmode.ffi_code()
+        };
 
         // 4. Decoder layers (32 for elephant-1)
         for (li, layer) in self.weights.layers.iter().enumerate() {
             // Fused residual add of previous layer's MLP down_proj (li > 0) + input RMSNorm + quant!
-            let need_bf16_norm =
-                matches!(layer.mixer, TokenMixerWeights::Gdn(_)) || qmode == QuantMode::Bf16;
+            let need_bf16_norm = matches!(layer.mixer, TokenMixerWeights::Gdn(_)) || bf16_acts;
             let prev_mlp_delta = if li > 0 {
                 self.scratch.mixer_out.as_ptr()
             } else {
@@ -1357,7 +1429,7 @@ impl ElephantEngine {
                                 self.scratch.gdn_core_ptr(),
                                 self.scratch.gdn_z_ptr(),
                                 gdn.norm_w.as_ptr(),
-                                if qmode == QuantMode::Bf16 {
+                                if bf16_acts {
                                     self.scratch.normed.as_mut_ptr()
                                 } else {
                                     std::ptr::null_mut()
@@ -1490,7 +1562,7 @@ impl ElephantEngine {
                         self.scratch.hidden.as_mut_ptr(),
                         self.scratch.mixer_out.as_ptr(),
                         layer.post_attention_layernorm_w.as_ptr(),
-                        if qmode == QuantMode::Bf16 {
+                        if bf16_acts {
                             self.scratch.normed.as_mut_ptr()
                         } else {
                             std::ptr::null_mut()
@@ -1525,7 +1597,7 @@ impl ElephantEngine {
                 cuda_check(
                     ffi::tusk_swiglu_quant(
                         self.scratch.mlp_gate_up_ptr(),
-                        if qmode == QuantMode::Bf16 {
+                        if bf16_acts {
                             self.scratch.mlp_mid_mut()
                         } else {
                             std::ptr::null_mut()
@@ -1693,15 +1765,21 @@ impl ElephantEngine {
         let v_dim_head = self.cfg.text.linear_value_head_dim;
 
         let qmode = self.weights.quant_mode;
-        let qcode = qmode.ffi_code();
+        // Fused kernels quantize activations for FP8; for BF16 and INT8 they write bf16 (INT8
+        // quantizes with a Hadamard rotation in `run_linear`).
+        let bf16_acts = qmode != QuantMode::Fp8;
+        let qcode = if bf16_acts {
+            ffi::TUSK_QUANT_BF16
+        } else {
+            qmode.ffi_code()
+        };
 
         let mut gdn_idx = 0usize;
         let mut full_idx = 0usize;
 
         for (li, layer) in self.weights.layers.iter().enumerate() {
             // Fused residual add of previous layer's MLP down_proj (li > 0) + input RMSNorm + quant!
-            let need_bf16_norm =
-                matches!(layer.mixer, TokenMixerWeights::Gdn(_)) || qmode == QuantMode::Bf16;
+            let need_bf16_norm = matches!(layer.mixer, TokenMixerWeights::Gdn(_)) || bf16_acts;
             let prev_mlp_delta = if li > 0 {
                 self.scratch.mixer_out.as_ptr()
             } else {
@@ -1818,7 +1896,7 @@ impl ElephantEngine {
                                 self.scratch.gdn_core_ptr(),
                                 self.scratch.gdn_z_ptr(),
                                 gdn.norm_w.as_ptr(),
-                                if qmode == QuantMode::Bf16 {
+                                if bf16_acts {
                                     self.scratch.normed.as_mut_ptr()
                                 } else {
                                     std::ptr::null_mut()
@@ -1948,7 +2026,7 @@ impl ElephantEngine {
                         self.scratch.hidden.as_mut_ptr(),
                         self.scratch.mixer_out.as_ptr(),
                         layer.post_attention_layernorm_w.as_ptr(),
-                        if qmode == QuantMode::Bf16 {
+                        if bf16_acts {
                             self.scratch.normed.as_mut_ptr()
                         } else {
                             std::ptr::null_mut()
@@ -1983,7 +2061,7 @@ impl ElephantEngine {
                 cuda_check(
                     ffi::tusk_swiglu_quant(
                         self.scratch.mlp_gate_up_ptr(),
-                        if qmode == QuantMode::Bf16 {
+                        if bf16_acts {
                             self.scratch.mlp_mid_mut()
                         } else {
                             std::ptr::null_mut()

@@ -15,6 +15,10 @@ enum TuskQuantMode : int32_t {
 
 static constexpr float TUSK_FP8_E4M3_MAX = 448.0f;
 static constexpr float TUSK_INT8_MAX_F   = 127.0f;
+// Hadamard rotation for INT8 (quant.cu): block size along K, and the widest row staged in shared
+// memory (12288 fp32 = 48 KiB; the launcher opts in past the default limit).
+static constexpr int   TUSK_HADAMARD_BLOCK = 4096;
+static constexpr int   TUSK_HADAMARD_MAX_K = 12288;
 
 __device__ __forceinline__ float bf16_to_f32(__nv_bfloat16 x) {
     return __bfloat162float(x);

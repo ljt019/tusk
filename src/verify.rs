@@ -746,10 +746,11 @@ mod gpu_tests {
         let d_sw_i8 = DeviceBuffer::alloc(n * 4).unwrap();
         unsafe {
             cuda_check(
-                ffi::tusk_quantize_rows_int8(
+                ffi::tusk_hadamard_quantize_rows_int8(
                     d_w_bf16.as_ptr(),
                     d_w_i8.as_mut_ptr(),
                     d_sw_i8.as_mut_ptr() as *mut f32,
+                    n as i32,
                     n as i32,
                     k as i32,
                     stream.raw(),
@@ -788,7 +789,7 @@ mod gpu_tests {
             let d_y_i8 = DeviceBuffer::alloc(m_pad * n * 2).unwrap();
             unsafe {
                 cuda_check(
-                    ffi::tusk_quantize_tokens_int8(
+                    ffi::tusk_hadamard_quantize_rows_int8(
                         d_x_bf16.as_ptr(),
                         d_x_i8.as_mut_ptr(),
                         d_sx_i8.as_mut_ptr() as *mut f32,
@@ -1527,10 +1528,11 @@ mod gpu_tests {
                     stream.raw(),
                 )
             } else {
-                ffi::tusk_quantize_rows_int8(
+                ffi::tusk_hadamard_quantize_rows_int8(
                     d_w.as_ptr(),
                     d_wq.as_mut_ptr(),
                     d_sw.as_mut_ptr() as *mut f32,
+                    n as i32,
                     n as i32,
                     k as i32,
                     stream.raw(),
@@ -1557,7 +1559,7 @@ mod gpu_tests {
                         stream.raw(),
                     )
                 } else {
-                    ffi::tusk_quantize_tokens_int8(
+                    ffi::tusk_hadamard_quantize_rows_int8(
                         d_x.as_ptr(),
                         d_xq.as_mut_ptr(),
                         d_sx.as_mut_ptr() as *mut f32,
@@ -1619,6 +1621,249 @@ mod gpu_tests {
             off += blen;
         }
         diffs
+    }
+
+    /// Throughput of the fused Hadamard rotate+INT8-quantize kernel at elephant-1's shapes, against a
+    /// device-to-device copy of the same traffic (read bf16 + write int8) as the practical
+    /// memory-bandwidth ceiling. Timing only; run with `cargo test --release -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_hadamard_quantize_bandwidth() {
+        let _ = init_device(0).unwrap();
+        let stream = CudaStream::new().unwrap();
+        let time = |f: &dyn Fn()| {
+            for _ in 0..5 {
+                f();
+            }
+            stream.synchronize().unwrap();
+            let iters = 50;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            stream.synchronize().unwrap();
+            t0.elapsed().as_secs_f64() / iters as f64
+        };
+        println!(
+            "{:>6} {:>6} {:>10} {:>10} {:>10} {:>9}",
+            "M", "K", "kernel us", "GB/s", "copy GB/s", "of copy"
+        );
+        for &k in &[4096usize, 12288] {
+            for &m in &[63usize, 228, 629, 2105] {
+                let x =
+                    DeviceBuffer::from_slice(&f32_to_bf16_vec(&det_vec(m * k, 3, 1.0))).unwrap();
+                let q = DeviceBuffer::alloc(m * k).unwrap();
+                let s = DeviceBuffer::alloc(m * 4).unwrap();
+                let bytes = (m * k * 3 + m * 4) as f64; // bf16 in, int8 + scales out
+                let t_kernel = time(&|| unsafe {
+                    ffi::tusk_hadamard_quantize_rows_int8(
+                        x.as_ptr(),
+                        q.as_mut_ptr(),
+                        s.as_mut_ptr() as *mut f32,
+                        m as i32,
+                        m as i32,
+                        k as i32,
+                        stream.raw(),
+                    );
+                });
+                // Same traffic as a plain copy: read m*k*2 bytes, write m*k bytes (copy half of x
+                // twice would double-count writes), so copy m*k*1.5 bytes each way.
+                let dst = DeviceBuffer::alloc(m * k * 2).unwrap();
+                let copy_bytes = m * k * 3 / 2;
+                let t_copy = time(&|| unsafe {
+                    ffi::cudaMemcpyAsync(
+                        dst.as_mut_ptr(),
+                        x.as_ptr(),
+                        copy_bytes,
+                        ffi::CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                        stream.raw(),
+                    );
+                });
+                let gbs = bytes / t_kernel / 1e9;
+                let copy_gbs = (2 * copy_bytes) as f64 / t_copy / 1e9;
+                println!(
+                    "{m:>6} {k:>6} {:>10.1} {gbs:>10.1} {copy_gbs:>10.1} {:>8.0}%",
+                    t_kernel * 1e6,
+                    gbs / copy_gbs * 100.0
+                );
+            }
+        }
+    }
+
+    /// The CPU twin of quant.cu's Hadamard rotation (same butterfly order, fp32): block-diagonal
+    /// fast Walsh-Hadamard transform of one row, unnormalized.
+    fn fwht_row(vals: &[bf16]) -> Vec<f32> {
+        let k = vals.len();
+        let b = k.min(4096);
+        let mut v: Vec<f32> = vals.iter().map(|x| x.to_f32()).collect();
+        let mut h = 1;
+        while h < b {
+            for p in 0..k / 2 {
+                let (blk, r) = (p / (b / 2), p % (b / 2));
+                let a = blk * b + (r / h) * (2 * h) + (r % h);
+                let (u, w) = (v[a], v[a + h]);
+                v[a] = u + w;
+                v[a + h] = u - w;
+            }
+            h <<= 1;
+        }
+        v
+    }
+
+    /// INT8 W8A8 (with tusk's Hadamard rotation) against an exact reference built from tusk's own
+    /// quantized operands, with LLM-like activation outliers. Checks the rotate+quantize kernel
+    /// against a CPU implementation, the GEMM + dequant against exact int32 math (to within one
+    /// bf16 rounding), and that the result stays close to the unquantized product.
+    #[test]
+    fn test_gpu_int8_w8a8_exact() {
+        let _ = init_device(0).unwrap();
+        let stream = CudaStream::new().unwrap();
+        let cublas = CublasContext::new(0).unwrap();
+        for &(m, n, k) in &[
+            (109usize, 512usize, 4096usize),
+            (37, 256, 12288),
+            (228, 384, 4096),
+        ] {
+            let w = f32_to_bf16_vec(&det_vec(n * k, 7, 0.05));
+            let mut xf = det_vec(m * k, 8, 1.0);
+            for r in 0..m {
+                for &ch in &[13usize, 700, 2049] {
+                    xf[r * k + ch % k] *= 40.0; // a few huge channels, as in real activations
+                }
+            }
+            let x = f32_to_bf16_vec(&xf);
+            let d_w = DeviceBuffer::from_slice(&w).unwrap();
+            let d_x = DeviceBuffer::from_slice(&x).unwrap();
+            let d_wq = DeviceBuffer::alloc(n * k).unwrap();
+            let d_sw = DeviceBuffer::alloc(n * 4).unwrap();
+            let d_xq = DeviceBuffer::alloc(m * k).unwrap();
+            let d_sx = DeviceBuffer::alloc(m * 4).unwrap();
+            let d_y = DeviceBuffer::alloc(m * n * 2).unwrap();
+            unsafe {
+                cuda_check(
+                    ffi::tusk_hadamard_quantize_rows_int8(
+                        d_w.as_ptr(),
+                        d_wq.as_mut_ptr(),
+                        d_sw.as_mut_ptr() as *mut f32,
+                        n as i32,
+                        n as i32,
+                        k as i32,
+                        stream.raw(),
+                    ),
+                    "qw",
+                )
+                .unwrap();
+                cuda_check(
+                    ffi::tusk_hadamard_quantize_rows_int8(
+                        d_x.as_ptr(),
+                        d_xq.as_mut_ptr(),
+                        d_sx.as_mut_ptr() as *mut f32,
+                        m as i32,
+                        m as i32,
+                        k as i32,
+                        stream.raw(),
+                    ),
+                    "qx",
+                )
+                .unwrap();
+                let rc = ffi::tusk_gemm_int8_w8a8(
+                    cublas.raw(),
+                    d_xq.as_ptr(),
+                    d_sx.as_ptr() as *const f32,
+                    d_wq.as_ptr(),
+                    d_sw.as_ptr() as *const f32,
+                    d_y.as_mut_ptr(),
+                    m as i32,
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                    stream.raw(),
+                );
+                assert_eq!(rc, 0);
+            }
+            stream.synchronize().unwrap();
+            let mut wq = vec![0i8; n * k];
+            let mut xq = vec![0i8; m * k];
+            let mut sw = vec![0f32; n];
+            let mut sx = vec![0f32; m];
+            let mut y = vec![bf16::ZERO; m * n];
+            d_wq.copy_to_host(&mut wq).unwrap();
+            d_xq.copy_to_host(&mut xq).unwrap();
+            d_sw.copy_to_host(&mut sw).unwrap();
+            d_sx.copy_to_host(&mut sx).unwrap();
+            d_y.copy_to_host(&mut y).unwrap();
+
+            // Rotate+quantize vs the CPU twin: scale = amax(Hx)/127, q = round_half_even(Hx / scale).
+            let check_q = |vals: &[bf16], q: &[i8], scale: f32, label: &str| {
+                let norm = 1.0f32 / (k.min(4096) as f32).sqrt();
+                let rot = fwht_row(vals);
+                let amax = rot.iter().fold(0f32, |a, v| a.max((v * norm).abs()));
+                assert_eq!(scale, amax.max(1e-12) * (1.0 / 127.0), "{label}: scale");
+                let inv = 1.0 / scale;
+                let mismatches = rot
+                    .iter()
+                    .zip(q)
+                    .filter(|(v, qq)| {
+                        ((*v * norm * inv).clamp(-127.0, 127.0).round_ties_even() as i8 - **qq)
+                            .abs()
+                            > 1
+                    })
+                    .count();
+                assert_eq!(
+                    mismatches, 0,
+                    "{label}: quantized values off by more than 1"
+                );
+            };
+            for r in 0..n {
+                check_q(
+                    &w[r * k..(r + 1) * k],
+                    &wq[r * k..(r + 1) * k],
+                    sw[r],
+                    "weight row",
+                );
+            }
+            for r in 0..m {
+                check_q(
+                    &x[r * k..(r + 1) * k],
+                    &xq[r * k..(r + 1) * k],
+                    sx[r],
+                    "token row",
+                );
+            }
+
+            // GEMM + dequant vs exact int32 accumulation.
+            let mut worst = 0f32;
+            for r in 0..m {
+                for c in 0..n {
+                    let acc: i64 = (0..k)
+                        .map(|i| xq[r * k + i] as i64 * wq[c * k + i] as i64)
+                        .sum();
+                    let want = acc as f32 * sx[r] * sw[c];
+                    let got = y[r * n + c].to_f32();
+                    let tol = want.abs() * 2.0f32.powi(-7) + 1e-6; // one bf16 rounding
+                    worst = worst.max((got - want).abs() / tol);
+                }
+            }
+            // End to end: the rotated INT8 product stays close to the unquantized one.
+            let (mut num, mut den) = (0f64, 0f64);
+            for r in (0..m).step_by(7) {
+                for c in 0..n {
+                    let exact: f64 = (0..k)
+                        .map(|i| x[r * k + i].to_f32() as f64 * w[c * k + i].to_f32() as f64)
+                        .sum();
+                    num += (y[r * n + c].to_f32() as f64 - exact).powi(2);
+                    den += exact * exact;
+                }
+            }
+            let rel = (num / den).sqrt();
+            println!("INT8 W8A8 M={m} N={n} K={k}: relative error vs unquantized = {rel:.4}");
+            assert!(rel < 0.02, "rotated INT8 error {rel} too large");
+            println!("INT8 W8A8 M={m} N={n} K={k}: worst error = {worst:.3} bf16 roundings");
+            assert!(
+                worst <= 1.0,
+                "INT8 GEMM differs from exact integer math for M={m} N={n} K={k}"
+            );
+        }
     }
 
     #[test]

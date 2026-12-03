@@ -381,10 +381,12 @@ impl SafetensorsStore {
                     in_dim as i32,
                     stream.raw(),
                 ),
-                QuantMode::Int8 => ffi::tusk_quantize_rows_int8(
+                // INT8 weights are Hadamard-rotated along K; `run_linear` rotates activations to match.
+                QuantMode::Int8 => ffi::tusk_hadamard_quantize_rows_int8(
                     staging.as_ptr(),
                     q_buf.as_mut_ptr(),
                     s_buf.as_mut_ptr() as *mut f32,
+                    total_out as i32,
                     total_out as i32,
                     in_dim as i32,
                     stream.raw(),
