@@ -18,6 +18,7 @@ fn main() {
         "src/cuda/attention.cu",
         "src/cuda/mlp.cu",
         "src/cuda/cublaslt.cu",
+        "src/cuda/gemm_w8a8.cu",
     ];
     println!("cargo:rerun-if-changed=src/cuda/common.cuh");
     for f in &kernel_files {

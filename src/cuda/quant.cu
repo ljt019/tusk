@@ -489,8 +489,10 @@ cudaError_t tusk_hadamard_quantize_rows_int8(
     size_t smem = static_cast<size_t>(K) * sizeof(float);
     // A 12288-wide row needs 48 KiB of dynamic shared memory, which together with the static
     // reduction buffer exceeds the default per-block limit; opt in (sm_80+ allow ~99 KiB).
-    cudaError_t attr = cudaFuncSetAttribute(
-        hadamard_quantize_rows_int8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)
+    // Once, at the largest size this kernel is ever launched with (not per launch: driver call).
+    static const cudaError_t attr = cudaFuncSetAttribute(
+        hadamard_quantize_rows_int8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(TUSK_HADAMARD_MAX_K * sizeof(float))
     );
     if (attr != cudaSuccess) return attr;
     hadamard_quantize_rows_int8_kernel<<<M_pad, 512, smem, stream>>>(

@@ -1690,6 +1690,362 @@ mod gpu_tests {
         }
     }
 
+    /// Decodes one FP8 e4m3 byte (1 sign, 4 exponent bits with bias 7, 3 mantissa bits; no infinities).
+    fn e4m3_to_f64(b: u8) -> f64 {
+        let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
+        let exp = ((b >> 3) & 0xF) as i32;
+        let man = (b & 0x7) as f64;
+        if exp == 0 {
+            sign * man / 8.0 * 2f64.powi(-6)
+        } else {
+            sign * (1.0 + man / 8.0) * 2f64.powi(exp - 7)
+        }
+    }
+
+    /// FP8 W8A8 GEMM (fused-epilogue kernel on sm_89+) against an fp64 reference built from its own
+    /// quantized operands: only fp32 accumulation and the final bf16 rounding may differ.
+    #[test]
+    fn test_gpu_fp8_w8a8_matches_reference() {
+        let gpu = init_device(0).unwrap();
+        if gpu.sm_code() < 89 {
+            println!("skipped: sm_{} has no FP8 tensor cores", gpu.sm_code());
+            return;
+        }
+        let stream = CudaStream::new().unwrap();
+        let cublas = CublasContext::new(0).unwrap();
+        for &(m, n, k) in &[
+            (109usize, 512usize, 4096usize),
+            (37, 256, 12288),
+            (228, 384, 4096),
+        ] {
+            let w = f32_to_bf16_vec(&det_vec(n * k, 17, 0.05));
+            let x = f32_to_bf16_vec(&det_vec(m * k, 18, 1.0));
+            let d_w = DeviceBuffer::from_slice(&w).unwrap();
+            let d_x = DeviceBuffer::from_slice(&x).unwrap();
+            let (d_wq, d_sw) = (
+                DeviceBuffer::alloc(n * k).unwrap(),
+                DeviceBuffer::alloc(n * 4).unwrap(),
+            );
+            let (d_xq, d_sx) = (
+                DeviceBuffer::alloc(m * k).unwrap(),
+                DeviceBuffer::alloc(m * 4).unwrap(),
+            );
+            let d_y = DeviceBuffer::alloc(m * n * 2).unwrap();
+            unsafe {
+                cuda_check(
+                    ffi::tusk_quantize_rows_fp8(
+                        d_w.as_ptr(),
+                        d_wq.as_mut_ptr(),
+                        d_sw.as_mut_ptr() as *mut f32,
+                        n as i32,
+                        k as i32,
+                        stream.raw(),
+                    ),
+                    "qw",
+                )
+                .unwrap();
+                cuda_check(
+                    ffi::tusk_quantize_tokens_fp8(
+                        d_x.as_ptr(),
+                        d_xq.as_mut_ptr(),
+                        d_sx.as_mut_ptr() as *mut f32,
+                        m as i32,
+                        m as i32,
+                        k as i32,
+                        stream.raw(),
+                    ),
+                    "qx",
+                )
+                .unwrap();
+                let rc = ffi::tusk_gemm_fp8_w8a8(
+                    cublas.raw(),
+                    d_xq.as_ptr(),
+                    d_sx.as_ptr() as *const f32,
+                    d_wq.as_ptr(),
+                    d_sw.as_ptr() as *const f32,
+                    d_y.as_mut_ptr(),
+                    m as i32,
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                    stream.raw(),
+                );
+                assert_eq!(rc, 0);
+            }
+            stream.synchronize().unwrap();
+            let (mut wq, mut xq) = (vec![0u8; n * k], vec![0u8; m * k]);
+            let (mut sw, mut sx) = (vec![0f32; n], vec![0f32; m]);
+            let mut y = vec![bf16::ZERO; m * n];
+            d_wq.copy_to_host(&mut wq).unwrap();
+            d_xq.copy_to_host(&mut xq).unwrap();
+            d_sw.copy_to_host(&mut sw).unwrap();
+            d_sx.copy_to_host(&mut sx).unwrap();
+            d_y.copy_to_host(&mut y).unwrap();
+            let (wf, xf): (Vec<f64>, Vec<f64>) = (
+                wq.iter().map(|&b| e4m3_to_f64(b)).collect(),
+                xq.iter().map(|&b| e4m3_to_f64(b)).collect(),
+            );
+            let mut worst = 0f64;
+            for r in 0..m {
+                for c in 0..n {
+                    let (acc, mag) = (0..k).fold((0f64, 0f64), |(a, g), i| {
+                        let p = xf[r * k + i] * wf[c * k + i];
+                        (a + p, g + p.abs())
+                    });
+                    let scale = sx[r] as f64 * sw[c] as f64;
+                    let want = acc * scale;
+                    let got = y[r * n + c].to_f32() as f64;
+                    // bf16 rounding of the result + accumulation error over |terms|: FP8 tensor
+                    // cores sum each 32-wide step at reduced precision (cuBLASLt's FP8 output lands
+                    // within this bound too; a missing promotion step lands ~20x outside it).
+                    let tol = want.abs() * 2f64.powi(-8) + mag * scale * 2f64.powi(-16);
+                    worst = worst.max((got - want).abs() / tol);
+                }
+            }
+            println!("FP8 W8A8 M={m} N={n} K={k}: worst error = {worst:.3} of tolerance");
+            assert!(
+                worst <= 1.0,
+                "FP8 GEMM differs from the reference for M={m} N={n} K={k}"
+            );
+        }
+    }
+
+    /// Times every fused-GEMM tile configuration at elephant-1's shapes and a range of M, for INT8
+    /// and (sm_89+) FP8, checks that all configurations produce bit-identical output, and prints
+    /// the fastest per case. Run with `cargo test --release -- --ignored --nocapture sweep_w8a8`.
+    #[test]
+    #[ignore]
+    fn sweep_w8a8_configs() {
+        let gpu = init_device(0).unwrap();
+        let stream = CudaStream::new().unwrap();
+        let n_cfg = unsafe { ffi::tusk_gemm_w8a8_num_configs() };
+        let cublas = CublasContext::new(0).unwrap();
+        unsafe { ffi::tusk_cublas_set_force_cublaslt(cublas.raw(), 1) };
+        let modes: &[bool] = if gpu.sm_code() >= 89 {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        let shapes = [
+            (12288usize, 4096usize),
+            (10240, 4096),
+            (4096, 4096),
+            (24576, 4096),
+            (4096, 12288),
+        ];
+        let ms = [16usize, 63, 128, 256, 629, 1024, 2105, 4096];
+        println!(
+            "sm_{} | best config and time (us) per case; times for all configs",
+            gpu.sm_code()
+        );
+        for &fp8 in modes {
+            for &(n, k) in &shapes {
+                let w =
+                    DeviceBuffer::from_slice(&f32_to_bf16_vec(&det_vec(n * k, 1, 0.05))).unwrap();
+                let (wq, sw) = (
+                    DeviceBuffer::alloc(n * k).unwrap(),
+                    DeviceBuffer::alloc(n * 4).unwrap(),
+                );
+                unsafe {
+                    if fp8 {
+                        ffi::tusk_quantize_rows_fp8(
+                            w.as_ptr(),
+                            wq.as_mut_ptr(),
+                            sw.as_mut_ptr() as *mut f32,
+                            n as i32,
+                            k as i32,
+                            stream.raw(),
+                        );
+                    } else {
+                        ffi::tusk_hadamard_quantize_rows_int8(
+                            w.as_ptr(),
+                            wq.as_mut_ptr(),
+                            sw.as_mut_ptr() as *mut f32,
+                            n as i32,
+                            n as i32,
+                            k as i32,
+                            stream.raw(),
+                        );
+                    }
+                }
+                // Rotate through enough weight copies to exceed the L2 cache (L40S: 96 MB), so each
+                // timed GEMM streams its weights from DRAM as in a real forward pass, where every
+                // layer has different weights. Timing one resident copy overstates small-M speed.
+                let n_copies = ((256usize << 20) / (n * k)).max(2);
+                let copies: Vec<DeviceBuffer> = (0..n_copies)
+                    .map(|_| {
+                        let c = DeviceBuffer::alloc(n * k).unwrap();
+                        unsafe {
+                            ffi::cudaMemcpy(
+                                c.as_mut_ptr(),
+                                wq.as_ptr(),
+                                n * k,
+                                ffi::CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                            );
+                        }
+                        c
+                    })
+                    .collect();
+                let next_copy = std::cell::Cell::new(0usize);
+                let wcopy = || {
+                    let i = next_copy.get();
+                    next_copy.set(i + 1);
+                    copies[i % copies.len()].as_ptr()
+                };
+                for &m in &ms {
+                    let x = DeviceBuffer::from_slice(&f32_to_bf16_vec(&det_vec(m * k, 2, 1.0)))
+                        .unwrap();
+                    let (xq, sx) = (
+                        DeviceBuffer::alloc(m * k).unwrap(),
+                        DeviceBuffer::alloc(m * 4).unwrap(),
+                    );
+                    let y = DeviceBuffer::alloc(m * n * 2).unwrap();
+                    unsafe {
+                        if fp8 {
+                            ffi::tusk_quantize_tokens_fp8(
+                                x.as_ptr(),
+                                xq.as_mut_ptr(),
+                                sx.as_mut_ptr() as *mut f32,
+                                m as i32,
+                                m as i32,
+                                k as i32,
+                                stream.raw(),
+                            );
+                        } else {
+                            ffi::tusk_hadamard_quantize_rows_int8(
+                                x.as_ptr(),
+                                xq.as_mut_ptr(),
+                                sx.as_mut_ptr() as *mut f32,
+                                m as i32,
+                                m as i32,
+                                k as i32,
+                                stream.raw(),
+                            );
+                        }
+                    }
+                    let mut reference: Option<Vec<bf16>> = None;
+                    let mut times = Vec::new();
+                    for cfg in 0..n_cfg {
+                        let run = || unsafe {
+                            ffi::tusk_gemm_w8a8_fused_config(
+                                i32::from(fp8),
+                                cfg,
+                                xq.as_ptr(),
+                                sx.as_ptr() as *const f32,
+                                wcopy(),
+                                sw.as_ptr() as *const f32,
+                                y.as_mut_ptr(),
+                                m as i32,
+                                n as i32,
+                                k as i32,
+                                stream.raw(),
+                            )
+                        };
+                        if run() != 0 {
+                            times.push(f64::NAN); // shape does not fit this configuration
+                            unsafe { ffi::cudaGetLastError() };
+                            continue;
+                        }
+                        stream.synchronize().unwrap();
+                        let mut out = vec![bf16::ZERO; m * n];
+                        y.copy_to_host(&mut out).unwrap();
+                        match &reference {
+                            None => reference = Some(out),
+                            Some(r) => assert!(
+                                r.iter().zip(&out).all(|(a, b)| a.to_bits() == b.to_bits()),
+                                "config {cfg} differs from the first configuration (fp8={fp8} M={m} N={n} K={k})"
+                            ),
+                        }
+                        for _ in 0..3 {
+                            run();
+                        }
+                        stream.synchronize().unwrap();
+                        let iters = 20;
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..iters {
+                            run();
+                        }
+                        stream.synchronize().unwrap();
+                        times.push(t0.elapsed().as_secs_f64() / iters as f64 * 1e6);
+                    }
+                    let best = (0..times.len())
+                        .filter(|&i| times[i].is_finite())
+                        .min_by(|&a, &b| times[a].partial_cmp(&times[b]).unwrap())
+                        .unwrap();
+                    // cuBLASLt + rescale on the same operands (bit-identical to the fused output for INT8).
+                    let run_lt = || unsafe {
+                        if fp8 {
+                            ffi::tusk_gemm_fp8_w8a8(
+                                cublas.raw(),
+                                xq.as_ptr(),
+                                sx.as_ptr() as *const f32,
+                                wcopy(),
+                                sw.as_ptr() as *const f32,
+                                y.as_mut_ptr(),
+                                m as i32,
+                                m as i32,
+                                n as i32,
+                                k as i32,
+                                stream.raw(),
+                            )
+                        } else {
+                            ffi::tusk_gemm_int8_w8a8(
+                                cublas.raw(),
+                                xq.as_ptr(),
+                                sx.as_ptr() as *const f32,
+                                wcopy(),
+                                sw.as_ptr() as *const f32,
+                                y.as_mut_ptr(),
+                                m as i32,
+                                m as i32,
+                                n as i32,
+                                k as i32,
+                                stream.raw(),
+                            )
+                        }
+                    };
+                    assert_eq!(run_lt(), 0);
+                    stream.synchronize().unwrap();
+                    if !fp8 {
+                        let mut out = vec![bf16::ZERO; m * n];
+                        y.copy_to_host(&mut out).unwrap();
+                        let r = reference.as_ref().unwrap();
+                        assert!(
+                            r.iter().zip(&out).all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "cuBLASLt INT8 differs from the fused kernel (M={m} N={n} K={k})"
+                        );
+                    }
+                    for _ in 0..3 {
+                        run_lt();
+                    }
+                    stream.synchronize().unwrap();
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..20 {
+                        run_lt();
+                    }
+                    stream.synchronize().unwrap();
+                    let t_lt = t0.elapsed().as_secs_f64() / 20.0 * 1e6;
+                    let all: Vec<String> = times
+                        .iter()
+                        .map(|t| {
+                            if t.is_finite() {
+                                format!("{t:.0}")
+                            } else {
+                                "-".into()
+                            }
+                        })
+                        .collect();
+                    println!(
+                        "{} N={n:>5} K={k:>5} M={m:>4}: best cfg {best} {:>7.1} us | cublaslt {t_lt:>7.1} | {}",
+                        if fp8 { "fp8 " } else { "int8" },
+                        times[best],
+                        all.join(" ")
+                    );
+                }
+            }
+        }
+    }
+
     /// GEMM throughput at elephant-1's linear shapes: INT8 and FP8 W8A8 (each including its
     /// dequant epilogue) and BF16, for prefill- and decode-sized M. Timing only; run with
     /// `cargo test --release -- --ignored --nocapture bench_gemm_shapes`. FP8 needs sm_89+.
@@ -1730,8 +2086,8 @@ mod gpu_tests {
             }
         );
         println!(
-            "{:>12} {:>6} {:>18} {:>18} {:>18}",
-            "linear", "M", "int8", "fp8", "bf16"
+            "{:>12} {:>6} {:>18} {:>18} {:>18} {:>16}",
+            "linear", "M", "int8", "fp8", "bf16", "int8 rescale us"
         );
         for &(name, n, k) in &shapes {
             let w = DeviceBuffer::from_slice(&f32_to_bf16_vec(&det_vec(n * k, 1, 0.05))).unwrap();
@@ -1836,11 +2192,26 @@ mod gpu_tests {
                         stream.raw(),
                     )
                 });
+                // The separate rescale pass alone (int32 accumulators -> bf16), included in int8 above.
+                let acc = DeviceBuffer::alloc(m * n * 4).unwrap();
+                let t_rescale = time(&|| unsafe {
+                    ffi::tusk_dequant_i32_to_bf16(
+                        acc.as_ptr() as *const i32,
+                        sx.as_ptr() as *const f32,
+                        sw.as_ptr() as *const f32,
+                        y.as_mut_ptr(),
+                        m as i32,
+                        n as i32,
+                        stream.raw(),
+                    )
+                });
                 println!(
-                    "{name:>12} {m:>6} {:>18} {:>18} {:>18}",
+                    "{name:>12} {m:>6} {:>18} {:>18} {:>18} {:>8.0} ({:>3.0}%)",
                     cell(t_i8),
                     t_f8.map_or("n/a".to_string(), cell),
-                    cell(t_bf)
+                    cell(t_bf),
+                    t_rescale * 1e6,
+                    t_rescale / t_i8 * 100.0
                 );
             }
         }

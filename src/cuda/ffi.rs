@@ -55,6 +55,8 @@ unsafe extern "C" {
     pub fn tusk_cublas_create(device_id: c_int) -> TuskCublasCtx;
     pub fn tusk_cublas_destroy(ctx: TuskCublasCtx);
     pub fn tusk_cublas_fp8_outer_vec_supported(ctx: TuskCublasCtx) -> c_int;
+    /// Benchmarks: route W8A8 GEMMs through cuBLASLt + rescale instead of the fused kernel.
+    pub fn tusk_cublas_set_force_cublaslt(ctx: TuskCublasCtx, force: c_int);
     pub fn tusk_gemm_bf16(
         ctx: TuskCublasCtx,
         x_bf16: *const c_void,
@@ -108,6 +110,32 @@ unsafe extern "C" {
         m: c_int,
         m_pad: c_int,
         k: c_int,
+        stream: CudaStream,
+    ) -> CudaError;
+    /// tusk's fused-epilogue W8A8 GEMM with one specific tile configuration (gemm_w8a8.cu);
+    /// cudaErrorNotSupported if the shape does not fit it. Benchmarks and tests only.
+    pub fn tusk_gemm_w8a8_fused_config(
+        fp8: c_int,
+        config: c_int,
+        x_q: *const c_void,
+        sx: *const f32,
+        w_q: *const c_void,
+        sw: *const f32,
+        y_bf16: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        stream: CudaStream,
+    ) -> CudaError;
+    pub fn tusk_gemm_w8a8_num_configs() -> c_int;
+    /// `out[m, n] = bf16(acc[m, n] * sx[m] * sw[n])`: the INT8 GEMM's separate rescale pass.
+    pub fn tusk_dequant_i32_to_bf16(
+        acc: *const i32,
+        sx: *const f32,
+        sw: *const f32,
+        out_bf16: *mut c_void,
+        m: c_int,
+        n: c_int,
         stream: CudaStream,
     ) -> CudaError;
     /// INT8 per-row quantization after a block-diagonal Hadamard rotation (blocks of 4096 along K;

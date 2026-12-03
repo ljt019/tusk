@@ -12,6 +12,10 @@ extern "C" {
 cudaError_t tusk_dequant_i32_to_bf16(
     const int32_t* acc, const float* sx, const float* sw, void* out_bf16, int M, int N, cudaStream_t stream
 );
+cudaError_t tusk_gemm_w8a8_fused(
+    int sm, int fp8, const void* x_q, const float* sx, const void* w_q, const float* sw, void* y_bf16, int M, int N, int K,
+    cudaStream_t stream
+);
 cudaError_t tusk_dequant_f32_to_bf16(
     const float* acc, const float* sx, const float* sw, void* out_bf16, int M, int N, cudaStream_t stream
 );
@@ -100,6 +104,7 @@ struct TuskCublasCtx {
     size_t pad_sx_elems = 0;
     float* d_one_f32 = nullptr;
     int fp8_outer_vec_ok = 0;
+    int force_cublaslt = 0;  // benchmarks: bypass the fused kernel (also TUSK_GEMM_BACKEND=cublaslt)
     int sm_major = 0;
     int sm_minor = 0;
     std::unordered_map<PlanKey, CachedPlan, PlanKeyHash> plans;
@@ -542,6 +547,10 @@ int tusk_cublas_fp8_outer_vec_supported(const TuskCublasCtx* ctx) {
     return ctx ? ctx->fp8_outer_vec_ok : 0;
 }
 
+void tusk_cublas_set_force_cublaslt(TuskCublasCtx* ctx, int force) {
+    if (ctx) ctx->force_cublaslt = force;
+}
+
 // Row-major BF16 GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (FP32 compute)
 int tusk_gemm_bf16(
     TuskCublasCtx* ctx,
@@ -591,6 +600,27 @@ int tusk_gemm_bf16(
     return (st == CUBLAS_STATUS_SUCCESS) ? 0 : static_cast<int>(st);
 }
 
+// tusk's own W8A8 GEMM (gemm_w8a8.cu) fuses the dequantization into its epilogue; cuBLASLt plus a
+// separate rescale pass stays as the fallback for other shapes, and can be forced with
+// TUSK_GEMM_BACKEND=cublaslt (A/B benchmarks). Returns true when the fused kernel handled the call.
+static bool try_fused_w8a8(TuskCublasCtx* ctx, bool fp8, const void* x, const float* sx, const void* w,
+                           const float* sw, void* y, int M, int N, int K, cudaStream_t stream, int* rc) {
+    static const bool forced_cublaslt = [] {
+        const char* v = std::getenv("TUSK_GEMM_BACKEND");
+        return v && std::strcmp(v, "cublaslt") == 0;
+    }();
+    if (forced_cublaslt || ctx->force_cublaslt) return false;
+    if (fp8 && ctx->sm_major * 10 + ctx->sm_minor < 89) return false;
+    cudaError_t e =
+        tusk_gemm_w8a8_fused(ctx->sm_major * 10 + ctx->sm_minor, fp8 ? 1 : 0, x, sx, w, sw, y, M, N, K, stream);
+    if (e == cudaErrorNotSupported) {
+        cudaGetLastError();  // clear; fall back to cuBLASLt
+        return false;
+    }
+    *rc = (e == cudaSuccess) ? 0 : -6;
+    return true;
+}
+
 // Row-major W8A8 INT8 GEMM with 64 MiB capped M-chunking, cached plans, & zero-copy M_cap fast path
 int tusk_gemm_int8_w8a8(
     TuskCublasCtx* ctx,
@@ -603,6 +633,8 @@ int tusk_gemm_int8_w8a8(
     cudaStream_t stream
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
+    int fused_rc = 0;
+    if (try_fused_w8a8(ctx, false, x_i8, sx, w_i8, sw, y_bf16, M, N, K, stream, &fused_rc)) return fused_rc;
     if (M_cap < M) M_cap = M;
     int max_rows = static_cast<int>(MAX_ACC_SCRATCH_BYTES / (static_cast<size_t>(N) * sizeof(int32_t)));
     max_rows = (max_rows / 16) * 16;
@@ -632,6 +664,8 @@ int tusk_gemm_fp8_w8a8(
     cudaStream_t stream
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
+    int fused_rc = 0;
+    if (try_fused_w8a8(ctx, true, x_fp8, sx, w_fp8, sw, y_bf16, M, N, K, stream, &fused_rc)) return fused_rc;
     if (M_cap < M) M_cap = M;
 
 #if defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
