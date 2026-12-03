@@ -23,7 +23,7 @@ RUN if [ -f Cargo.lock ]; then cargo build --release --locked; else cargo build 
 FROM nvidia/cuda:12.9.0-runtime-ubuntu24.04
 
 RUN apt-get update -qq && apt-get install -y --no-install-recommends \
-    ca-certificates libcublas-12-9 \
+    ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/target/release/tusk /usr/local/bin/tusk
