@@ -1,436 +1,569 @@
 //! tusk's GEMM entry points: cuBLASLt (BF16, and the INT8/FP8 fallbacks) with cached plans and
 //! one shared algorithm per shape for batch invariance, in front of tusk's own fused W8A8 kernel.
-//! Talks to libcublasLt / libcublas directly through the minimal FFI below.
+//!
+//! cuBLAS and cuBLASLt are reached through cudarc's bindings. Their handles, descriptors and
+//! layouts live in small RAII wrappers; device operands arrive as typed views, and raw addresses
+//! appear only where they are handed to a cuBLAS call.
 
-use super::ffi::{self, CudaError, CudaStream, TuskCublasCtx};
-use super::gemm_w8a8::{CUDA_ERROR_NOT_SUPPORTED, tusk_gemm_w8a8_fused};
+use super::{AsDev, AsDevMut, CudaSlice, Dev, DevMut, Stream, bf16, check_len};
+use crate::weights::QuantMode;
+use anyhow::{Context, Result, anyhow, bail};
+use cudarc::cublas::{result as blas_r, sys as blas};
+use cudarc::cublaslt::{result as lt_r, sys as lt};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 use std::sync::OnceLock;
 
+use lt::cublasLtMatmulDescAttributes_t as DescAttr;
+use lt::cublasLtReductionScheme_t as Reduction;
+use lt::cublasStatus_t as Status;
+
+type Algo = lt::cublasLtMatmulAlgo_t;
+
+/// cuBLASLt workspace; algorithms needing more are skipped.
+const WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
+/// Cap on the fp32/int32 accumulator of the cuBLASLt + rescale paths; longer calls are chunked.
+const MAX_ACC_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------------------------
-// cuBLASLt / cuBLAS FFI (values from cublasLt.h, cublas_api.h, library_types.h)
+// RAII wrappers over cuBLAS(Lt) handles
 // ---------------------------------------------------------------------------------------------
 
-type Status = c_int;
-type LtHandle = *mut c_void;
-type MatmulDesc = *mut c_void;
-type MatrixLayout = *mut c_void;
-type MatmulPref = *mut c_void;
-type BlasHandle = *mut c_void;
-
-const STATUS_SUCCESS: Status = 0;
-const STATUS_ARCH_MISMATCH: Status = 8;
-const STATUS_NOT_SUPPORTED: Status = 15;
-
-const OP_N: i32 = 0;
-const OP_T: i32 = 1;
-const GEMM_DEFAULT_TENSOR_OP: c_int = 99;
-const COMPUTE_32F: c_int = 68;
-const COMPUTE_32I: c_int = 72;
-
-const R_32F: c_int = 0;
-const R_8I: c_int = 3;
-const R_32I: c_int = 10;
-const R_16BF: c_int = 14;
-const R_8F_E4M3: c_int = 28;
-
-const DESC_TRANSA: c_int = 3;
-const DESC_TRANSB: c_int = 4;
-const DESC_A_SCALE_POINTER: c_int = 17;
-const DESC_B_SCALE_POINTER: c_int = 18;
-const DESC_FAST_ACCUM: c_int = 25;
-const DESC_A_SCALE_MODE: c_int = 31;
-const DESC_B_SCALE_MODE: c_int = 32;
-const SCALE_SCALAR_32F: i32 = 0;
-const SCALE_OUTER_VEC_32F: i32 = 3;
-
-const PREF_MAX_WORKSPACE_BYTES: c_int = 1;
-const PREF_REDUCTION_SCHEME_MASK: c_int = 3;
-const REDUCTION_SCHEME_NONE: u32 = 0;
-const REDUCTION_SCHEME_INPLACE: u32 = 1;
-const REDUCTION_SCHEME_COMPUTE_TYPE: u32 = 2;
-const REDUCTION_SCHEME_OUTPUT_TYPE: u32 = 4;
-
-const ALGO_CONFIG_ID: c_int = 0;
-const ALGO_CONFIG_TILE_ID: c_int = 1;
-const ALGO_CONFIG_SPLITK_NUM: c_int = 2;
-const ALGO_CONFIG_REDUCTION_SCHEME: c_int = 3;
-
-const CUDA_DEV_ATTR_MAJOR: c_int = 75;
-const CUDA_DEV_ATTR_MINOR: c_int = 76;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct MatmulAlgo {
-    data: [u64; 8],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct HeuristicResult {
-    algo: MatmulAlgo,
-    workspace_size: usize,
-    state: Status,
-    waves_count: f32,
-    reserved: [c_int; 4],
-}
-
-#[link(name = "cublasLt")]
-unsafe extern "C" {
-    fn cublasLtCreate(handle: *mut LtHandle) -> Status;
-    fn cublasLtDestroy(handle: LtHandle) -> Status;
-    fn cublasLtMatmulDescCreate(desc: *mut MatmulDesc, compute: c_int, scale_type: c_int)
-    -> Status;
-    fn cublasLtMatmulDescDestroy(desc: MatmulDesc) -> Status;
-    fn cublasLtMatmulDescSetAttribute(
-        desc: MatmulDesc,
-        attr: c_int,
-        buf: *const c_void,
-        size: usize,
-    ) -> Status;
-    fn cublasLtMatrixLayoutCreate(
-        layout: *mut MatrixLayout,
-        ty: c_int,
-        rows: u64,
-        cols: u64,
-        ld: i64,
-    ) -> Status;
-    fn cublasLtMatrixLayoutDestroy(layout: MatrixLayout) -> Status;
-    fn cublasLtMatmulPreferenceCreate(pref: *mut MatmulPref) -> Status;
-    fn cublasLtMatmulPreferenceDestroy(pref: MatmulPref) -> Status;
-    fn cublasLtMatmulPreferenceSetAttribute(
-        pref: MatmulPref,
-        attr: c_int,
-        buf: *const c_void,
-        size: usize,
-    ) -> Status;
-    fn cublasLtMatmulAlgoGetHeuristic(
-        handle: LtHandle,
-        desc: MatmulDesc,
-        a: MatrixLayout,
-        b: MatrixLayout,
-        c: MatrixLayout,
-        d: MatrixLayout,
-        pref: MatmulPref,
-        requested: c_int,
-        results: *mut HeuristicResult,
-        returned: *mut c_int,
-    ) -> Status;
-    fn cublasLtMatmulAlgoCheck(
-        handle: LtHandle,
-        desc: MatmulDesc,
-        a: MatrixLayout,
-        b: MatrixLayout,
-        c: MatrixLayout,
-        d: MatrixLayout,
-        algo: *const MatmulAlgo,
-        result: *mut HeuristicResult,
-    ) -> Status;
-    fn cublasLtMatmulAlgoConfigGetAttribute(
-        algo: *const MatmulAlgo,
-        attr: c_int,
-        buf: *mut c_void,
-        size: usize,
-        written: *mut usize,
-    ) -> Status;
-    fn cublasLtMatmul(
-        handle: LtHandle,
-        desc: MatmulDesc,
-        alpha: *const c_void,
-        a: *const c_void,
-        a_desc: MatrixLayout,
-        b: *const c_void,
-        b_desc: MatrixLayout,
-        beta: *const c_void,
-        c: *const c_void,
-        c_desc: MatrixLayout,
-        d: *mut c_void,
-        d_desc: MatrixLayout,
-        algo: *const MatmulAlgo,
-        workspace: *mut c_void,
-        workspace_size: usize,
-        stream: CudaStream,
-    ) -> Status;
-}
-
-#[link(name = "cublas")]
-unsafe extern "C" {
-    fn cublasCreate_v2(handle: *mut BlasHandle) -> Status;
-    fn cublasDestroy_v2(handle: BlasHandle) -> Status;
-    fn cublasSetStream_v2(handle: BlasHandle, stream: CudaStream) -> Status;
-    fn cublasGemmEx(
-        handle: BlasHandle,
-        transa: c_int,
-        transb: c_int,
-        m: c_int,
-        n: c_int,
-        k: c_int,
-        alpha: *const c_void,
-        a: *const c_void,
-        a_type: c_int,
-        lda: c_int,
-        b: *const c_void,
-        b_type: c_int,
-        ldb: c_int,
-        beta: *const c_void,
-        c: *mut c_void,
-        c_type: c_int,
-        ldc: c_int,
-        compute: c_int,
-        algo: c_int,
-    ) -> Status;
-}
-
-unsafe extern "C" {
-    fn cudaGetDeviceProperties(prop: *mut c_void, device: c_int) -> CudaError;
-    fn cudaDriverGetVersion(version: *mut c_int) -> CudaError;
-}
-
-/// Sets a matmul-descriptor attribute from a value.
-unsafe fn set_desc<T>(desc: MatmulDesc, attr: c_int, v: &T) -> bool {
-    unsafe {
-        cublasLtMatmulDescSetAttribute(desc, attr, v as *const T as *const c_void, size_of::<T>())
-            == STATUS_SUCCESS
+struct LtHandle(lt::cublasLtHandle_t);
+impl Drop for LtHandle {
+    fn drop(&mut self) {
+        // SAFETY: created by `lt_r::create_handle`, destroyed once.
+        unsafe { lt_r::destroy_handle(self.0).ok() };
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Context, plans and algorithm selection
-// ---------------------------------------------------------------------------------------------
-
-const MAX_ACC_SCRATCH_BYTES: usize = 64 * 1024 * 1024; // 64 MiB hard cap
-
-/// Plan kinds: 1 = INT8, 2 = FP8 outer-vector scaled, 3 = FP8 scalar -> fp32 fallback, 4 = BF16.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct PlanKey {
-    kind: i32,
-    m_eff: i32,
-    n: i32,
-    k: i32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct ShapeKey {
-    kind: i32,
-    n: i32,
-    k: i32,
-}
-
-struct CachedPlan {
-    desc: MatmulDesc,
-    a_desc: MatrixLayout,
-    b_desc: MatrixLayout,
-    c_desc: MatrixLayout,
-    algo: MatmulAlgo,
-    has_algo: bool,
-}
-
-impl CachedPlan {
-    fn new() -> Self {
-        CachedPlan {
-            desc: std::ptr::null_mut(),
-            a_desc: std::ptr::null_mut(),
-            b_desc: std::ptr::null_mut(),
-            c_desc: std::ptr::null_mut(),
-            algo: MatmulAlgo::default(),
-            has_algo: false,
-        }
+struct BlasHandle(blas::cublasHandle_t);
+impl Drop for BlasHandle {
+    fn drop(&mut self) {
+        // SAFETY: created by `blas_r::create_handle`, destroyed once.
+        unsafe { blas_r::destroy_handle(self.0).ok() };
     }
+}
 
-    fn destroy(&mut self) {
+/// A matmul descriptor.
+struct Desc(lt::cublasLtMatmulDesc_t);
+impl Desc {
+    fn new(compute: lt::cublasComputeType_t, scale: lt::cudaDataType) -> Result<Self> {
+        Ok(Self(lt_r::create_matmul_desc(compute, scale)?))
+    }
+    /// Sets an attribute. `T` must be the attribute's documented type (cublasLt.h).
+    fn set<T: Copy>(&self, attr: DescAttr, v: T) -> Result<()> {
+        // SAFETY: the descriptor is live; cuBLASLt copies `size_of::<T>()` bytes out of `v`.
         unsafe {
-            if !self.c_desc.is_null() {
-                cublasLtMatrixLayoutDestroy(self.c_desc);
-            }
-            if !self.b_desc.is_null() {
-                cublasLtMatrixLayoutDestroy(self.b_desc);
-            }
-            if !self.a_desc.is_null() {
-                cublasLtMatrixLayoutDestroy(self.a_desc);
-            }
-            if !self.desc.is_null() {
-                cublasLtMatmulDescDestroy(self.desc);
-            }
+            lt_r::set_matmul_desc_attribute(
+                self.0,
+                attr,
+                &v as *const T as *const c_void,
+                size_of::<T>(),
+            )
         }
-        *self = CachedPlan::new();
+        .map_err(|e| anyhow!("cuBLASLt matmul descriptor attribute {attr:?}: {e}"))
+    }
+    fn transpose_a(&self) -> Result<()> {
+        self.set(
+            DescAttr::CUBLASLT_MATMUL_DESC_TRANSA,
+            blas::cublasOperation_t::CUBLAS_OP_T as i32,
+        )?;
+        self.set(
+            DescAttr::CUBLASLT_MATMUL_DESC_TRANSB,
+            blas::cublasOperation_t::CUBLAS_OP_N as i32,
+        )
+    }
+}
+impl Drop for Desc {
+    fn drop(&mut self) {
+        // SAFETY: created by `lt_r::create_matmul_desc`, destroyed once.
+        unsafe { lt_r::destroy_matmul_desc(self.0).ok() };
     }
 }
 
-/// One cuBLASLt algorithm per FP8/BF16 GEMM shape, shared by every M (see `select_shared_algo`).
-#[derive(Clone, Copy, Default)]
+/// A column-major matrix layout.
+struct Layout(lt::cublasLtMatrixLayout_t);
+impl Layout {
+    fn new(ty: lt::cudaDataType, rows: u64, cols: u64, ld: i64) -> Result<Self> {
+        Ok(Self(lt_r::create_matrix_layout(ty, rows, cols, ld)?))
+    }
+}
+impl Drop for Layout {
+    fn drop(&mut self) {
+        // SAFETY: created by `lt_r::create_matrix_layout`, destroyed once.
+        unsafe { lt_r::destroy_matrix_layout(self.0).ok() };
+    }
+}
+
+struct Pref(lt::cublasLtMatmulPreference_t);
+impl Pref {
+    fn new() -> Result<Self> {
+        let pref = Self(lt_r::create_matmul_pref()?);
+        // Ban in-place split-K (fp32 atomicAdd) for strict cross-restart determinism.
+        let reductions = Reduction::CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE as u32
+            | Reduction::CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE as u32;
+        pref.set(
+            lt::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+            WORKSPACE_BYTES,
+        )?;
+        pref.set(
+            lt::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+            reductions,
+        )?;
+        Ok(pref)
+    }
+    fn set<T: Copy>(&self, attr: lt::cublasLtMatmulPreferenceAttributes_t, v: T) -> Result<()> {
+        // SAFETY: the preference is live; cuBLASLt copies `size_of::<T>()` bytes out of `v`.
+        unsafe {
+            lt_r::set_matmul_pref_attribute(
+                self.0,
+                attr,
+                &v as *const T as *const c_void,
+                size_of::<T>(),
+            )
+        }
+        .map_err(|e| anyhow!("cuBLASLt preference attribute {attr:?}: {e}"))
+    }
+}
+impl Drop for Pref {
+    fn drop(&mut self) {
+        // SAFETY: created by `lt_r::create_matmul_pref`, destroyed once.
+        unsafe { lt_r::destroy_matmul_pref(self.0).ok() };
+    }
+}
+
+/// A configuration attribute of an algorithm, for diagnostics and the reduction-scheme filter.
+fn algo_attr(algo: &Algo, attr: lt::cublasLtMatmulAlgoConfigAttributes_t) -> Option<u32> {
+    let mut v = 0u32;
+    let mut written = 0usize;
+    // SAFETY: `algo` is a valid algorithm struct and `v` has room for the 4-byte attributes
+    // queried here (ids, tile, split-K count, reduction scheme).
+    let st = unsafe {
+        lt::cublasLtMatmulAlgoConfigGetAttribute(
+            algo,
+            attr,
+            &mut v as *mut u32 as *mut c_void,
+            size_of::<u32>(),
+            &mut written,
+        )
+    };
+    (st == Status::CUBLAS_STATUS_SUCCESS).then_some(v)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plans and algorithm selection
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Kind {
+    /// INT8 x INT8 -> INT32, rescaled by tusk's dequant kernel.
+    Int8,
+    /// FP8 with per-row / per-column (outer-vector) scales -> BF16.
+    Fp8OuterVec,
+    /// FP8 with unit scalar scales -> FP32, rescaled by tusk's dequant kernel.
+    Fp8Scalar,
+    /// BF16 x BF16 -> BF16, FP32 accumulation.
+    Bf16,
+}
+
+/// A matmul descriptor and A/B/C layouts for one (kind, M_eff, N, K), with its algorithm.
+/// cuBLAS sees the row-major problem `y[m, n] = x[m, k] . w[n, k]^T` as column-major
+/// `y^T[n, m] = w[k, n]^T . x[k, m]`.
+struct Plan {
+    desc: Desc,
+    a: Layout,
+    b: Layout,
+    c: Layout,
+    algo: Option<Algo>,
+}
+
+impl Plan {
+    fn new(
+        kind: Kind,
+        m_eff: usize,
+        n: usize,
+        k: usize,
+        scale_dummy: u64,
+        one: u64,
+    ) -> Result<Self> {
+        use lt::cublasComputeType_t::{CUBLAS_COMPUTE_32F, CUBLAS_COMPUTE_32I};
+        use lt::cublasLtMatmulMatrixScale_t::{
+            CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F as OUTER_VEC,
+            CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F as SCALAR,
+        };
+        use lt::cudaDataType::{CUDA_R_8F_E4M3, CUDA_R_8I, CUDA_R_16BF, CUDA_R_32F, CUDA_R_32I};
+        let (m, n, k) = (m_eff as u64, n as u64, k as u64);
+        let (compute, scale, ab, c) = match kind {
+            Kind::Int8 => (CUBLAS_COMPUTE_32I, CUDA_R_32I, CUDA_R_8I, CUDA_R_32I),
+            Kind::Fp8OuterVec => (CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_8F_E4M3, CUDA_R_16BF),
+            Kind::Fp8Scalar => (CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_8F_E4M3, CUDA_R_32F),
+            Kind::Bf16 => (CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16BF, CUDA_R_16BF),
+        };
+        let desc = Desc::new(compute, scale)?;
+        desc.transpose_a()?;
+        match kind {
+            Kind::Fp8OuterVec => {
+                desc.set(DescAttr::CUBLASLT_MATMUL_DESC_A_SCALE_MODE, OUTER_VEC)?;
+                desc.set(DescAttr::CUBLASLT_MATMUL_DESC_B_SCALE_MODE, OUTER_VEC)?;
+                // Placeholder (16-byte aligned) scale pointers for the heuristic; the real ones
+                // are set on every call.
+                desc.set(DescAttr::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, scale_dummy)?;
+                desc.set(DescAttr::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, scale_dummy)?;
+            }
+            Kind::Fp8Scalar => {
+                desc.set(DescAttr::CUBLASLT_MATMUL_DESC_A_SCALE_MODE, SCALAR)?;
+                desc.set(DescAttr::CUBLASLT_MATMUL_DESC_B_SCALE_MODE, SCALAR)?;
+                desc.set(DescAttr::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, one)?;
+                desc.set(DescAttr::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, one)?;
+            }
+            Kind::Int8 | Kind::Bf16 => {}
+        }
+        Ok(Plan {
+            desc,
+            a: Layout::new(ab, k, n, k as i64)?,
+            b: Layout::new(ab, k, m, k as i64)?,
+            c: Layout::new(c, n, m, n as i64)?,
+            algo: None,
+        })
+    }
+}
+
+/// One cuBLASLt algorithm per FP8/BF16 shape, shared by every M (see `Inner::shared_algo`).
+#[derive(Clone, Copy)]
 struct SharedAlgo {
-    algo: MatmulAlgo,
-    ok: bool,
+    algo: Option<Algo>,
     fast_accum: bool,
 }
 
-struct Ctx {
+/// Grows an optional scratch buffer to at least `len` elements (contents not preserved).
+fn scratch<'a, T: super::Pod>(
+    buf: &'a mut Option<CudaSlice<T>>,
+    len: usize,
+    stream: &Stream,
+) -> Result<&'a mut CudaSlice<T>> {
+    if buf.as_ref().is_none_or(|b| b.len() < len) {
+        *buf = None;
+        *buf = Some(super::alloc(stream, len)?);
+    }
+    Ok(buf.as_mut().unwrap())
+}
+
+/// Everything a GEMM call mutates: cached plans, shared algorithms and growable scratch.
+#[derive(Default)]
+struct Inner {
+    plans: HashMap<(Kind, usize, usize, usize), Plan>,
+    shared: HashMap<(Kind, usize, usize), SharedAlgo>,
+    acc_i32: Option<CudaSlice<i32>>,
+    acc_f32: Option<CudaSlice<f32>>,
+    pad_x: Option<CudaSlice<u8>>,
+    pad_sx: Option<CudaSlice<f32>>,
+    pad_y: Option<CudaSlice<bf16>>,
+    blas_stream: Option<cudarc::driver::sys::CUstream>,
+}
+
+/// cuBLAS / cuBLASLt state (handles, plan cache, shared algorithms, scratch) for one device.
+pub struct CublasContext {
     lt: LtHandle,
     blas: BlasHandle,
-    pref: MatmulPref,
-    last_blas_stream: CudaStream,
-    workspace: *mut c_void,
-    workspace_bytes: usize,
-    acc_scratch: *mut c_void,
-    acc_bytes: usize,
-    pad_x_scratch: *mut c_void,
-    pad_x_bytes: usize,
-    pad_y_scratch: *mut c_void,
-    pad_y_bytes: usize,
-    pad_sx_scratch: *mut f32,
-    pad_sx_elems: usize,
-    d_one_f32: *mut f32,
-    fp8_outer_vec_ok: bool,
-    /// Benchmarks: bypass the fused kernel (also TUSK_GEMM_BACKEND=cublaslt).
-    force_cublaslt: bool,
+    pref: Pref,
     sm: i32,
-    plans: HashMap<PlanKey, CachedPlan>,
-    shared_algos: HashMap<ShapeKey, SharedAlgo>,
+    workspace: CudaSlice<u8>,
+    /// A device-resident 1.0f, the unit scale of the FP8 scalar path.
+    one: CudaSlice<f32>,
+    inner: RefCell<Inner>,
+    /// Benchmarks: route W8A8 GEMMs through cuBLASLt + rescale instead of the fused kernel.
+    force_cublaslt: Cell<bool>,
+    pub fp8_outer_vec_supported: bool,
 }
 
-unsafe fn ensure_buf(ptr: &mut *mut c_void, cap: &mut usize, needed: usize) -> bool {
-    if needed <= *cap {
-        return true;
-    }
-    unsafe {
-        if !ptr.is_null() && ffi::cudaFree(*ptr) != ffi::CUDA_SUCCESS {
-            return false;
-        }
-        *ptr = std::ptr::null_mut();
-        *cap = 0;
-        if ffi::cudaMalloc(ptr, needed) != ffi::CUDA_SUCCESS {
-            return false;
-        }
-    }
-    *cap = needed;
-    true
+// SAFETY: the handles are used from one thread at a time; the context moves into the GPU worker
+// thread. It is deliberately not Sync (`RefCell`/`Cell` inside).
+unsafe impl Send for CublasContext {}
+
+fn debug_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("TUSK_GEMM_DEBUG").is_ok_and(|v| !v.is_empty() && !v.starts_with('0'))
+    })
 }
 
-impl Ctx {
+fn log_algo(what: &str, kind: Kind, m_eff: usize, n: usize, k: usize, algo: &Algo, fast: bool) {
+    if !debug_enabled() {
+        return;
+    }
+    use lt::cublasLtMatmulAlgoConfigAttributes_t as A;
+    let get = |a| algo_attr(algo, a).map_or(-1, |v| v as i64);
+    eprintln!(
+        "[tusk gemm] {what} kind={kind:?} M_eff={m_eff} N={n} K={k} algo_id={} tile={} splitk={} \
+         reduction={} fast_accum={}",
+        get(A::CUBLASLT_ALGO_CONFIG_ID),
+        get(A::CUBLASLT_ALGO_CONFIG_TILE_ID),
+        get(A::CUBLASLT_ALGO_CONFIG_SPLITK_NUM),
+        get(A::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME),
+        fast as i32
+    );
+}
+
+/// Rows per call on a cuBLASLt + rescale path: the 4-byte accumulator stays under
+/// MAX_ACC_SCRATCH_BYTES.
+fn acc_chunk_rows(n: usize) -> usize {
+    ((MAX_ACC_SCRATCH_BYTES / (n * 4)) / 16 * 16).max(16)
+}
+
+fn cu_stream_lt(stream: &Stream) -> lt::cudaStream_t {
+    stream.cu_stream() as lt::cudaStream_t
+}
+
+impl CublasContext {
+    pub fn new(device_id: i32) -> Result<Self> {
+        let cx = super::context()?;
+        if cx.ordinal() != device_id as usize {
+            bail!(
+                "cuBLAS context requested on device {device_id}, CUDA is on {}",
+                cx.ordinal()
+            );
+        }
+        let (major, minor) = cx.compute_capability()?;
+        // The context's own allocations are made once and synchronized; GEMM calls then use them
+        // on their own streams.
+        let own = super::new_stream()?;
+        let workspace = super::alloc::<u8>(&own, WORKSPACE_BYTES)?;
+        let one = super::upload(&own, &[1.0f32])?;
+        own.synchronize()?;
+        let mut ctx = CublasContext {
+            lt: LtHandle(lt_r::create_handle().context("cublasLtCreate")?),
+            blas: BlasHandle(blas_r::create_handle().context("cublasCreate")?),
+            pref: Pref::new()?,
+            sm: major * 10 + minor,
+            workspace,
+            one,
+            inner: RefCell::new(Inner::default()),
+            force_cublaslt: Cell::new(false),
+            fp8_outer_vec_supported: false,
+        };
+        // Probe whether cuBLASLt supports OUTER_VEC_32F row-wise FP8 scaling on this GPU/driver.
+        ctx.fp8_outer_vec_supported = ctx.sm >= 89
+            && ctx.with_plan(Kind::Fp8OuterVec, 16, 4096, 4096, |p| p.algo.is_some())?;
+        Ok(ctx)
+    }
+
+    /// Benchmarks: route W8A8 GEMMs through cuBLASLt + rescale instead of the fused kernel.
+    pub fn set_force_cublaslt(&self, force: bool) {
+        self.force_cublaslt.set(force);
+    }
+
+    /// Row-major BF16 GEMM `y[m, n] = x[m, k] . w[n, k]^T` (fp32 accumulation), with one shared
+    /// cuBLASLt algorithm per (n, k) so results do not depend on `m`.
+    pub fn gemm_bf16(
+        &self,
+        x: Dev<bf16>,
+        w: Dev<bf16>,
+        y: DevMut<bf16>,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        check_len("BF16 GEMM x", x.len(), m * k)?;
+        check_len("BF16 GEMM w", w.len(), n * k)?;
+        check_len("BF16 GEMM y", y.len(), m * n)?;
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        super::context()?;
+        let ran = self.with_plan(Kind::Bf16, m, n, k, |plan| -> Result<bool> {
+            let Some(algo) = plan.algo else {
+                return Ok(false);
+            };
+            // SAFETY: the views were checked to hold x[m, k], w[n, k] and y[m, n].
+            unsafe { self.matmul(plan, &algo, &1.0f32, w.addr(), x.addr(), y.addr(), stream) }?;
+            Ok(true)
+        })??;
+        if ran {
+            return Ok(());
+        }
+        // No cuBLASLt algorithm for this shape: plain cuBLAS (correct, but not batch-invariant).
+        // SAFETY: as above.
+        unsafe {
+            self.gemm_ex(
+                blas::cudaDataType::CUDA_R_16BF,
+                blas::cudaDataType::CUDA_R_16BF,
+                blas::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                &1.0f32,
+                (m, n, k),
+                w.addr(),
+                x.addr(),
+                y.addr(),
+                stream,
+            )
+        }
+    }
+
+    /// Row-major W8A8 GEMM `y[m, n] = bf16((xq[m, k] . wq[n, k]^T) * sx[m] * sw[n])` for INT8 or
+    /// FP8 operands: tusk's fused kernel, else cuBLASLt. `x`, `sx` and `y` may hold `m_cap >= m`
+    /// rows (zeroed padding cuBLASLt can use instead of copying).
+    pub fn gemm_w8a8(
+        &self,
+        mode: QuantMode,
+        (x, sx): (Dev<u8>, Dev<f32>),
+        (w, sw): (Dev<u8>, Dev<f32>),
+        y: DevMut<bf16>,
+        m: usize,
+        m_cap: usize,
+        n: usize,
+        k: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        let m_cap = m_cap.max(m);
+        check_len("W8A8 GEMM x", x.len(), m_cap * k)?;
+        check_len("W8A8 GEMM sx", sx.len(), m_cap)?;
+        check_len("W8A8 GEMM w", w.len(), n * k)?;
+        check_len("W8A8 GEMM sw", sw.len(), n)?;
+        check_len("W8A8 GEMM y", y.len(), m_cap * n)?;
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let fp8 = match mode {
+            QuantMode::Int8 => false,
+            QuantMode::Fp8 => true,
+            QuantMode::Bf16 => bail!("W8A8 GEMM needs quantized operands"),
+        };
+        super::context()?;
+        let mut y = y;
+        if self.try_fused(fp8, (x, sx), (w, sw), y.reborrow(), (m, n, k), stream)? {
+            return Ok(());
+        }
+        if fp8 && self.fp8_outer_vec_supported {
+            if self.fp8_outer_vec((x, sx), (w, sw), y.reborrow(), (m, m_cap, n, k), stream)? {
+                return Ok(());
+            }
+        }
+        // cuBLASLt into a 4-byte accumulator plus tusk's rescale kernel, in row chunks that keep
+        // the accumulator under its cap.
+        let rows = acc_chunk_rows(n);
+        let mut m0 = 0;
+        while m0 < m {
+            let mc = (m - m0).min(rows);
+            let xc = (x.from(m0 * k), sx.from(m0));
+            let yc = y.reborrow().from(m0 * n);
+            if fp8 {
+                self.fp8_scalar_chunk(xc, (w, sw), yc, (mc, m_cap - m0, n, k), stream)?;
+            } else {
+                self.int8_chunk(xc, (w, sw), yc, (mc, m_cap - m0, n, k), stream)?;
+            }
+            m0 += rows;
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Internals
+    // -----------------------------------------------------------------------------------------
+
+    /// tusk's own W8A8 GEMM, which fuses the rescale into its epilogue. `false` when cuBLASLt
+    /// should run the call: shape not covered, INT8 where cuBLASLt measured faster, FP8 below
+    /// sm_89, or forced (`set_force_cublaslt`, `TUSK_GEMM_BACKEND=cublaslt`).
+    fn try_fused(
+        &self,
+        fp8: bool,
+        (x, sx): (Dev<u8>, Dev<f32>),
+        (w, sw): (Dev<u8>, Dev<f32>),
+        y: DevMut<bf16>,
+        (m, n, k): (usize, usize, usize),
+        stream: &Stream,
+    ) -> Result<bool> {
+        static FORCED: OnceLock<bool> = OnceLock::new();
+        let forced = *FORCED
+            .get_or_init(|| std::env::var("TUSK_GEMM_BACKEND").is_ok_and(|v| v == "cublaslt"));
+        if forced || self.force_cublaslt.get() || (fp8 && self.sm < 89) {
+            return Ok(false);
+        }
+        super::gemm_w8a8::gemm_w8a8_fused(
+            self.sm,
+            fp8,
+            (x.sub(0, m * k), sx.sub(0, m)),
+            (w, sw),
+            y.sub(0, m * n),
+            (m, n, k),
+            stream,
+        )
+    }
+
+    /// Runs `f` on the cached plan for (kind, M_eff, N, K), building it (and choosing its
+    /// algorithm) on first use.
+    fn with_plan<R>(
+        &self,
+        kind: Kind,
+        m_eff: usize,
+        n: usize,
+        k: usize,
+        f: impl FnOnce(&mut Plan) -> R,
+    ) -> Result<R> {
+        let key = (kind, m_eff, n, k);
+        if !self.inner.borrow().plans.contains_key(&key) {
+            let mut plan = self.new_plan(kind, m_eff, n, k)?;
+            plan.algo = match kind {
+                // INT8 accumulates exactly in int32, so any algorithm gives identical results.
+                Kind::Int8 => self.deterministic_heuristic(&plan),
+                _ => self.shared_algo(kind, m_eff, n, k, &plan)?,
+            };
+            self.inner.borrow_mut().plans.insert(key, plan);
+        }
+        let mut inner = self.inner.borrow_mut();
+        Ok(f(inner.plans.get_mut(&key).unwrap()))
+    }
+
+    fn new_plan(&self, kind: Kind, m_eff: usize, n: usize, k: usize) -> Result<Plan> {
+        Plan::new(
+            kind,
+            m_eff,
+            n,
+            k,
+            self.workspace.dev().addr(),
+            self.one.dev().addr(),
+        )
+    }
+
     /// First heuristic candidate that does not use non-deterministic in-place (atomic) split-K.
-    unsafe fn select_deterministic_heuristic(&self, plan: &CachedPlan) -> Option<MatmulAlgo> {
+    fn deterministic_heuristic(&self, plan: &Plan) -> Option<Algo> {
         const MAX_CANDS: usize = 8;
-        let mut cands = [HeuristicResult::default(); MAX_CANDS];
+        // SAFETY: an all-zero heuristic result is a valid (if meaningless) value of this POD
+        // struct; cuBLASLt overwrites the first `returned` entries.
+        let mut cands: [lt::cublasLtMatmulHeuristicResult_t; MAX_CANDS] =
+            unsafe { std::mem::zeroed() };
         let mut returned = 0;
+        // SAFETY: the handle, descriptor, layouts and preference are live, and `cands` has room
+        // for MAX_CANDS results.
         let st = unsafe {
-            cublasLtMatmulAlgoGetHeuristic(
-                self.lt,
-                plan.desc,
-                plan.a_desc,
-                plan.b_desc,
-                plan.c_desc,
-                plan.c_desc,
-                self.pref,
-                MAX_CANDS as c_int,
+            lt::cublasLtMatmulAlgoGetHeuristic(
+                self.lt.0,
+                plan.desc.0,
+                plan.a.0,
+                plan.b.0,
+                plan.c.0,
+                plan.c.0,
+                self.pref.0,
+                MAX_CANDS as i32,
                 cands.as_mut_ptr(),
                 &mut returned,
             )
         };
-        if st != STATUS_SUCCESS || returned <= 0 {
+        if st != Status::CUBLAS_STATUS_SUCCESS {
             return None;
         }
-        for cand in &cands[..returned as usize] {
-            if cand.state != STATUS_SUCCESS {
-                continue;
-            }
-            let mut red = REDUCTION_SCHEME_NONE;
-            let mut sz = 0usize;
-            let cst = unsafe {
-                cublasLtMatmulAlgoConfigGetAttribute(
-                    &cand.algo,
-                    ALGO_CONFIG_REDUCTION_SCHEME,
-                    &mut red as *mut u32 as *mut c_void,
-                    size_of::<u32>(),
-                    &mut sz,
-                )
-            };
-            if cst == STATUS_SUCCESS && red == REDUCTION_SCHEME_INPLACE {
-                continue;
-            }
-            return Some(cand.algo);
-        }
-        None
-    }
-
-    /// Creates the matmul descriptor and A/B/C layouts for one (kind, M_eff, N, K); no algorithm.
-    unsafe fn build_plan_descs(&self, kind: i32, m_eff: i32, n: i32, k: i32) -> Option<CachedPlan> {
-        let mut plan = CachedPlan::new();
-        let ok = unsafe { self.fill_plan_descs(&mut plan, kind, m_eff as u64, n as u64, k as u64) };
-        if ok {
-            Some(plan)
-        } else {
-            plan.destroy();
-            None
-        }
-    }
-
-    unsafe fn fill_plan_descs(
-        &self,
-        plan: &mut CachedPlan,
-        kind: i32,
-        m_eff: u64,
-        n: u64,
-        k: u64,
-    ) -> bool {
-        unsafe {
-            let layouts = |plan: &mut CachedPlan, a: c_int, b: c_int, c: c_int| {
-                cublasLtMatrixLayoutCreate(&mut plan.a_desc, a, k, n, k as i64) == STATUS_SUCCESS
-                    && cublasLtMatrixLayoutCreate(&mut plan.b_desc, b, k, m_eff, k as i64)
-                        == STATUS_SUCCESS
-                    && cublasLtMatrixLayoutCreate(&mut plan.c_desc, c, n, m_eff, n as i64)
-                        == STATUS_SUCCESS
-            };
-            let trans = |desc: MatmulDesc| {
-                set_desc(desc, DESC_TRANSA, &OP_T) && set_desc(desc, DESC_TRANSB, &OP_N)
-            };
-            match kind {
-                1 => {
-                    // INT8: CUDA_R_8I x CUDA_R_8I -> CUDA_R_32I
-                    cublasLtMatmulDescCreate(&mut plan.desc, COMPUTE_32I, R_32I) == STATUS_SUCCESS
-                        && trans(plan.desc)
-                        && layouts(plan, R_8I, R_8I, R_32I)
-                }
-                2 => {
-                    // FP8 outer-vector scaled -> BF16
-                    if cublasLtMatmulDescCreate(&mut plan.desc, COMPUTE_32F, R_32F)
-                        != STATUS_SUCCESS
-                        || !trans(plan.desc)
-                    {
-                        return false;
-                    }
-                    let mode = SCALE_OUTER_VEC_32F;
-                    // Dummy 16B-aligned scale pointers for the heuristic lookup (set per call).
-                    let dummy: *const c_void = self.workspace;
-                    set_desc(plan.desc, DESC_A_SCALE_MODE, &mode)
-                        && set_desc(plan.desc, DESC_B_SCALE_MODE, &mode)
-                        && set_desc(plan.desc, DESC_A_SCALE_POINTER, &dummy)
-                        && set_desc(plan.desc, DESC_B_SCALE_POINTER, &dummy)
-                        && layouts(plan, R_8F_E4M3, R_8F_E4M3, R_16BF)
-                }
-                4 => {
-                    // BF16 x BF16 -> BF16, fp32 accumulation
-                    cublasLtMatmulDescCreate(&mut plan.desc, COMPUTE_32F, R_32F) == STATUS_SUCCESS
-                        && trans(plan.desc)
-                        && layouts(plan, R_16BF, R_16BF, R_16BF)
-                }
-                _ => {
-                    // FP8 scalar-1.0 -> FP32 fallback
-                    if cublasLtMatmulDescCreate(&mut plan.desc, COMPUTE_32F, R_32F)
-                        != STATUS_SUCCESS
-                        || !trans(plan.desc)
-                    {
-                        return false;
-                    }
-                    let mode = SCALE_SCALAR_32F;
-                    set_desc(plan.desc, DESC_A_SCALE_MODE, &mode)
-                        && set_desc(plan.desc, DESC_B_SCALE_MODE, &mode)
-                        && set_desc(plan.desc, DESC_A_SCALE_POINTER, &self.d_one_f32)
-                        && set_desc(plan.desc, DESC_B_SCALE_POINTER, &self.d_one_f32)
-                        && layouts(plan, R_8F_E4M3, R_8F_E4M3, R_32F)
-                }
-            }
-        }
+        let inplace = Reduction::CUBLASLT_REDUCTION_SCHEME_INPLACE as u32;
+        cands[..returned.max(0) as usize]
+            .iter()
+            .filter(|c| c.state == Status::CUBLAS_STATUS_SUCCESS)
+            .find(|c| {
+                algo_attr(
+                    &c.algo,
+                    lt::cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                ) != Some(inplace)
+            })
+            .map(|c| c.algo)
     }
 
     /// Picks the algorithm for an FP8 or BF16 plan. Batch invariance: one cuBLASLt algorithm per
@@ -438,872 +571,350 @@ impl Ctx {
     /// different kernels (tile shape, split-K) for different batch sizes, which changes each
     /// output element's summation order, so a token's result would depend on what else was
     /// batched with it.
-    unsafe fn select_shared_algo(
-        &mut self,
-        kind: i32,
-        m_eff: i32,
-        n: i32,
-        k: i32,
-        plan: &mut CachedPlan,
-    ) -> bool {
-        let skey = ShapeKey { kind, n, k };
-        if !self.shared_algos.contains_key(&skey) {
-            // Largest M a plan of this kind and N is ever built for, so every smaller M is within
-            // what was validated. FP8 outer-vector and BF16 are not chunked: up to a full prefill.
-            let m_ref = if kind == 3 {
-                fp8_scalar_max_rows(n)
-            } else {
-                16384
-            };
-            let mut shared = SharedAlgo::default();
-            if let Some(mut r) = unsafe { self.build_plan_descs(kind, m_ref, n, k) } {
-                let mut algo = unsafe { self.select_deterministic_heuristic(&r) };
+    fn shared_algo(
+        &self,
+        kind: Kind,
+        m_eff: usize,
+        n: usize,
+        k: usize,
+        plan: &Plan,
+    ) -> Result<Option<Algo>> {
+        let skey = (kind, n, k);
+        let cached = self.inner.borrow().shared.get(&skey).copied();
+        let shared = match cached {
+            Some(s) => s,
+            None => {
+                // The largest M a plan of this kind and N is ever built for, so every smaller M is
+                // within what was validated. FP8 outer-vector and BF16 are not chunked.
+                let m_ref = if kind == Kind::Fp8Scalar {
+                    acc_chunk_rows(n)
+                } else {
+                    16384
+                };
+                let r = self.new_plan(kind, m_ref, n, k)?;
+                let mut s = SharedAlgo {
+                    algo: self.deterministic_heuristic(&r),
+                    fast_accum: false,
+                };
                 // Some cuBLASLt/driver versions for sm_89/sm_120 FP8 only offer FAST_ACCUM=1.
-                if algo.is_none()
-                    && (kind == 2 || kind == 3)
-                    && unsafe { set_desc(r.desc, DESC_FAST_ACCUM, &1i8) }
+                if s.algo.is_none()
+                    && matches!(kind, Kind::Fp8OuterVec | Kind::Fp8Scalar)
+                    && r.desc
+                        .set(DescAttr::CUBLASLT_MATMUL_DESC_FAST_ACCUM, 1i8)
+                        .is_ok()
                 {
-                    algo = unsafe { self.select_deterministic_heuristic(&r) };
-                    shared.fast_accum = algo.is_some();
+                    s.algo = self.deterministic_heuristic(&r);
+                    s.fast_accum = s.algo.is_some();
                 }
-                if let Some(a) = algo {
-                    shared.algo = a;
-                    shared.ok = true;
+                if let Some(a) = &s.algo {
+                    log_algo("shared", kind, m_ref, n, k, a, s.fast_accum);
                 }
-                r.destroy();
+                self.inner.borrow_mut().shared.insert(skey, s);
+                s
             }
-            if shared.ok {
-                log_algo("shared", kind, m_ref, n, k, &shared.algo, shared.fast_accum);
-            }
-            self.shared_algos.insert(skey, shared);
+        };
+        let Some(algo) = shared.algo else {
+            return Ok(None);
+        };
+        if shared.fast_accum {
+            plan.desc
+                .set(DescAttr::CUBLASLT_MATMUL_DESC_FAST_ACCUM, 1i8)?;
         }
-        let shared = self.shared_algos[&skey];
-        if !shared.ok {
-            return false;
-        }
-        if shared.fast_accum && !unsafe { set_desc(plan.desc, DESC_FAST_ACCUM, &1i8) } {
-            return false;
-        }
-        let mut check = HeuristicResult::default();
+        // SAFETY: an all-zero heuristic result is a valid value of this POD struct.
+        let mut check: lt::cublasLtMatmulHeuristicResult_t = unsafe { std::mem::zeroed() };
+        // SAFETY: handle, descriptor and layouts are live; `algo` and `check` are valid structs.
         let st = unsafe {
-            cublasLtMatmulAlgoCheck(
-                self.lt,
-                plan.desc,
-                plan.a_desc,
-                plan.b_desc,
-                plan.c_desc,
-                plan.c_desc,
-                &shared.algo,
+            lt::cublasLtMatmulAlgoCheck(
+                self.lt.0,
+                plan.desc.0,
+                plan.a.0,
+                plan.b.0,
+                plan.c.0,
+                plan.c.0,
+                &algo,
                 &mut check,
             )
         };
-        if st == STATUS_SUCCESS && check.workspace_size <= self.workspace_bytes {
-            plan.algo = shared.algo;
-            return true;
+        if st == Status::CUBLAS_STATUS_SUCCESS && check.workspaceSize <= WORKSPACE_BYTES {
+            return Ok(Some(algo));
         }
         // The shared algorithm cannot run this M: fall back to a per-M choice. Correct, but this
         // shape is no longer batch-invariant, so say so.
         eprintln!(
-            "[tusk gemm] warning: shared algorithm (kind {kind}) rejected for M_eff={m_eff} N={n} K={k} \
-             (status {st}); using a per-M algorithm, results for this shape may vary with batch size"
+            "[tusk gemm] warning: shared algorithm ({kind:?}) rejected for M_eff={m_eff} N={n} \
+             K={k} ({st:?}); using a per-M algorithm, results for this shape may vary with batch size"
         );
-        match unsafe { self.select_deterministic_heuristic(plan) } {
-            Some(a) => {
-                plan.algo = a;
-                log_algo("per-M fallback", kind, m_eff, n, k, &a, shared.fast_accum);
-                true
-            }
-            None => false,
+        let per_m = self.deterministic_heuristic(plan);
+        if let Some(a) = &per_m {
+            log_algo("per-M fallback", kind, m_eff, n, k, a, shared.fast_accum);
         }
+        Ok(per_m)
     }
 
-    /// The cached plan for (kind, M_eff, N, K), built on first use; None if descriptors failed.
-    unsafe fn plan(&mut self, kind: i32, m_eff: i32, n: i32, k: i32) -> Option<&mut CachedPlan> {
-        let key = PlanKey { kind, m_eff, n, k };
-        if !self.plans.contains_key(&key) {
-            let mut plan = unsafe { self.build_plan_descs(kind, m_eff, n, k) }?;
-            if kind == 2 || kind == 3 || kind == 4 {
-                plan.has_algo = unsafe { self.select_shared_algo(kind, m_eff, n, k, &mut plan) };
-            } else {
-                // INT8 accumulates exactly in int32, so any algorithm gives identical results.
-                if let Some(a) = unsafe { self.select_deterministic_heuristic(&plan) } {
-                    plan.algo = a;
-                    plan.has_algo = true;
-                }
-            }
-            self.plans.insert(key, plan);
-        }
-        self.plans.get_mut(&key)
-    }
-
-    /// cuBLAS on `stream` (set only when it changes).
-    unsafe fn blas_on(&mut self, stream: CudaStream) -> Status {
-        if self.last_blas_stream != stream {
-            let st = unsafe { cublasSetStream_v2(self.blas, stream) };
-            if st != STATUS_SUCCESS {
-                return st;
-            }
-            self.last_blas_stream = stream;
-        }
-        STATUS_SUCCESS
-    }
-
-    /// Pads `x` to `m_eff` rows (zero-filled) in scratch unless the caller already did
-    /// (`m_cap >= m_eff`); returns the matrix to use, or Err(-1 / -4).
-    unsafe fn padded_x(
-        &mut self,
-        x: *const c_void,
-        m: i32,
-        m_eff: i32,
-        m_cap: i32,
-        k: i32,
-        stream: CudaStream,
-    ) -> Result<*const c_void, c_int> {
-        if m_eff == m || m_cap >= m_eff {
-            return Ok(x);
-        }
-        let (mu, ku) = (m as usize, k as usize);
-        unsafe {
-            if !ensure_buf(
-                &mut self.pad_x_scratch,
-                &mut self.pad_x_bytes,
-                m_eff as usize * ku,
-            ) {
-                return Err(-1);
-            }
-            if ffi::cudaMemcpyAsync(
-                self.pad_x_scratch,
-                x,
-                mu * ku,
-                ffi::CUDA_MEMCPY_DEVICE_TO_DEVICE,
-                stream,
-            ) != ffi::CUDA_SUCCESS
-            {
-                return Err(-4);
-            }
-            if ffi::cudaMemsetAsync(
-                (self.pad_x_scratch as *mut u8).add(mu * ku) as *mut c_void,
-                0,
-                (m_eff - m) as usize * ku,
-                stream,
-            ) != ffi::CUDA_SUCCESS
-            {
-                return Err(-4);
-            }
-        }
-        Ok(self.pad_x_scratch)
-    }
-
-    unsafe fn gemm_int8_chunk(
-        &mut self,
-        x: *const c_void,
-        sx: *const f32,
-        w: *const c_void,
-        sw: *const f32,
-        y: *mut c_void,
-        m: i32,
-        m_cap: i32,
-        n: i32,
-        k: i32,
-        stream: CudaStream,
-    ) -> c_int {
-        let m_eff = (m + 3) & !3;
-        // Zero-copy fast path when the caller pre-padded and zeroed rows [M..M_eff).
-        let x_use = match unsafe { self.padded_x(x, m, m_eff, m_cap, k, stream) } {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let acc_needed = m_eff as usize * n as usize * 4;
-        if !unsafe { ensure_buf(&mut self.acc_scratch, &mut self.acc_bytes, acc_needed) } {
-            return -1;
-        }
-        let (lt, ws, ws_bytes, acc) = (
-            self.lt,
-            self.workspace,
-            self.workspace_bytes,
-            self.acc_scratch,
-        );
-        let alpha = 1i32;
-        let beta = 0i32;
-        let st = match unsafe { self.plan(1, m_eff, n, k) } {
-            Some(plan) if plan.has_algo => unsafe {
-                cublasLtMatmul(
-                    lt,
-                    plan.desc,
-                    &alpha as *const i32 as *const c_void,
-                    w,
-                    plan.a_desc,
-                    x_use,
-                    plan.b_desc,
-                    &beta as *const i32 as *const c_void,
-                    acc,
-                    plan.c_desc,
-                    acc,
-                    plan.c_desc,
-                    &plan.algo,
-                    ws,
-                    ws_bytes,
-                    stream,
-                )
-            },
-            _ => unsafe {
-                let st = self.blas_on(stream);
-                if st != STATUS_SUCCESS {
-                    return st;
-                }
-                cublasGemmEx(
-                    self.blas,
-                    OP_T,
-                    OP_N,
-                    n,
-                    m_eff,
-                    k,
-                    &alpha as *const i32 as *const c_void,
-                    w,
-                    R_8I,
-                    k,
-                    x_use,
-                    R_8I,
-                    k,
-                    &beta as *const i32 as *const c_void,
-                    acc,
-                    R_32I,
-                    n,
-                    COMPUTE_32I,
-                    GEMM_DEFAULT_TENSOR_OP,
-                )
-            },
-        };
-        if st != STATUS_SUCCESS {
-            return st;
-        }
-        let ce = unsafe {
-            super::quant::tusk_dequant_i32_to_bf16(acc as *const i32, sx, sw, y, m, n, stream)
-        };
-        if ce == ffi::CUDA_SUCCESS { 0 } else { -2 }
-    }
-
-    unsafe fn gemm_fp8_scalar_chunk(
-        &mut self,
-        x: *const c_void,
-        sx: *const f32,
-        w: *const c_void,
-        sw: *const f32,
-        y: *mut c_void,
-        m: i32,
-        m_cap: i32,
-        n: i32,
-        k: i32,
-        stream: CudaStream,
-    ) -> c_int {
-        let m_eff = (m + 15) & !15;
-        let x_use = match unsafe { self.padded_x(x, m, m_eff, m_cap, k, stream) } {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let acc_needed = m_eff as usize * n as usize * 4;
-        if !unsafe { ensure_buf(&mut self.acc_scratch, &mut self.acc_bytes, acc_needed) } {
-            return -1;
-        }
-        let (lt, ws, ws_bytes, acc) = (
-            self.lt,
-            self.workspace,
-            self.workspace_bytes,
-            self.acc_scratch,
-        );
-        let Some(plan) = (unsafe { self.plan(3, m_eff, n, k) }) else {
-            return -3;
-        };
-        if !plan.has_algo {
-            return -3;
-        }
-        let alpha = 1.0f32;
-        let beta = 0.0f32;
-        let st = unsafe {
-            cublasLtMatmul(
-                lt,
-                plan.desc,
-                &alpha as *const f32 as *const c_void,
-                w,
-                plan.a_desc,
-                x_use,
-                plan.b_desc,
-                &beta as *const f32 as *const c_void,
-                acc,
-                plan.c_desc,
-                acc,
-                plan.c_desc,
-                &plan.algo,
-                ws,
-                ws_bytes,
-                stream,
-            )
-        };
-        if st != STATUS_SUCCESS {
-            return st;
-        }
-        // The scalar fallback consumes the original `sx` directly.
-        let ce = unsafe {
-            super::quant::tusk_dequant_f32_to_bf16(acc as *const f32, sx, sw, y, m, n, stream)
-        };
-        if ce == ffi::CUDA_SUCCESS { 0 } else { -2 }
-    }
-
-    /// tusk's own W8A8 GEMM fuses the dequantization into its epilogue; cuBLASLt plus a separate
-    /// rescale pass stays as the fallback for other shapes, and can be forced with
-    /// TUSK_GEMM_BACKEND=cublaslt (A/B benchmarks). Some(rc) when the fused kernel handled the call.
-    unsafe fn try_fused_w8a8(
+    /// `d = alpha * (a^T . b)` for a plan (beta = 0, D in place of C).
+    ///
+    /// # Safety
+    /// `a`, `b` and `d` must be device addresses of matrices matching the plan's layouts, and
+    /// `alpha` the plan's scale type.
+    unsafe fn matmul<T>(
         &self,
-        fp8: bool,
-        x: *const c_void,
-        sx: *const f32,
-        w: *const c_void,
-        sw: *const f32,
-        y: *mut c_void,
-        m: i32,
-        n: i32,
-        k: i32,
-        stream: CudaStream,
-    ) -> Option<c_int> {
-        static FORCED_CUBLASLT: OnceLock<bool> = OnceLock::new();
-        let forced = *FORCED_CUBLASLT
-            .get_or_init(|| std::env::var("TUSK_GEMM_BACKEND").is_ok_and(|v| v == "cublaslt"));
-        if forced || self.force_cublaslt || (fp8 && self.sm < 89) {
-            return None;
-        }
-        let e = unsafe {
-            tusk_gemm_w8a8_fused(self.sm, fp8 as c_int, x, sx, w, sw, y, m, n, k, stream)
-        };
-        if e == CUDA_ERROR_NOT_SUPPORTED {
-            unsafe { ffi::cudaGetLastError() }; // clear; fall back to cuBLASLt
-            return None;
-        }
-        Some(if e == ffi::CUDA_SUCCESS { 0 } else { -6 })
-    }
-}
-
-fn gemm_debug() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("TUSK_GEMM_DEBUG").is_ok_and(|v| !v.is_empty() && !v.starts_with('0'))
-    })
-}
-
-fn log_algo(
-    what: &str,
-    kind: i32,
-    m_eff: i32,
-    n: i32,
-    k: i32,
-    algo: &MatmulAlgo,
-    fast_accum: bool,
-) {
-    if !gemm_debug() {
-        return;
-    }
-    let get = |attr: c_int| -> i64 {
-        let mut v = 0i32;
-        let mut sz = 0usize;
+        plan: &Plan,
+        algo: &Algo,
+        alpha: &T,
+        a: u64,
+        b: u64,
+        d: u64,
+        stream: &Stream,
+    ) -> Result<(), lt_r::CublasError> {
+        let beta = [0u8; 8]; // zero of any 4-byte scale type
+        let ws = self.workspace.dev();
+        // SAFETY: per the caller's contract; the workspace holds WORKSPACE_BYTES, the size the
+        // preference promised the algorithm.
         unsafe {
-            cublasLtMatmulAlgoConfigGetAttribute(
+            lt_r::matmul(
+                self.lt.0,
+                plan.desc.0,
+                alpha as *const T as *const c_void,
+                beta.as_ptr() as *const c_void,
+                a as *const c_void,
+                plan.a.0,
+                b as *const c_void,
+                plan.b.0,
+                d as *const c_void,
+                plan.c.0,
+                d as *mut c_void,
+                plan.c.0,
                 algo,
-                attr,
-                &mut v as *mut i32 as *mut c_void,
-                4,
-                &mut sz,
+                ws.addr() as *mut c_void,
+                WORKSPACE_BYTES,
+                cu_stream_lt(stream),
             )
-        };
-        v as i64
-    };
-    let (id, tile, splitk) = (
-        get(ALGO_CONFIG_ID),
-        get(ALGO_CONFIG_TILE_ID),
-        get(ALGO_CONFIG_SPLITK_NUM),
-    );
-    let red = get(ALGO_CONFIG_REDUCTION_SCHEME) as u32;
-    eprintln!(
-        "[tusk gemm] {what} kind={kind} M_eff={m_eff} N={n} K={k} algo_id={id} tile={tile} splitk={splitk} \
-         reduction={red} fast_accum={}",
-        fast_accum as i32
-    );
-}
-
-/// Rows per call on the FP8 scalar->fp32 path: its fp32 accumulator is capped at
-/// MAX_ACC_SCRATCH_BYTES.
-fn fp8_scalar_max_rows(n: i32) -> i32 {
-    let max_rows = (MAX_ACC_SCRATCH_BYTES / (n as usize * 4)) as i32;
-    ((max_rows / 16) * 16).max(16)
-}
-
-unsafe fn ctx<'a>(raw: TuskCublasCtx) -> &'a mut Ctx {
-    unsafe { &mut *(raw as *mut Ctx) }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Entry points (same names and signatures as the old C API)
-// ---------------------------------------------------------------------------------------------
-
-pub unsafe fn tusk_cublas_create(device_id: c_int) -> TuskCublasCtx {
-    unsafe {
-        if ffi::cudaSetDevice(device_id) != ffi::CUDA_SUCCESS {
-            return std::ptr::null_mut();
         }
-        let (mut major, mut minor) = (0, 0);
-        if ffi::cudaDeviceGetAttribute(&mut major, CUDA_DEV_ATTR_MAJOR, device_id)
-            != ffi::CUDA_SUCCESS
-            || ffi::cudaDeviceGetAttribute(&mut minor, CUDA_DEV_ATTR_MINOR, device_id)
-                != ffi::CUDA_SUCCESS
+    }
+
+    /// Plain cuBLAS `cublasGemmEx` (row-major y = x . w^T), the fallback when cuBLASLt offers no
+    /// algorithm.
+    ///
+    /// # Safety
+    /// `w`, `x` and `y` must be device addresses of `[n, k]`, `[m, k]` and `[m, n]` matrices of
+    /// the given types, and `alpha` the compute type's scale type.
+    unsafe fn gemm_ex<T>(
+        &self,
+        ab: blas::cudaDataType,
+        c: blas::cudaDataType,
+        compute: blas::cublasComputeType_t,
+        alpha: &T,
+        (m, n, k): (usize, usize, usize),
+        w: u64,
+        x: u64,
+        y: u64,
+        stream: &Stream,
+    ) -> Result<()> {
+        let cu = stream.cu_stream();
         {
-            return std::ptr::null_mut();
-        }
-        let mut c = Box::new(Ctx {
-            lt: std::ptr::null_mut(),
-            blas: std::ptr::null_mut(),
-            pref: std::ptr::null_mut(),
-            last_blas_stream: std::ptr::null_mut(),
-            workspace: std::ptr::null_mut(),
-            workspace_bytes: 32 * 1024 * 1024,
-            acc_scratch: std::ptr::null_mut(),
-            acc_bytes: 0,
-            pad_x_scratch: std::ptr::null_mut(),
-            pad_x_bytes: 0,
-            pad_y_scratch: std::ptr::null_mut(),
-            pad_y_bytes: 0,
-            pad_sx_scratch: std::ptr::null_mut(),
-            pad_sx_elems: 0,
-            d_one_f32: std::ptr::null_mut(),
-            fp8_outer_vec_ok: false,
-            force_cublaslt: false,
-            sm: major * 10 + minor,
-            plans: HashMap::new(),
-            shared_algos: HashMap::new(),
-        });
-        // Ban in-place split-K (fp32 atomicAdd) for strict cross-restart determinism.
-        let red_mask = REDUCTION_SCHEME_COMPUTE_TYPE | REDUCTION_SCHEME_OUTPUT_TYPE;
-        let one = 1.0f32;
-        let ok = cublasLtCreate(&mut c.lt) == STATUS_SUCCESS
-            && cublasCreate_v2(&mut c.blas) == STATUS_SUCCESS
-            && cublasLtMatmulPreferenceCreate(&mut c.pref) == STATUS_SUCCESS
-            && cublasLtMatmulPreferenceSetAttribute(
-                c.pref,
-                PREF_MAX_WORKSPACE_BYTES,
-                &c.workspace_bytes as *const usize as *const c_void,
-                size_of::<usize>(),
-            ) == STATUS_SUCCESS
-            && cublasLtMatmulPreferenceSetAttribute(
-                c.pref,
-                PREF_REDUCTION_SCHEME_MASK,
-                &red_mask as *const u32 as *const c_void,
-                size_of::<u32>(),
-            ) == STATUS_SUCCESS
-            && ffi::cudaMalloc(&mut c.workspace, c.workspace_bytes) == ffi::CUDA_SUCCESS
-            && ffi::cudaMalloc(&mut c.d_one_f32 as *mut *mut f32 as *mut *mut c_void, 4)
-                == ffi::CUDA_SUCCESS
-            && ffi::cudaMemcpy(
-                c.d_one_f32 as *mut c_void,
-                &one as *const f32 as *const c_void,
-                4,
-                ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
-            ) == ffi::CUDA_SUCCESS;
-        let raw = Box::into_raw(c) as TuskCublasCtx;
-        if !ok {
-            tusk_cublas_destroy(raw);
-            return std::ptr::null_mut();
-        }
-        // Probe whether cuBLASLt supports OUTER_VEC_32F row-wise FP8 scaling on this GPU/driver.
-        let c = ctx(raw);
-        c.fp8_outer_vec_ok = c.sm >= 89 && c.plan(2, 16, 4096, 4096).is_some_and(|p| p.has_algo);
-        raw
-    }
-}
-
-pub unsafe fn tusk_cublas_destroy(raw: TuskCublasCtx) {
-    if raw.is_null() {
-        return;
-    }
-    let mut c = unsafe { Box::from_raw(raw as *mut Ctx) };
-    for plan in c.plans.values_mut() {
-        plan.destroy();
-    }
-    unsafe {
-        for p in [
-            c.d_one_f32 as *mut c_void,
-            c.pad_sx_scratch as *mut c_void,
-            c.pad_y_scratch,
-            c.pad_x_scratch,
-            c.acc_scratch,
-            c.workspace,
-        ] {
-            if !p.is_null() {
-                ffi::cudaFree(p);
+            let mut inner = self.inner.borrow_mut();
+            if inner.blas_stream != Some(cu) {
+                // SAFETY: the handle is live and `cu` a valid stream.
+                unsafe { blas_r::set_stream(self.blas.0, cu as blas::cudaStream_t) }?;
+                inner.blas_stream = Some(cu);
             }
         }
-        if !c.pref.is_null() {
-            cublasLtMatmulPreferenceDestroy(c.pref);
-        }
-        if !c.blas.is_null() {
-            cublasDestroy_v2(c.blas);
-        }
-        if !c.lt.is_null() {
-            cublasLtDestroy(c.lt);
-        }
-    }
-}
-
-pub unsafe fn tusk_cublas_fp8_outer_vec_supported(raw: TuskCublasCtx) -> c_int {
-    if raw.is_null() {
-        0
-    } else {
-        unsafe { ctx(raw).fp8_outer_vec_ok as c_int }
-    }
-}
-
-/// Benchmarks: route W8A8 GEMMs through cuBLASLt + rescale instead of the fused kernel.
-pub unsafe fn tusk_cublas_set_force_cublaslt(raw: TuskCublasCtx, force: c_int) {
-    if !raw.is_null() {
-        unsafe { ctx(raw).force_cublaslt = force != 0 };
-    }
-}
-
-/// Identity of a device for keying per-device tuning: name (NUL-terminated, truncated to `len`)
-/// and the driver's CUDA version (e.g. 12090).
-pub unsafe fn tusk_device_identity(
-    device: c_int,
-    name: *mut c_char,
-    len: c_int,
-    driver_version: *mut c_int,
-) -> CudaError {
-    // cudaDeviceProp starts with `char name[256]`; its total size varies by CUDA version, so
-    // give the runtime a buffer far larger than any version's struct.
-    #[repr(C, align(16))]
-    struct Props([u8; 8192]);
-    let mut props = Box::new(Props([0; 8192]));
-    unsafe {
-        let e = cudaGetDeviceProperties(props.0.as_mut_ptr() as *mut c_void, device);
-        if e != ffi::CUDA_SUCCESS {
-            return e;
-        }
-        if len > 0 {
-            let src = &props.0[..256];
-            let n = src
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(256)
-                .min(len as usize - 1);
-            std::ptr::copy_nonoverlapping(src.as_ptr() as *const c_char, name, n);
-            *name.add(n) = 0;
-        }
-        cudaDriverGetVersion(driver_version)
-    }
-}
-
-/// Row-major BF16 GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (FP32 compute).
-pub unsafe fn tusk_gemm_bf16(
-    raw: TuskCublasCtx,
-    x_bf16: *const c_void,
-    w_bf16: *const c_void,
-    y_bf16: *mut c_void,
-    m: c_int,
-    n: c_int,
-    k: c_int,
-    stream: CudaStream,
-) -> c_int {
-    if m <= 0 || n <= 0 || k <= 0 {
-        return 0;
-    }
-    let c = unsafe { ctx(raw) };
-    let alpha = 1.0f32;
-    let beta = 0.0f32;
-    let (lt, ws, ws_bytes) = (c.lt, c.workspace, c.workspace_bytes);
-    // cuBLASLt with one shared algorithm per (N, K), so results do not depend on M.
-    if let Some(plan) = unsafe { c.plan(4, m, n, k) }
-        && plan.has_algo
-    {
-        return unsafe {
-            cublasLtMatmul(
-                lt,
-                plan.desc,
-                &alpha as *const f32 as *const c_void,
-                w_bf16,
-                plan.a_desc,
-                x_bf16,
-                plan.b_desc,
-                &beta as *const f32 as *const c_void,
-                y_bf16,
-                plan.c_desc,
-                y_bf16,
-                plan.c_desc,
-                &plan.algo,
-                ws,
-                ws_bytes,
-                stream,
-            )
-        };
-    }
-    // No cuBLASLt algorithm for this shape: plain cuBLAS (correct, but not batch-invariant).
-    unsafe {
-        let st = c.blas_on(stream);
-        if st != STATUS_SUCCESS {
-            return st;
-        }
-        cublasGemmEx(
-            c.blas,
-            OP_T,
-            OP_N,
-            n,
-            m,
-            k,
-            &alpha as *const f32 as *const c_void,
-            w_bf16,
-            R_16BF,
-            k,
-            x_bf16,
-            R_16BF,
-            k,
-            &beta as *const f32 as *const c_void,
-            y_bf16,
-            R_16BF,
-            n,
-            COMPUTE_32F,
-            GEMM_DEFAULT_TENSOR_OP,
-        )
-    }
-}
-
-/// Row-major W8A8 INT8 GEMM: fused kernel, else cuBLASLt in 64 MiB-capped M chunks + rescale.
-pub unsafe fn tusk_gemm_int8_w8a8(
-    raw: TuskCublasCtx,
-    x_i8: *const c_void,
-    sx: *const f32,
-    w_i8: *const c_void,
-    sw: *const f32,
-    y_bf16: *mut c_void,
-    m: c_int,
-    m_cap: c_int,
-    n: c_int,
-    k: c_int,
-    stream: CudaStream,
-) -> c_int {
-    if m <= 0 || n <= 0 || k <= 0 {
-        return 0;
-    }
-    let c = unsafe { ctx(raw) };
-    if let Some(rc) =
-        unsafe { c.try_fused_w8a8(false, x_i8, sx, w_i8, sw, y_bf16, m, n, k, stream) }
-    {
-        return rc;
-    }
-    let m_cap = m_cap.max(m);
-    let max_rows = (((MAX_ACC_SCRATCH_BYTES / (n as usize * 4)) as i32 / 16) * 16).max(16);
-    let mut m0 = 0;
-    while m0 < m {
-        let mc = (m - m0).min(max_rows);
-        let rc = unsafe {
-            c.gemm_int8_chunk(
-                (x_i8 as *const u8).add(m0 as usize * k as usize) as *const c_void,
-                sx.add(m0 as usize),
-                w_i8,
-                sw,
-                (y_bf16 as *mut u16).add(m0 as usize * n as usize) as *mut c_void,
-                mc,
-                m_cap - m0,
-                n,
-                k,
-                stream,
-            )
-        };
-        if rc != 0 {
-            return rc;
-        }
-        m0 += max_rows;
-    }
-    0
-}
-
-/// Row-major W8A8 FP8 GEMM: fused kernel, else cuBLASLt outer-vector scaling, else the scalar
-/// fp32 path in 64 MiB-capped chunks + rescale.
-pub unsafe fn tusk_gemm_fp8_w8a8(
-    raw: TuskCublasCtx,
-    x_fp8: *const c_void,
-    sx: *const f32,
-    w_fp8: *const c_void,
-    sw: *const f32,
-    y_bf16: *mut c_void,
-    m: c_int,
-    m_cap: c_int,
-    n: c_int,
-    k: c_int,
-    stream: CudaStream,
-) -> c_int {
-    if m <= 0 || n <= 0 || k <= 0 {
-        return 0;
-    }
-    let c = unsafe { ctx(raw) };
-    if let Some(rc) =
-        unsafe { c.try_fused_w8a8(true, x_fp8, sx, w_fp8, sw, y_bf16, m, n, k, stream) }
-    {
-        return rc;
-    }
-    let m_cap = m_cap.max(m);
-
-    if c.fp8_outer_vec_ok {
-        let rc = unsafe { fp8_outer_vec(c, x_fp8, sx, w_fp8, sw, y_bf16, m, m_cap, n, k, stream) };
-        if let Some(rc) = rc {
-            return rc;
-        }
-    }
-
-    // Scalar-1.0 -> FP32 fallback (always within the 64 MiB accumulator cap).
-    let max_rows = fp8_scalar_max_rows(n);
-    let mut m0 = 0;
-    while m0 < m {
-        let mc = (m - m0).min(max_rows);
-        let rc = unsafe {
-            c.gemm_fp8_scalar_chunk(
-                (x_fp8 as *const u8).add(m0 as usize * k as usize) as *const c_void,
-                sx.add(m0 as usize),
-                w_fp8,
-                sw,
-                (y_bf16 as *mut u16).add(m0 as usize * n as usize) as *mut c_void,
-                mc,
-                m_cap - m0,
-                n,
-                k,
-                stream,
-            )
-        };
-        if rc != 0 {
-            return rc;
-        }
-        m0 += max_rows;
-    }
-    0
-}
-
-/// The cuBLASLt outer-vector-scaled FP8 path. None when this shape should use the scalar path.
-unsafe fn fp8_outer_vec(
-    c: &mut Ctx,
-    x_fp8: *const c_void,
-    sx: *const f32,
-    w_fp8: *const c_void,
-    sw: *const f32,
-    y_bf16: *mut c_void,
-    m: c_int,
-    m_cap: c_int,
-    n: c_int,
-    k: c_int,
-    stream: CudaStream,
-) -> Option<c_int> {
-    let m_eff = (m + 15) & !15;
-    match unsafe { c.plan(2, m_eff, n, k) } {
-        Some(p) if p.has_algo => {}
-        _ => return None,
-    }
-    let mut x_use = x_fp8;
-    let mut sx_use = sx;
-    let mut y_use = y_bf16;
-    let need_copyback = m_eff != m && m_cap < m_eff;
-    if need_copyback {
-        x_use = match unsafe { c.padded_x(x_fp8, m, m_eff, m_cap, k, stream) } {
-            Ok(p) => p,
-            Err(e) => return Some(e),
-        };
+        let beta = [0u8; 8];
+        // SAFETY: per the caller's contract.
         unsafe {
-            if m_eff as usize > c.pad_sx_elems {
-                if !c.pad_sx_scratch.is_null()
-                    && ffi::cudaFree(c.pad_sx_scratch as *mut c_void) != ffi::CUDA_SUCCESS
-                {
-                    return Some(-1);
-                }
-                c.pad_sx_scratch = std::ptr::null_mut();
-                c.pad_sx_elems = 0;
-                if ffi::cudaMalloc(
-                    &mut c.pad_sx_scratch as *mut *mut f32 as *mut *mut c_void,
-                    m_eff as usize * 4,
-                ) != ffi::CUDA_SUCCESS
-                {
-                    return Some(-1);
-                }
-                c.pad_sx_elems = m_eff as usize;
-            }
-            if ffi::cudaMemcpyAsync(
-                c.pad_sx_scratch as *mut c_void,
-                sx as *const c_void,
-                m as usize * 4,
-                ffi::CUDA_MEMCPY_DEVICE_TO_DEVICE,
-                stream,
-            ) != ffi::CUDA_SUCCESS
-            {
-                return Some(-4);
-            }
-            if ffi::cudaMemsetAsync(
-                c.pad_sx_scratch.add(m as usize) as *mut c_void,
-                0,
-                (m_eff - m) as usize * 4,
-                stream,
-            ) != ffi::CUDA_SUCCESS
-            {
-                return Some(-4);
-            }
-            sx_use = c.pad_sx_scratch;
-            let need_y = m_eff as usize * n as usize * 2;
-            if !ensure_buf(&mut c.pad_y_scratch, &mut c.pad_y_bytes, need_y) {
-                return Some(-1);
-            }
-            y_use = c.pad_y_scratch;
+            blas_r::gemm_ex(
+                self.blas.0,
+                blas::cublasOperation_t::CUBLAS_OP_T,
+                blas::cublasOperation_t::CUBLAS_OP_N,
+                n as i32,
+                m as i32,
+                k as i32,
+                alpha as *const T as *const c_void,
+                w as *const c_void,
+                ab,
+                k as i32,
+                x as *const c_void,
+                ab,
+                k as i32,
+                beta.as_ptr() as *const c_void,
+                y as *mut c_void,
+                c,
+                n as i32,
+                compute,
+                blas::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            )
         }
+        .map_err(|e| anyhow!("cublasGemmEx: {e}"))
     }
-    let (lt, ws, ws_bytes) = (c.lt, c.workspace, c.workspace_bytes);
-    let plan = unsafe { c.plan(2, m_eff, n, k) }.expect("plan cached above");
-    unsafe {
-        if !set_desc(plan.desc, DESC_A_SCALE_POINTER, &sw)
-            || !set_desc(plan.desc, DESC_B_SCALE_POINTER, &sx_use)
-        {
-            return Some(-5);
+
+    /// `x` with at least `m_eff` rows: as given when the caller already padded (`m_cap >= m_eff`)
+    /// or no padding is needed, else copied into zero-padded scratch.
+    fn padded_x<'a>(
+        &self,
+        inner: &'a mut Inner,
+        x: Dev<'a, u8>,
+        (m, m_eff, m_cap, k): (usize, usize, usize, usize),
+        stream: &Stream,
+    ) -> Result<Dev<'a, u8>> {
+        if m_eff == m || m_cap >= m_eff {
+            return Ok(x.sub(0, m_eff * k));
         }
+        let pad = scratch(&mut inner.pad_x, m_eff * k, stream)?;
+        let mut pv = pad.dev_mut();
+        super::copy(stream, x.sub(0, m * k), &mut pv.reborrow().sub(0, m * k))?;
+        super::zero(stream, &mut pv.reborrow().sub(m * k, (m_eff - m) * k))?;
+        Ok(pad.dev().sub(0, m_eff * k))
     }
-    let alpha = 1.0f32;
-    let beta = 0.0f32;
-    let st = unsafe {
-        cublasLtMatmul(
-            lt,
-            plan.desc,
-            &alpha as *const f32 as *const c_void,
-            w_fp8,
-            plan.a_desc,
-            x_use,
-            plan.b_desc,
-            &beta as *const f32 as *const c_void,
-            y_use,
-            plan.c_desc,
-            y_use,
-            plan.c_desc,
-            &plan.algo,
-            ws,
-            ws_bytes,
-            stream,
-        )
-    };
-    if st == STATUS_SUCCESS {
-        if need_copyback
-            && unsafe {
-                ffi::cudaMemcpyAsync(
-                    y_bf16,
-                    y_use,
-                    m as usize * n as usize * 2,
-                    ffi::CUDA_MEMCPY_DEVICE_TO_DEVICE,
+
+    fn int8_chunk(
+        &self,
+        (x, sx): (Dev<u8>, Dev<f32>),
+        (w, sw): (Dev<u8>, Dev<f32>),
+        y: DevMut<bf16>,
+        (m, m_cap, n, k): (usize, usize, usize, usize),
+        stream: &Stream,
+    ) -> Result<()> {
+        let m_eff = (m + 3) & !3;
+        let algo = self.with_plan(Kind::Int8, m_eff, n, k, |p| p.algo)?;
+        let (x_use, acc_addr) = {
+            let mut inner = self.inner.borrow_mut();
+            let inner = &mut *inner;
+            let x_use = self
+                .padded_x(inner, x, (m, m_eff, m_cap, k), stream)?
+                .addr();
+            (
+                x_use,
+                scratch(&mut inner.acc_i32, m_eff * n, stream)?
+                    .dev_mut()
+                    .addr(),
+            )
+        };
+        match algo {
+            Some(algo) => self.with_plan(Kind::Int8, m_eff, n, k, |plan| {
+                // SAFETY: x_use holds [m_eff, k] int8, w [n, k], acc [m_eff, n] int32.
+                unsafe { self.matmul(plan, &algo, &1i32, w.addr(), x_use, acc_addr, stream) }
+            })??,
+            // SAFETY: as above.
+            None => unsafe {
+                self.gemm_ex(
+                    blas::cudaDataType::CUDA_R_8I,
+                    blas::cudaDataType::CUDA_R_32I,
+                    blas::cublasComputeType_t::CUBLAS_COMPUTE_32I,
+                    &1i32,
+                    (m_eff, n, k),
+                    w.addr(),
+                    x_use,
+                    acc_addr,
                     stream,
                 )
-            } != ffi::CUDA_SUCCESS
-        {
-            return Some(-4);
+            }?,
         }
-        return Some(0);
+        let inner = self.inner.borrow();
+        let acc = inner.acc_i32.as_ref().unwrap().dev().sub(0, m * n);
+        super::quant::dequant_i32_to_bf16(acc, sx.sub(0, m), sw, y.sub(0, m * n), m, n, stream)
     }
-    if st == STATUS_NOT_SUPPORTED || st == STATUS_ARCH_MISMATCH {
-        // Gracefully demote this shape to the scalar-1.0 -> FP32 + dequant fallback.
-        plan.has_algo = false;
-        return None;
+
+    fn fp8_scalar_chunk(
+        &self,
+        (x, sx): (Dev<u8>, Dev<f32>),
+        (w, sw): (Dev<u8>, Dev<f32>),
+        y: DevMut<bf16>,
+        (m, m_cap, n, k): (usize, usize, usize, usize),
+        stream: &Stream,
+    ) -> Result<()> {
+        let m_eff = (m + 15) & !15;
+        let algo = self
+            .with_plan(Kind::Fp8Scalar, m_eff, n, k, |p| p.algo)?
+            .ok_or_else(|| {
+                anyhow!("FP8 GEMM: no cuBLASLt algorithm for M_eff={m_eff} N={n} K={k}")
+            })?;
+        let (x_use, acc_addr) = {
+            let mut inner = self.inner.borrow_mut();
+            let inner = &mut *inner;
+            let x_use = self
+                .padded_x(inner, x, (m, m_eff, m_cap, k), stream)?
+                .addr();
+            (
+                x_use,
+                scratch(&mut inner.acc_f32, m_eff * n, stream)?
+                    .dev_mut()
+                    .addr(),
+            )
+        };
+        self.with_plan(Kind::Fp8Scalar, m_eff, n, k, |plan| {
+            // SAFETY: x_use holds [m_eff, k] e4m3, w [n, k], acc [m_eff, n] f32.
+            unsafe { self.matmul(plan, &algo, &1.0f32, w.addr(), x_use, acc_addr, stream) }
+        })??;
+        let inner = self.inner.borrow();
+        let acc = inner.acc_f32.as_ref().unwrap().dev().sub(0, m * n);
+        // The scalar path consumes the original per-row scales directly.
+        super::quant::dequant_f32_to_bf16(acc, sx.sub(0, m), sw, y.sub(0, m * n), m, n, stream)
     }
-    Some(st)
+
+    /// The cuBLASLt outer-vector-scaled FP8 path. `false` when this shape should use the scalar
+    /// path instead.
+    fn fp8_outer_vec(
+        &self,
+        (x, sx): (Dev<u8>, Dev<f32>),
+        (w, sw): (Dev<u8>, Dev<f32>),
+        y: DevMut<bf16>,
+        (m, m_cap, n, k): (usize, usize, usize, usize),
+        stream: &Stream,
+    ) -> Result<bool> {
+        let m_eff = (m + 15) & !15;
+        let Some(algo) = self.with_plan(Kind::Fp8OuterVec, m_eff, n, k, |p| p.algo)? else {
+            return Ok(false);
+        };
+        // Without caller padding, run on zero-padded copies of x and sx into a padded y.
+        let copyback = m_eff != m && m_cap < m_eff;
+        let (x_use, sx_use, y_use) = {
+            let mut inner = self.inner.borrow_mut();
+            let inner = &mut *inner;
+            if copyback {
+                let x_use = self
+                    .padded_x(inner, x, (m, m_eff, m_cap, k), stream)?
+                    .addr();
+                let pad_sx = scratch(&mut inner.pad_sx, m_eff, stream)?;
+                let mut psx = pad_sx.dev_mut();
+                super::copy(stream, sx.sub(0, m), &mut psx.reborrow().sub(0, m))?;
+                super::zero(stream, &mut psx.reborrow().sub(m, m_eff - m))?;
+                let y_use = scratch(&mut inner.pad_y, m_eff * n, stream)?
+                    .dev_mut()
+                    .addr();
+                (x_use, psx.addr(), y_use)
+            } else {
+                (x.addr(), sx.addr(), y.addr())
+            }
+        };
+        let st = self.with_plan(Kind::Fp8OuterVec, m_eff, n, k, |plan| -> Result<_> {
+            plan.desc
+                .set(DescAttr::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, sw.addr())?;
+            plan.desc
+                .set(DescAttr::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, sx_use)?;
+            // SAFETY: x_use / sx_use hold m_eff rows, w [n, k], sw [n], y_use [m_eff, n] bf16.
+            let r = unsafe { self.matmul(plan, &algo, &1.0f32, w.addr(), x_use, y_use, stream) };
+            if let Err(lt_r::CublasError(
+                Status::CUBLAS_STATUS_NOT_SUPPORTED | Status::CUBLAS_STATUS_ARCH_MISMATCH,
+            )) = r
+            {
+                // Demote this shape to the scalar path from now on.
+                plan.algo = None;
+            }
+            Ok(r)
+        })??;
+        match st {
+            Ok(()) => {
+                if copyback {
+                    let inner = self.inner.borrow();
+                    let py = inner.pad_y.as_ref().unwrap().dev().sub(0, m * n);
+                    super::copy(stream, py, &mut y.sub(0, m * n))?;
+                }
+                Ok(true)
+            }
+            Err(lt_r::CublasError(
+                Status::CUBLAS_STATUS_NOT_SUPPORTED | Status::CUBLAS_STATUS_ARCH_MISMATCH,
+            )) => Ok(false),
+            Err(e) => Err(anyhow!("FP8 cuBLASLt GEMM (M={m} N={n} K={k}): {e}")),
+        }
+    }
 }

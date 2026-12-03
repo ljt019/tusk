@@ -64,7 +64,6 @@
 
         CUDA_PTXAS = "${cuda.cuda_nvcc}/bin/ptxas";
         CUDA_FATBINARY = "${cuda.cuda_nvcc}/bin/fatbinary";
-        CUDA_LIB_DIRS = cudaLib;
         CUDA_HOME = "${cudaRoot}";
         # cuda-oxide's backend uses unstable rustc internals.
         RUSTC_BOOTSTRAP = "1";
@@ -73,7 +72,6 @@
 
         shellHook = ''
           export LD_LIBRARY_PATH="/run/opengl-driver/lib:${cudaLib}:${pkgs.stdenv.cc.cc.lib}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          export LIBRARY_PATH="${cudaLib}''${LIBRARY_PATH:+:$LIBRARY_PATH}"
           echo "tusk devShell ready | ptxas: $(ptxas --version | tail -n1) | rustc: $(rustc --version)"
         '';
       };

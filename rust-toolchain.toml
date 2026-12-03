@@ -1,7 +1,0 @@
-# tusk's GPU kernels (crates/tusk-kernels) are compiled by cuda-oxide, whose rustc codegen backend is built
-# against this exact compiler (it needs rustc-dev, and llvm-tools for llc). The host crate uses
-# the same toolchain. Keep in step with the cuda-rust rev in crates/tusk-kernels/Cargo.toml and flake.nix.
-[toolchain]
-channel = "1.99.1"
-components = ["rust-src", "rustc-dev", "llvm-tools", "clippy", "rustfmt"]
-profile = "minimal"

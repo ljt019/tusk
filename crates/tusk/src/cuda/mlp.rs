@@ -1,147 +1,194 @@
-//! Host launchers for kernels/src/mlp.rs.
+//! Host launchers for crates/tusk-kernels/src/mlp.rs.
 
-use super::ffi::{self, CudaError, CudaStream};
 use super::launch::{kernel, launch};
-use std::ffi::{c_int, c_void};
+use super::norm::QuantOut;
+use super::{Dev, DevMut, Stream, bf16, check_len, opt_addr, opt_addr_mut};
+use crate::weights::QuantMode;
+use anyhow::{Result, bail};
 
-pub unsafe fn tusk_swiglu_quant(
-    gate_up_bf16: *const c_void,
-    out_bf16: *mut c_void,
-    out_q: *mut c_void,
-    out_scales: *mut f32,
-    m: c_int,
-    m_pad: c_int,
-    inter: c_int,
-    quant_mode: c_int,
-    stream: CudaStream,
-) -> CudaError {
+/// `silu(gate) * up` of `gate_up` rows `[gate | up]` (each `inter` wide), to bf16 `out` and/or
+/// a fused per-row quantization (rows `[m, m_pad)` zeroed).
+pub fn swiglu_quant(
+    gate_up: Dev<bf16>,
+    out: Option<DevMut<bf16>>,
+    quant: Option<QuantOut>,
+    m: usize,
+    m_pad: usize,
+    inter: usize,
+    stream: &Stream,
+) -> Result<()> {
     let m_pad = m_pad.max(m);
-    if m_pad <= 0 || inter <= 0 {
-        return ffi::CUDA_SUCCESS;
+    if m_pad == 0 || inter == 0 {
+        return Ok(());
     }
-    let threads = if (inter & 7) == 0 && inter <= 12288 {
-        512
-    } else {
-        256
+    check_len("swiglu gate_up", gate_up.len(), m * 2 * inter)?;
+    if let Some(o) = &out {
+        check_len("swiglu out", o.len(), m * inter)?;
+    }
+    if out.is_none() && quant.is_none() {
+        bail!("swiglu: no output");
+    }
+    let (mode, q, sc) = match &quant {
+        None => (QuantMode::Bf16.kernel_code(), 0, 0),
+        Some(qo) => {
+            if qo.mode == QuantMode::Bf16 {
+                bail!("swiglu: a quantized output needs an FP8 or INT8 mode");
+            }
+            check_len("swiglu quantized output", qo.q.len(), m_pad * inter)?;
+            check_len("swiglu scales", qo.scales.len(), m_pad)?;
+            (qo.mode.kernel_code(), qo.q.addr(), qo.scales.addr())
+        }
     };
-    launch!(kernel!("swiglu_quant_kernel"), m_pad, threads, 0, stream;
-        gate_up_bf16, out_bf16, out_q, out_scales, m, m_pad, inter, quant_mode)
-}
-
-pub unsafe fn tusk_gelu_tanh_bias_bf16(
-    x_bf16: *mut c_void,
-    bias_bf16: *const c_void,
-    m: c_int,
-    n: c_int,
-    stream: CudaStream,
-) -> CudaError {
-    if m <= 0 || n <= 0 {
-        return ffi::CUDA_SUCCESS;
-    }
-    if (n & 7) == 0 {
-        let n_vec = n >> 3;
-        launch!(kernel!("gelu_tanh_bias_vec8_kernel"), (m, (n_vec + 255) / 256), 256, 0, stream;
-            x_bf16, bias_bf16, m, n)
+    let threads = if inter.is_multiple_of(8) && inter <= 12288 {
+        512u32
     } else {
-        launch!(kernel!("gelu_tanh_bias_scalar_kernel"), (m, (n + 255) / 256), 256, 0, stream;
-            x_bf16, bias_bf16, m, n)
-    }
+        256u32
+    };
+    launch!(kernel!("swiglu_quant_kernel"), m_pad as u32, threads, 0, stream;
+        gate_up.addr(), opt_addr_mut(&out), q, sc, m as i32, m_pad as i32, inter as i32, mode)
 }
 
-pub unsafe fn tusk_gelu_exact_bias_bf16(
-    x_bf16: *mut c_void,
-    bias_bf16: *const c_void,
-    m: c_int,
-    n: c_int,
-    stream: CudaStream,
-) -> CudaError {
-    if m <= 0 || n <= 0 {
-        return ffi::CUDA_SUCCESS;
+/// Which GELU a [`gelu_bias`] applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gelu {
+    Tanh,
+    Exact,
+}
+
+/// `x[m, n] = gelu(x[m, n] + bias[n])` in place.
+pub fn gelu_bias(
+    kind: Gelu,
+    x: DevMut<bf16>,
+    bias: Dev<bf16>,
+    m: usize,
+    n: usize,
+    stream: &Stream,
+) -> Result<()> {
+    if m == 0 || n == 0 {
+        return Ok(());
     }
-    if (n & 7) == 0 {
-        let n_vec = n >> 3;
-        launch!(kernel!("gelu_exact_bias_vec8_kernel"), (m, (n_vec + 255) / 256), 256, 0, stream;
-            x_bf16, bias_bf16, m, n)
+    check_len("gelu x", x.len(), m * n)?;
+    check_len("gelu bias", bias.len(), n)?;
+    let (m32, n32) = (m as i32, n as i32);
+    if n.is_multiple_of(8) {
+        let grid = (m as u32, ((n / 8) as u32).div_ceil(256));
+        let k = match kind {
+            Gelu::Tanh => kernel!("gelu_tanh_bias_vec8_kernel"),
+            Gelu::Exact => kernel!("gelu_exact_bias_vec8_kernel"),
+        };
+        launch!(k, grid, 256u32, 0, stream; x.addr(), bias.addr(), m32, n32)
     } else {
-        launch!(kernel!("gelu_exact_bias_scalar_kernel"), (m, (n + 255) / 256), 256, 0, stream;
-            x_bf16, bias_bf16, m, n)
+        let grid = (m as u32, (n as u32).div_ceil(256));
+        let k = match kind {
+            Gelu::Tanh => kernel!("gelu_tanh_bias_scalar_kernel"),
+            Gelu::Exact => kernel!("gelu_exact_bias_scalar_kernel"),
+        };
+        launch!(k, grid, 256u32, 0, stream; x.addr(), bias.addr(), m32, n32)
     }
 }
 
-pub unsafe fn tusk_embed_gather_bf16(
-    table_bf16: *const c_void,
-    token_ids: *const u32,
-    out_bf16: *mut c_void,
-    t: c_int,
-    h: c_int,
-    vocab_size: c_int,
-    stream: CudaStream,
-) -> CudaError {
-    if t <= 0 || h <= 0 {
-        return ffi::CUDA_SUCCESS;
+/// `out[t] = table[token_ids[t]]` (ids outside the vocabulary give zero rows).
+pub fn embed_gather(
+    table: Dev<bf16>,
+    token_ids: Dev<u32>,
+    out: DevMut<bf16>,
+    t: usize,
+    h: usize,
+    vocab_size: usize,
+    stream: &Stream,
+) -> Result<()> {
+    if t == 0 || h == 0 {
+        return Ok(());
     }
-    launch!(kernel!("embed_gather_bf16_kernel"), t, 256, 0, stream;
-        table_bf16, token_ids, out_bf16, t, h, vocab_size)
+    check_len("embed_gather table", table.len(), vocab_size * h)?;
+    check_len("embed_gather ids", token_ids.len(), t)?;
+    check_len("embed_gather out", out.len(), t * h)?;
+    launch!(kernel!("embed_gather_bf16_kernel"), t as u32, 256u32, 0, stream;
+        table.addr(), token_ids.addr(), out.addr(), t as i32, h as i32, vocab_size as i32)
 }
 
-pub unsafe fn tusk_scatter_vision_embeds(
-    prefix_embeds_bf16: *mut c_void,
-    vis_embeds_bf16: *const c_void,
-    vis_positions: *const i32,
-    n_vis: c_int,
-    h: c_int,
-    stream: CudaStream,
-) -> CudaError {
-    if n_vis <= 0 || h <= 0 {
-        return ffi::CUDA_SUCCESS;
+/// `prefix_embeds[vis_positions[i]] = vis_embeds[i]`.
+///
+/// # Safety
+/// Every entry of `vis_positions` must be a row index of `prefix_embeds`.
+pub unsafe fn scatter_vision_embeds(
+    prefix_embeds: DevMut<bf16>,
+    vis_embeds: Dev<bf16>,
+    vis_positions: Dev<i32>,
+    n_vis: usize,
+    h: usize,
+    stream: &Stream,
+) -> Result<()> {
+    if n_vis == 0 || h == 0 {
+        return Ok(());
     }
-    launch!(kernel!("scatter_vision_embeds_kernel"), n_vis, 256, 0, stream;
-        prefix_embeds_bf16, vis_embeds_bf16, vis_positions, n_vis, h)
+    check_len(
+        "scatter_vision_embeds vis_embeds",
+        vis_embeds.len(),
+        n_vis * h,
+    )?;
+    check_len(
+        "scatter_vision_embeds positions",
+        vis_positions.len(),
+        n_vis,
+    )?;
+    launch!(kernel!("scatter_vision_embeds_kernel"), n_vis as u32, 256u32, 0, stream;
+        prefix_embeds.addr(), vis_embeds.addr(), vis_positions.addr(), n_vis as i32, h as i32)
 }
 
-pub unsafe fn tusk_gather_final_norm_f32(
-    residual_bf16: *const c_void,
-    delta_bf16: *const c_void,
-    norm_w_bf16: *const c_void,
-    end_indices: *const i32,
-    out_f32: *mut f32,
-    b: c_int,
-    h: c_int,
+/// For each branch, RMSNorm (fp32 out) of row `end_indices[b]` of `residual (+ delta)`.
+///
+/// # Safety
+/// Every entry of `end_indices` must be a row index of `residual` (and `delta`).
+pub unsafe fn gather_final_norm(
+    residual: Dev<bf16>,
+    delta: Option<Dev<bf16>>,
+    norm_w: Dev<bf16>,
+    end_indices: Dev<i32>,
+    out: DevMut<f32>,
+    b: usize,
+    h: usize,
     eps: f32,
-    stream: CudaStream,
-) -> CudaError {
-    if b <= 0 || h <= 0 {
-        return ffi::CUDA_SUCCESS;
+    stream: &Stream,
+) -> Result<()> {
+    if b == 0 || h == 0 {
+        return Ok(());
     }
-    launch!(kernel!("gather_final_norm_f32_kernel"), b, 256, 0, stream;
-        residual_bf16, delta_bf16, norm_w_bf16, end_indices, out_f32, b, h, eps)
+    check_len("gather_final_norm norm_w", norm_w.len(), h)?;
+    check_len("gather_final_norm end_indices", end_indices.len(), b)?;
+    check_len("gather_final_norm out", out.len(), b * h)?;
+    launch!(kernel!("gather_final_norm_f32_kernel"), b as u32, 256u32, 0, stream;
+        residual.addr(), opt_addr(&delta), norm_w.addr(), end_indices.addr(), out.addr(),
+        b as i32, h as i32, eps)
 }
 
-pub unsafe fn tusk_slot_readout_f32(
-    h_f32: *const f32,
-    slot_w_f32: *const f32,
-    logits_f32: *mut f32,
-    b: c_int,
-    n_slots: c_int,
-    h: c_int,
-    stream: CudaStream,
-) -> CudaError {
-    if b <= 0 || n_slots <= 0 || h <= 0 {
-        return ffi::CUDA_SUCCESS;
+/// `logits[b, s] = h[b] . slot_w[s]` in fp32.
+pub fn slot_readout(
+    h_f32: Dev<f32>,
+    slot_w: Dev<f32>,
+    logits: DevMut<f32>,
+    b: usize,
+    n_slots: usize,
+    h: usize,
+    stream: &Stream,
+) -> Result<()> {
+    if b == 0 || n_slots == 0 || h == 0 {
+        return Ok(());
     }
-    launch!(kernel!("slot_readout_f32_kernel"), (n_slots, (b + 3) / 4), 128, 0, stream;
-        h_f32, slot_w_f32, logits_f32, b, n_slots, h)
+    check_len("slot_readout h", h_f32.len(), b * h)?;
+    check_len("slot_readout slot_w", slot_w.len(), n_slots * h)?;
+    check_len("slot_readout logits", logits.len(), b * n_slots)?;
+    launch!(kernel!("slot_readout_f32_kernel"), (n_slots as u32, (b as u32).div_ceil(4)), 128u32, 0, stream;
+        h_f32.addr(), slot_w.addr(), logits.addr(), b as i32, n_slots as i32, h as i32)
 }
 
-pub unsafe fn tusk_f32_to_bf16(
-    src: *const f32,
-    dst_bf16: *mut c_void,
-    n: i64,
-    stream: CudaStream,
-) -> CudaError {
-    if n <= 0 {
-        return ffi::CUDA_SUCCESS;
+/// Rounds the first `n` fp32 values to bf16.
+pub fn f32_to_bf16(src: Dev<f32>, dst: DevMut<bf16>, n: usize, stream: &Stream) -> Result<()> {
+    if n == 0 {
+        return Ok(());
     }
-    let blocks = ((n + 255) / 256) as i32;
-    launch!(kernel!("f32_to_bf16_kernel"), blocks, 256, 0, stream; src, dst_bf16, n)
+    check_len("f32_to_bf16 src", src.len(), n)?;
+    check_len("f32_to_bf16 dst", dst.len(), n)?;
+    launch!(kernel!("f32_to_bf16_kernel"), n.div_ceil(256) as u32, 256u32, 0, stream;
+        src.addr(), dst.addr(), n as i64)
 }

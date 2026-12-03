@@ -11,7 +11,11 @@ anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
 blake3 = "1"
+# CUDA driver, cuBLAS and cuBLASLt bindings. Loaded at run time (dlopen), so the build needs no
+# CUDA libraries; `nvrtc` only enables module loading from embedded images (NVRTC is never called).
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cublas", "cublaslt", "f16", "dynamic-loading", "cuda-12090"] }
 clap = { version = "4", features = ["derive", "env"] }
+bytemuck = "1"
 half = { version = "2", features = ["bytemuck"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 indexmap = { version = "2", features = ["serde"] }

@@ -1,5 +1,5 @@
 use crate::cache::{CacheStats, PrefixState};
-use crate::cuda::{cuda_check, ffi};
+
 use crate::engine::{ElephantEngine, EngineInfo, PreparedRequest, SuffixBranch};
 use crate::schema::{SystemOneRequest, SystemOneResponse};
 use anyhow::{Result, anyhow};
@@ -67,10 +67,7 @@ impl BatchScheduler {
             .spawn(move || {
                 // The current CUDA device is per-thread and defaults to 0; select the engine's.
                 let device_id = engine.gpu.device_id;
-                if let Err(e) = cuda_check(
-                    unsafe { ffi::cudaSetDevice(device_id) },
-                    "cudaSetDevice(worker)",
-                ) {
+                if let Err(e) = crate::cuda::context() {
                     error!("GPU worker could not select device {device_id}: {e:#}");
                     return;
                 }

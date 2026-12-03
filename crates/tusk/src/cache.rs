@@ -1,4 +1,4 @@
-use crate::cuda::DeviceBuffer;
+use crate::cuda::{CudaSlice, bf16};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -8,12 +8,12 @@ pub struct PrefixState {
     pub prefix_len: usize,
     pub rope_delta: i32,
     /// Per full-attention layer (8 for elephant-1): `[num_kv_heads, P, head_dim]` bf16
-    pub full_k: Vec<DeviceBuffer>,
-    pub full_v: Vec<DeviceBuffer>,
+    pub full_k: Vec<CudaSlice<bf16>>,
+    pub full_v: Vec<CudaSlice<bf16>>,
     /// Per GDN linear-attention layer (24 for elephant-1): `[num_v_heads, 128, 128]` fp32
-    pub gdn_recurrent: Vec<DeviceBuffer>,
+    pub gdn_recurrent: Vec<CudaSlice<f32>>,
     /// Per GDN linear-attention layer (24 for elephant-1): `[conv_dim, 3]` bf16
-    pub gdn_conv: Vec<DeviceBuffer>,
+    pub gdn_conv: Vec<CudaSlice<bf16>>,
     pub vram_bytes: usize,
 }
 
@@ -53,13 +53,7 @@ impl PrefixCache {
     pub fn compute_key(prefix_ids: &[u32], image_hashes: &[[u8; 32]]) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&(prefix_ids.len() as u64).to_le_bytes());
-        let tok_bytes = unsafe {
-            std::slice::from_raw_parts(
-                prefix_ids.as_ptr() as *const u8,
-                std::mem::size_of_val(prefix_ids),
-            )
-        };
-        hasher.update(tok_bytes);
+        hasher.update(bytemuck::cast_slice(prefix_ids));
         hasher.update(&(image_hashes.len() as u64).to_le_bytes());
         for h in image_hashes {
             hasher.update(h);

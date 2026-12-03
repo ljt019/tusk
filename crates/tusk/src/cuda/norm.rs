@@ -1,101 +1,161 @@
-//! Host launchers for kernels/src/norm.rs.
+//! Host launchers for crates/tusk-kernels/src/norm.rs.
 
-use super::ffi::{self, CudaError, CudaStream};
 use super::launch::{kernel, launch};
-use std::ffi::{c_int, c_void};
+use super::{Dev, DevMut, Stream, bf16, check_len, opt_addr, opt_addr_mut};
+use crate::weights::QuantMode;
+use anyhow::{Result, bail};
 
-pub unsafe fn tusk_rmsnorm_zc_fused(
-    residual_bf16: *mut c_void,
-    delta_bf16: *const c_void,
-    weight_bf16: *const c_void,
-    out_bf16: *mut c_void,
-    out_q: *mut c_void,
-    out_scales: *mut f32,
-    m: c_int,
-    m_pad: c_int,
-    h: c_int,
+/// An optional fused per-row quantization output: `q` is `[m_pad, h]` FP8/INT8 bytes and
+/// `scales` `[m_pad]`; rows `[m, m_pad)` are zeroed.
+pub struct QuantOut<'a> {
+    pub mode: QuantMode,
+    pub q: DevMut<'a, u8>,
+    pub scales: DevMut<'a, f32>,
+}
+
+fn quant_parts(
+    what: &str,
+    quant: &Option<QuantOut<'_>>,
+    m_pad: usize,
+    width: usize,
+) -> Result<(i32, u64, u64)> {
+    match quant {
+        None => Ok((QuantMode::Bf16.kernel_code(), 0, 0)),
+        Some(qo) => {
+            if qo.mode == QuantMode::Bf16 {
+                bail!("{what}: a quantized output needs an FP8 or INT8 mode");
+            }
+            check_len(what, qo.q.len(), m_pad * width)?;
+            check_len(what, qo.scales.len(), m_pad)?;
+            Ok((qo.mode.kernel_code(), qo.q.addr(), qo.scales.addr()))
+        }
+    }
+}
+
+/// Zero-centered RMSNorm (`x * rsqrt(mean(x^2) + eps) * (1 + w)`) of `residual` rows, after an
+/// optional fused `residual += delta`, writing bf16 `out` and/or a quantized copy.
+pub fn rmsnorm_zc_fused(
+    residual: DevMut<bf16>,
+    delta: Option<Dev<bf16>>,
+    weight: Dev<bf16>,
+    out: Option<DevMut<bf16>>,
+    quant: Option<QuantOut>,
+    m: usize,
+    m_pad: usize,
+    h: usize,
     eps: f32,
-    quant_mode: c_int,
-    stream: CudaStream,
-) -> CudaError {
+    stream: &Stream,
+) -> Result<()> {
     let m_pad = m_pad.max(m);
-    if m_pad <= 0 || h <= 0 {
-        return ffi::CUDA_SUCCESS;
+    if m_pad == 0 || h == 0 {
+        return Ok(());
     }
-    launch!(kernel!("rmsnorm_zc_fused_kernel"), m_pad, 256, 0, stream;
-        residual_bf16, delta_bf16, weight_bf16, out_bf16, out_q, out_scales, m, m_pad, h, eps, quant_mode)
+    check_len("rmsnorm residual", residual.len(), m * h)?;
+    if let Some(d) = &delta {
+        check_len("rmsnorm delta", d.len(), m * h)?;
+    }
+    check_len("rmsnorm weight", weight.len(), h)?;
+    if let Some(o) = &out {
+        check_len("rmsnorm out", o.len(), m * h)?;
+    }
+    if out.is_none() && quant.is_none() {
+        bail!("rmsnorm: no output");
+    }
+    let (mode, q, sc) = quant_parts("rmsnorm quantized output", &quant, m_pad, h)?;
+    launch!(kernel!("rmsnorm_zc_fused_kernel"), m_pad as u32, 256u32, 0, stream;
+        residual.addr(), opt_addr(&delta), weight.addr(), opt_addr_mut(&out), q, sc,
+        m as i32, m_pad as i32, h as i32, eps, mode)
 }
 
-pub unsafe fn tusk_rmsnorm_gated_quant(
-    x_bf16: *const c_void,
-    z_bf16: *const c_void,
-    weight_bf16: *const c_void,
-    out_bf16: *mut c_void,
-    out_q: *mut c_void,
-    out_scales: *mut f32,
-    m: c_int,
-    m_pad: c_int,
-    num_v_heads: c_int,
-    head_v_dim: c_int,
+/// Gated RMSNorm (`w * norm(x) * silu(z)`, per value head) with an optional fused quantization.
+pub fn rmsnorm_gated_quant(
+    x: Dev<bf16>,
+    z: Dev<bf16>,
+    weight: Dev<bf16>,
+    out: Option<DevMut<bf16>>,
+    quant: Option<QuantOut>,
+    m: usize,
+    m_pad: usize,
+    num_v_heads: usize,
+    head_v_dim: usize,
     eps: f32,
-    quant_mode: c_int,
-    stream: CudaStream,
-) -> CudaError {
+    stream: &Stream,
+) -> Result<()> {
     let m_pad = m_pad.max(m);
-    if m_pad <= 0 {
-        return ffi::CUDA_SUCCESS;
+    if m_pad == 0 {
+        return Ok(());
     }
-    launch!(kernel!("rmsnorm_gated_quant_kernel"), m_pad, 256, 0, stream;
-        x_bf16, z_bf16, weight_bf16, out_bf16, out_q, out_scales, m, m_pad, num_v_heads, head_v_dim,
-        eps, quant_mode)
+    let h = num_v_heads * head_v_dim;
+    check_len("gated rmsnorm x", x.len(), m * h)?;
+    check_len("gated rmsnorm z", z.len(), m * h)?;
+    check_len("gated rmsnorm weight", weight.len(), head_v_dim)?;
+    if let Some(o) = &out {
+        check_len("gated rmsnorm out", o.len(), m * h)?;
+    }
+    // The kernel stages its output in shared memory only up to 4096 columns; wider rows read
+    // the bf16 output back.
+    if out.is_none() && (quant.is_none() || h > 4096) {
+        bail!("gated rmsnorm: needs a bf16 output");
+    }
+    let (mode, q, sc) = quant_parts("gated rmsnorm quantized output", &quant, m_pad, h)?;
+    launch!(kernel!("rmsnorm_gated_quant_kernel"), m_pad as u32, 256u32, 0, stream;
+        x.addr(), z.addr(), weight.addr(), opt_addr_mut(&out), q, sc, m as i32, m_pad as i32,
+        num_v_heads as i32, head_v_dim as i32, eps, mode)
 }
 
-pub unsafe fn tusk_layernorm_bf16(
-    x_bf16: *const c_void,
-    weight_bf16: *const c_void,
-    bias_bf16: *const c_void,
-    out_bf16: *mut c_void,
-    m: c_int,
-    h: c_int,
+/// LayerNorm with weight and bias over rows of `h`.
+pub fn layernorm(
+    x: Dev<bf16>,
+    weight: Dev<bf16>,
+    bias: Dev<bf16>,
+    out: DevMut<bf16>,
+    m: usize,
+    h: usize,
     eps: f32,
-    stream: CudaStream,
-) -> CudaError {
-    if m <= 0 || h <= 0 {
-        return ffi::CUDA_SUCCESS;
+    stream: &Stream,
+) -> Result<()> {
+    if m == 0 || h == 0 {
+        return Ok(());
     }
-    launch!(kernel!("layernorm_bf16_kernel"), m, 256, 0, stream;
-        x_bf16, weight_bf16, bias_bf16, out_bf16, m, h, eps)
+    check_len("layernorm x", x.len(), m * h)?;
+    check_len("layernorm weight", weight.len(), h)?;
+    check_len("layernorm bias", bias.len(), h)?;
+    check_len("layernorm out", out.len(), m * h)?;
+    launch!(kernel!("layernorm_bf16_kernel"), m as u32, 256u32, 0, stream;
+        x.addr(), weight.addr(), bias.addr(), out.addr(), m as i32, h as i32, eps)
 }
 
-pub unsafe fn tusk_add_inplace_bf16(
-    dst_bf16: *mut c_void,
-    src_bf16: *const c_void,
-    n: i64,
-    stream: CudaStream,
-) -> CudaError {
-    if n <= 0 {
-        return ffi::CUDA_SUCCESS;
+/// `dst[i] += src[i]` for the first `n` elements.
+pub fn add_inplace(dst: DevMut<bf16>, src: Dev<bf16>, n: usize, stream: &Stream) -> Result<()> {
+    if n == 0 {
+        return Ok(());
     }
-    let blocks = ((n + 255) / 256) as i32;
-    launch!(kernel!("add_inplace_bf16_kernel"), blocks, 256, 0, stream; dst_bf16, src_bf16, n)
+    check_len("add_inplace dst", dst.len(), n)?;
+    check_len("add_inplace src", src.len(), n)?;
+    let blocks = n.div_ceil(256) as u32;
+    launch!(kernel!("add_inplace_bf16_kernel"), blocks, 256u32, 0, stream;
+        dst.addr(), src.addr(), n as i64)
 }
 
-pub unsafe fn tusk_add_bias_bf16(
-    x_bf16: *mut c_void,
-    bias_bf16: *const c_void,
-    m: c_int,
-    n: c_int,
-    stream: CudaStream,
-) -> CudaError {
-    if m <= 0 || n <= 0 {
-        return ffi::CUDA_SUCCESS;
+/// `x[m, n] += bias[n]`.
+pub fn add_bias(
+    x: DevMut<bf16>,
+    bias: Dev<bf16>,
+    m: usize,
+    n: usize,
+    stream: &Stream,
+) -> Result<()> {
+    if m == 0 || n == 0 {
+        return Ok(());
     }
-    if (n & 7) == 0 {
-        let n_vec = n >> 3;
-        launch!(kernel!("add_bias_bf16_vec8_kernel"), (m, (n_vec + 255) / 256), 256, 0, stream;
-            x_bf16, bias_bf16, m, n)
+    check_len("add_bias x", x.len(), m * n)?;
+    check_len("add_bias bias", bias.len(), n)?;
+    if n.is_multiple_of(8) {
+        let n_vec = (n / 8) as u32;
+        launch!(kernel!("add_bias_bf16_vec8_kernel"), (m as u32, n_vec.div_ceil(256)), 256u32, 0, stream;
+            x.addr(), bias.addr(), m as i32, n as i32)
     } else {
-        launch!(kernel!("add_bias_bf16_scalar_kernel"), (m, (n + 255) / 256), 256, 0, stream;
-            x_bf16, bias_bf16, m, n)
+        launch!(kernel!("add_bias_bf16_scalar_kernel"), (m as u32, (n as u32).div_ceil(256)), 256u32, 0, stream;
+            x.addr(), bias.addr(), m as i32, n as i32)
     }
 }

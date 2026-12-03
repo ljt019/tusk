@@ -704,9 +704,26 @@ fn rand_tag() -> u64 {
 
 #[cfg(test)]
 mod gpu_tests {
-    use crate::cuda::{CublasContext, CudaStream, DeviceBuffer, cuda_check, ffi, init_device};
+    #![allow(unused_mut)]
+    use crate::cuda::attention::{self, SuffixIn};
+    use crate::cuda::gdn::{self, ConvOut, RecurrenceIn};
+    use crate::cuda::norm::{self, QuantOut};
+    use crate::cuda::{
+        AsDev, AsDevMut, CublasContext, CudaSlice, Pod, Stream, gemm_w8a8, init_device, mlp,
+        new_stream, quant, read,
+    };
+    use crate::weights::QuantMode;
     use half::bf16;
-    use std::ffi::c_void;
+
+    /// A device copy of `data`.
+    fn up<T: Pod>(stream: &Stream, data: &[T]) -> CudaSlice<T> {
+        crate::cuda::upload(stream, data).unwrap()
+    }
+
+    /// `len` zeroed device elements.
+    fn zeros<T: Pod>(stream: &Stream, len: usize) -> CudaSlice<T> {
+        crate::cuda::alloc_zeros(stream, len).unwrap()
+    }
 
     fn f32_to_bf16_vec(xs: &[f32]) -> Vec<bf16> {
         xs.iter().map(|&v| bf16::from_f32(v)).collect()
@@ -732,97 +749,82 @@ mod gpu_tests {
     #[test]
     fn test_gpu_quant_and_cublaslt_unaligned_m() {
         let gpu = init_device(0).expect("CUDA device 0 required for GPU tests");
-        let stream = CudaStream::new().unwrap();
+        let stream = new_stream().unwrap();
         let cublas = CublasContext::new(0).unwrap();
 
         let n = 256usize;
         let k = 512usize;
         let w_f32 = det_vec(n * k, 11, 0.5);
         let w_bf16 = f32_to_bf16_vec(&w_f32);
-        let d_w_bf16 = DeviceBuffer::from_slice(&w_bf16).unwrap();
+        let mut d_w_bf16 = up(&stream, &w_bf16);
 
         // Quantize weights to INT8
-        let d_w_i8 = DeviceBuffer::alloc(n * k).unwrap();
-        let d_sw_i8 = DeviceBuffer::alloc(n * 4).unwrap();
-        unsafe {
-            cuda_check(
-                ffi::tusk_hadamard_quantize_rows_int8(
-                    d_w_bf16.as_ptr(),
-                    d_w_i8.as_mut_ptr(),
-                    d_sw_i8.as_mut_ptr() as *mut f32,
-                    n as i32,
-                    n as i32,
-                    k as i32,
-                    stream.raw(),
-                ),
-                "quantize_rows_int8",
-            )
-            .unwrap();
-        }
+        let mut d_w_i8 = zeros::<u8>(&stream, n * k);
+        let mut d_sw_i8 = zeros::<f32>(&stream, n);
+        quant::hadamard_quantize_rows_int8(
+            d_w_bf16.dev(),
+            d_w_i8.dev_mut(),
+            d_sw_i8.dev_mut(),
+            n,
+            n,
+            k,
+            &stream,
+        )
+        .expect("quantize_rows_int8");
 
         // Test arbitrary unaligned M values: 1, 3, 7, 16, 33
         for m in [1usize, 3, 7, 16, 33] {
             let x_f32 = det_vec(m * k, 100 + m as u64, 0.8);
             let x_bf16 = f32_to_bf16_vec(&x_f32);
-            let d_x_bf16 = DeviceBuffer::from_slice(&x_bf16).unwrap();
-            let d_y_bf16 = DeviceBuffer::alloc(m * n * 2).unwrap();
+            let mut d_x_bf16 = up(&stream, &x_bf16);
+            let mut d_y_bf16 = zeros::<bf16>(&stream, m * n);
 
             // BF16 GEMM reference
-            let rc = unsafe {
-                ffi::tusk_gemm_bf16(
-                    cublas.raw(),
-                    d_x_bf16.as_ptr(),
-                    d_w_bf16.as_ptr(),
-                    d_y_bf16.as_mut_ptr(),
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                    stream.raw(),
-                )
-            };
-            assert_eq!(rc, 0, "BF16 GEMM failed for M={m}");
+            let rc = cublas.gemm_bf16(
+                d_x_bf16.dev(),
+                d_w_bf16.dev(),
+                d_y_bf16.dev_mut(),
+                m,
+                n,
+                k,
+                &stream,
+            );
+            rc.unwrap_or_else(|e| panic!("BF16 GEMM failed for M={m}: {e:#}"));
 
             // INT8 W8A8 GEMM (test both unpadded m_cap=m and pre-padded zero-copy m_cap=align16(m)!)
             let m_pad = (m + 15) & !15;
-            let d_x_i8 = DeviceBuffer::alloc(m_pad * k).unwrap();
-            let d_sx_i8 = DeviceBuffer::alloc(m_pad * 4).unwrap();
-            let d_y_i8 = DeviceBuffer::alloc(m_pad * n * 2).unwrap();
-            unsafe {
-                cuda_check(
-                    ffi::tusk_hadamard_quantize_rows_int8(
-                        d_x_bf16.as_ptr(),
-                        d_x_i8.as_mut_ptr(),
-                        d_sx_i8.as_mut_ptr() as *mut f32,
-                        m as i32,
-                        m_pad as i32,
-                        k as i32,
-                        stream.raw(),
-                    ),
-                    "quantize_tokens_int8",
-                )
-                .unwrap();
-                let rc2 = ffi::tusk_gemm_int8_w8a8(
-                    cublas.raw(),
-                    d_x_i8.as_ptr(),
-                    d_sx_i8.as_ptr() as *const f32,
-                    d_w_i8.as_ptr(),
-                    d_sw_i8.as_ptr() as *const f32,
-                    d_y_i8.as_mut_ptr(),
-                    m as i32,
-                    m_pad as i32,
-                    n as i32,
-                    k as i32,
-                    stream.raw(),
-                );
-                assert_eq!(rc2, 0, "INT8 W8A8 GEMM failed for M={m}");
-            }
+            let mut d_x_i8 = zeros::<u8>(&stream, m_pad * k);
+            let mut d_sx_i8 = zeros::<f32>(&stream, m_pad);
+            let mut d_y_i8 = zeros::<bf16>(&stream, m_pad * n);
+            quant::hadamard_quantize_rows_int8(
+                d_x_bf16.dev(),
+                d_x_i8.dev_mut(),
+                d_sx_i8.dev_mut(),
+                m,
+                m_pad,
+                k,
+                &stream,
+            )
+            .expect("quantize_tokens_int8");
+            let rc2 = cublas.gemm_w8a8(
+                QuantMode::Int8,
+                (d_x_i8.dev(), d_sx_i8.dev()),
+                (d_w_i8.dev(), d_sw_i8.dev()),
+                d_y_i8.dev_mut(),
+                m,
+                m_pad,
+                n,
+                k,
+                &stream,
+            );
+            rc2.unwrap_or_else(|e| panic!("INT8 W8A8 GEMM failed for M={m}: {e:#}"));
 
             stream.synchronize().unwrap();
 
             let mut h_bf16 = vec![bf16::ZERO; m * n];
             let mut h_i8 = vec![bf16::ZERO; m * n];
-            d_y_bf16.copy_to_host(&mut h_bf16).unwrap();
-            d_y_i8.copy_to_host(&mut h_i8).unwrap();
+            read(&stream, d_y_bf16.dev(), &mut h_bf16).unwrap();
+            read(&stream, d_y_i8.dev(), &mut h_i8).unwrap();
 
             // Check against CPU fp64 reference
             let x_b = bf16_to_f32_vec(&x_bf16);
@@ -852,79 +854,69 @@ mod gpu_tests {
 
             // If Ada/Blackwell (sm >= 89), also test FP8 W8A8!
             if gpu.supports_native_fp8() {
-                let d_w_fp8 = DeviceBuffer::alloc(n * k).unwrap();
-                let d_sw_fp8 = DeviceBuffer::alloc(n * 4).unwrap();
-                let d_x_fp8 = DeviceBuffer::alloc(m_pad * k).unwrap();
-                let d_sx_fp8 = DeviceBuffer::alloc(m_pad * 4).unwrap();
-                let d_y_fp8 = DeviceBuffer::alloc(m_pad * n * 2).unwrap();
-                unsafe {
-                    cuda_check(
-                        ffi::tusk_quantize_rows_fp8(
-                            d_w_bf16.as_ptr(),
-                            d_w_fp8.as_mut_ptr(),
-                            d_sw_fp8.as_mut_ptr() as *mut f32,
-                            n as i32,
-                            k as i32,
-                            stream.raw(),
-                        ),
-                        "quantize_rows_fp8",
-                    )
-                    .unwrap();
-                    cuda_check(
-                        ffi::tusk_quantize_tokens_fp8(
-                            d_x_bf16.as_ptr(),
-                            d_x_fp8.as_mut_ptr(),
-                            d_sx_fp8.as_mut_ptr() as *mut f32,
-                            m as i32,
-                            m_pad as i32,
-                            k as i32,
-                            stream.raw(),
-                        ),
-                        "quantize_tokens_fp8",
-                    )
-                    .unwrap();
-                    let rc3 = ffi::tusk_gemm_fp8_w8a8(
-                        cublas.raw(),
-                        d_x_fp8.as_ptr(),
-                        d_sx_fp8.as_ptr() as *const f32,
-                        d_w_fp8.as_ptr(),
-                        d_sw_fp8.as_ptr() as *const f32,
-                        d_y_fp8.as_mut_ptr(),
-                        m as i32,
-                        m_pad as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    );
-                    assert_eq!(rc3, 0, "FP8 W8A8 GEMM (zero-copy) failed for M={m}");
-                    // Also verify unpadded M_cap = M fallback path produces bit-identical output!
-                    let d_y_fp8_unpad = DeviceBuffer::alloc(m * n * 2).unwrap();
-                    let rc4 = ffi::tusk_gemm_fp8_w8a8(
-                        cublas.raw(),
-                        d_x_fp8.as_ptr(),
-                        d_sx_fp8.as_ptr() as *const f32,
-                        d_w_fp8.as_ptr(),
-                        d_sw_fp8.as_ptr() as *const f32,
-                        d_y_fp8_unpad.as_mut_ptr(),
-                        m as i32,
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    );
-                    assert_eq!(rc4, 0, "FP8 W8A8 GEMM (unpadded fallback) failed for M={m}");
-                    stream.synchronize().unwrap();
-                    let mut h_fp8_a = vec![bf16::ZERO; m * n];
-                    let mut h_fp8_b = vec![bf16::ZERO; m * n];
-                    d_y_fp8.copy_to_host(&mut h_fp8_a).unwrap();
-                    d_y_fp8_unpad.copy_to_host(&mut h_fp8_b).unwrap();
-                    assert_eq!(
-                        h_fp8_a, h_fp8_b,
-                        "FP8 zero-copy vs unpadded mismatch for M={m}"
-                    );
-                }
+                let mut d_w_fp8 = zeros::<u8>(&stream, n * k);
+                let mut d_sw_fp8 = zeros::<f32>(&stream, n);
+                let mut d_x_fp8 = zeros::<u8>(&stream, m_pad * k);
+                let mut d_sx_fp8 = zeros::<f32>(&stream, m_pad);
+                let mut d_y_fp8 = zeros::<bf16>(&stream, m_pad * n);
+                quant::quantize_rows_fp8(
+                    d_w_bf16.dev(),
+                    d_w_fp8.dev_mut(),
+                    d_sw_fp8.dev_mut(),
+                    n,
+                    k,
+                    &stream,
+                )
+                .expect("quantize_rows_fp8");
+                quant::quantize_tokens_fp8(
+                    d_x_bf16.dev(),
+                    d_x_fp8.dev_mut(),
+                    d_sx_fp8.dev_mut(),
+                    m,
+                    m_pad,
+                    k,
+                    &stream,
+                )
+                .expect("quantize_tokens_fp8");
+                let rc3 = cublas.gemm_w8a8(
+                    QuantMode::Fp8,
+                    (d_x_fp8.dev(), d_sx_fp8.dev()),
+                    (d_w_fp8.dev(), d_sw_fp8.dev()),
+                    d_y_fp8.dev_mut(),
+                    m,
+                    m_pad,
+                    n,
+                    k,
+                    &stream,
+                );
+                rc3.unwrap_or_else(|e| panic!("FP8 W8A8 GEMM (zero-copy) failed for M={m}: {e:#}"));
+                // Also verify unpadded M_cap = M fallback path produces bit-identical output!
+                let mut d_y_fp8_unpad = zeros::<bf16>(&stream, m * n);
+                let rc4 = cublas.gemm_w8a8(
+                    QuantMode::Fp8,
+                    (d_x_fp8.dev(), d_sx_fp8.dev()),
+                    (d_w_fp8.dev(), d_sw_fp8.dev()),
+                    d_y_fp8_unpad.dev_mut(),
+                    m,
+                    m,
+                    n,
+                    k,
+                    &stream,
+                );
+                rc4.unwrap_or_else(|e| {
+                    panic!("FP8 W8A8 GEMM (unpadded fallback) failed for M={m}: {e:#}")
+                });
+                stream.synchronize().unwrap();
+                let mut h_fp8_a = vec![bf16::ZERO; m * n];
+                let mut h_fp8_b = vec![bf16::ZERO; m * n];
+                read(&stream, d_y_fp8.dev(), &mut h_fp8_a).unwrap();
+                read(&stream, d_y_fp8_unpad.dev(), &mut h_fp8_b).unwrap();
+                assert_eq!(
+                    h_fp8_a, h_fp8_b,
+                    "FP8 zero-copy vs unpadded mismatch for M={m}"
+                );
                 let mut h_fp8 = vec![bf16::ZERO; m * n];
-                d_y_fp8.copy_to_host(&mut h_fp8).unwrap();
+                read(&stream, d_y_fp8.dev(), &mut h_fp8).unwrap();
                 let mut max_fp8_err = 0.0_f64;
                 for idx in 0..(m * n) {
                     let diff = (h_fp8[idx].to_f32() - h_bf16[idx].to_f32()).abs() as f64;
@@ -941,7 +933,7 @@ mod gpu_tests {
     #[test]
     fn test_gpu_rmsnorm_zc_and_gated() {
         let _ = init_device(0).unwrap();
-        let stream = CudaStream::new().unwrap();
+        let stream = new_stream().unwrap();
 
         let m = 5usize;
         let h = 512usize;
@@ -950,34 +942,27 @@ mod gpu_tests {
         let delta = f32_to_bf16_vec(&det_vec(m * h, 2, 0.5));
         let w = f32_to_bf16_vec(&det_vec(h, 3, 0.2));
 
-        let d_res = DeviceBuffer::from_slice(&res).unwrap();
-        let d_delta = DeviceBuffer::from_slice(&delta).unwrap();
-        let d_w = DeviceBuffer::from_slice(&w).unwrap();
-        let d_out = DeviceBuffer::alloc(m * h * 2).unwrap();
+        let mut d_res = up(&stream, &res);
+        let mut d_delta = up(&stream, &delta);
+        let mut d_w = up(&stream, &w);
+        let mut d_out = zeros::<bf16>(&stream, m * h);
 
-        unsafe {
-            cuda_check(
-                ffi::tusk_rmsnorm_zc_fused(
-                    d_res.as_mut_ptr(),
-                    d_delta.as_ptr(),
-                    d_w.as_ptr(),
-                    d_out.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    m as i32,
-                    m as i32,
-                    h as i32,
-                    eps,
-                    ffi::TUSK_QUANT_BF16,
-                    stream.raw(),
-                ),
-                "rmsnorm_zc_fused",
-            )
-            .unwrap();
-        }
+        norm::rmsnorm_zc_fused(
+            d_res.dev_mut(),
+            Some(d_delta.dev()),
+            d_w.dev(),
+            Some(d_out.dev_mut()),
+            None,
+            m,
+            m,
+            h,
+            eps,
+            &stream,
+        )
+        .expect("rmsnorm_zc_fused");
         stream.synchronize().unwrap();
         let mut got = vec![bf16::ZERO; m * h];
-        d_out.copy_to_host(&mut got).unwrap();
+        read(&stream, d_out.dev(), &mut got).unwrap();
 
         for r in 0..m {
             let mut ss = 0.0_f64;
@@ -1004,35 +989,28 @@ mod gpu_tests {
         let x = f32_to_bf16_vec(&det_vec(m * vh * hd, 4, 1.0));
         let z = f32_to_bf16_vec(&det_vec(m * vh * hd, 5, 1.0));
         let gw = f32_to_bf16_vec(&det_vec(hd, 6, 0.5));
-        let d_x = DeviceBuffer::from_slice(&x).unwrap();
-        let d_z = DeviceBuffer::from_slice(&z).unwrap();
-        let d_gw = DeviceBuffer::from_slice(&gw).unwrap();
-        let d_gout = DeviceBuffer::alloc(m * vh * hd * 2).unwrap();
+        let mut d_x = up(&stream, &x);
+        let mut d_z = up(&stream, &z);
+        let mut d_gw = up(&stream, &gw);
+        let mut d_gout = zeros::<bf16>(&stream, m * vh * hd);
 
-        unsafe {
-            cuda_check(
-                ffi::tusk_rmsnorm_gated_quant(
-                    d_x.as_ptr(),
-                    d_z.as_ptr(),
-                    d_gw.as_ptr(),
-                    d_gout.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    m as i32,
-                    m as i32,
-                    vh as i32,
-                    hd as i32,
-                    eps,
-                    ffi::TUSK_QUANT_BF16,
-                    stream.raw(),
-                ),
-                "rmsnorm_gated_quant",
-            )
-            .unwrap();
-        }
+        norm::rmsnorm_gated_quant(
+            d_x.dev(),
+            d_z.dev(),
+            d_gw.dev(),
+            Some(d_gout.dev_mut()),
+            None,
+            m,
+            m,
+            vh,
+            hd,
+            eps,
+            &stream,
+        )
+        .expect("rmsnorm_gated_quant");
         stream.synchronize().unwrap();
         let mut ggot = vec![bf16::ZERO; m * vh * hd];
-        d_gout.copy_to_host(&mut ggot).unwrap();
+        read(&stream, d_gout.dev(), &mut ggot).unwrap();
 
         for r in 0..m {
             for hi in 0..vh {
@@ -1061,7 +1039,7 @@ mod gpu_tests {
     #[test]
     fn test_gpu_gdn_prefix_plus_suffix_equals_full_sequence() {
         let _ = init_device(0).unwrap();
-        let stream = CudaStream::new().unwrap();
+        let stream = new_stream().unwrap();
 
         let p_len = 13usize;
         let s_len = 9usize;
@@ -1079,175 +1057,173 @@ mod gpu_tests {
         let a_log = f32_to_bf16_vec(&det_vec(vh, 25, 0.5));
         let dt_bias = f32_to_bf16_vec(&det_vec(vh, 26, 0.2));
 
-        let d_conv_w = DeviceBuffer::from_slice(&conv_w).unwrap();
-        let d_a_log = DeviceBuffer::from_slice(&a_log).unwrap();
-        let d_dt_bias = DeviceBuffer::from_slice(&dt_bias).unwrap();
+        let mut d_conv_w = up(&stream, &conv_w);
+        let mut d_a_log = up(&stream, &a_log);
+        let mut d_dt_bias = up(&stream, &dt_bias);
 
         // --- Path A: Full sequence [0 .. P+S) ---
-        let d_qkvz_full = DeviceBuffer::from_slice(&qkvz_all).unwrap();
-        let d_a_full = DeviceBuffer::from_slice(&a_all).unwrap();
-        let d_b_full = DeviceBuffer::from_slice(&b_all).unwrap();
-        let d_conv_st_full = DeviceBuffer::alloc(cd * 3 * 2).unwrap();
-        let d_q_full = DeviceBuffer::alloc(total * kd * 2).unwrap();
-        let d_k_full = DeviceBuffer::alloc(total * kd * 2).unwrap();
-        let d_v_full = DeviceBuffer::alloc(total * vd * 2).unwrap();
-        let d_z_full = DeviceBuffer::alloc(total * vd * 2).unwrap();
-        let d_cu_full = DeviceBuffer::from_slice(&[0i32, total as i32]).unwrap();
-        let d_out_full = DeviceBuffer::alloc(total * vd * 2).unwrap();
+        let mut d_qkvz_full = up(&stream, &qkvz_all);
+        let mut d_a_full = up(&stream, &a_all);
+        let mut d_b_full = up(&stream, &b_all);
+        let mut d_conv_st_full = zeros::<bf16>(&stream, cd * 3);
+        let mut d_q_full = zeros::<bf16>(&stream, total * kd);
+        let mut d_k_full = zeros::<bf16>(&stream, total * kd);
+        let mut d_v_full = zeros::<bf16>(&stream, total * vd);
+        let mut d_z_full = zeros::<bf16>(&stream, total * vd);
+        let mut d_cu_full = up(&stream, &[0i32, total as i32]);
+        let mut d_out_full = zeros::<bf16>(&stream, total * vd);
 
+        // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
+        // which outlive the launches (the stream is synchronized before they drop).
         unsafe {
-            cuda_check(
-                ffi::tusk_gdn_conv1d_prefix(
-                    d_qkvz_full.as_ptr(),
-                    d_conv_w.as_ptr(),
-                    d_conv_st_full.as_mut_ptr(),
-                    d_q_full.as_mut_ptr(),
-                    d_k_full.as_mut_ptr(),
-                    d_v_full.as_mut_ptr(),
-                    d_z_full.as_mut_ptr(),
-                    total as i32,
-                    kd as i32,
-                    vd as i32,
-                    stream.raw(),
-                ),
-                "gdn_conv_full",
+            gdn::gdn_conv1d_prefix(
+                d_qkvz_full.dev(),
+                d_conv_w.dev(),
+                Some(d_conv_st_full.dev_mut()),
+                ConvOut {
+                    q: d_q_full.dev_mut(),
+                    k: d_k_full.dev_mut(),
+                    v: d_v_full.dev_mut(),
+                    z: d_z_full.dev_mut(),
+                },
+                total,
+                kd,
+                vd,
+                &stream,
             )
-            .unwrap();
-            cuda_check(
-                ffi::tusk_gdn_recurrence(
-                    d_q_full.as_ptr(),
-                    d_k_full.as_ptr(),
-                    d_v_full.as_ptr(),
-                    d_a_full.as_ptr(),
-                    d_b_full.as_ptr(),
-                    d_a_log.as_ptr(),
-                    d_dt_bias.as_ptr(),
-                    d_cu_full.as_ptr() as *const i32,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    d_out_full.as_mut_ptr(),
-                    1,
-                    kh as i32,
-                    vh as i32,
-                    stream.raw(),
-                ),
-                "gdn_rec_full",
+            .expect("gdn_conv_full");
+            gdn::gdn_recurrence(
+                RecurrenceIn {
+                    q: d_q_full.dev(),
+                    k: d_k_full.dev(),
+                    v: d_v_full.dev(),
+                    a_proj: d_a_full.dev(),
+                    b_proj: d_b_full.dev(),
+                    a_log: d_a_log.dev(),
+                    dt_bias: d_dt_bias.dev(),
+                },
+                d_cu_full.dev(),
+                None,
+                None,
+                d_out_full.dev_mut(),
+                1,
+                kh,
+                vh,
+                &stream,
             )
-            .unwrap();
+            .expect("gdn_rec_full");
         }
 
         // --- Path B: Split Prefix [0..P) -> cached conv_state + rec_state -> Ragged Suffix [P..P+S) ---
-        let d_qkvz_p = DeviceBuffer::from_slice(&qkvz_all[..p_len * (cd + vd)]).unwrap();
-        let d_a_p = DeviceBuffer::from_slice(&a_all[..p_len * vh]).unwrap();
-        let d_b_p = DeviceBuffer::from_slice(&b_all[..p_len * vh]).unwrap();
-        let d_conv_st_p = DeviceBuffer::alloc(cd * 3 * 2).unwrap();
-        let d_rec_st_p = DeviceBuffer::alloc(vh * 128 * 128 * 4).unwrap();
-        let d_q_p = DeviceBuffer::alloc(p_len * kd * 2).unwrap();
-        let d_k_p = DeviceBuffer::alloc(p_len * kd * 2).unwrap();
-        let d_v_p = DeviceBuffer::alloc(p_len * vd * 2).unwrap();
-        let d_z_p = DeviceBuffer::alloc(p_len * vd * 2).unwrap();
-        let d_cu_p = DeviceBuffer::from_slice(&[0i32, p_len as i32]).unwrap();
-        let d_out_p = DeviceBuffer::alloc(p_len * vd * 2).unwrap();
+        let mut d_qkvz_p = up(&stream, &qkvz_all[..p_len * (cd + vd)]);
+        let mut d_a_p = up(&stream, &a_all[..p_len * vh]);
+        let mut d_b_p = up(&stream, &b_all[..p_len * vh]);
+        let mut d_conv_st_p = zeros::<bf16>(&stream, cd * 3);
+        let mut d_rec_st_p = zeros::<f32>(&stream, vh * 128 * 128);
+        let mut d_q_p = zeros::<bf16>(&stream, p_len * kd);
+        let mut d_k_p = zeros::<bf16>(&stream, p_len * kd);
+        let mut d_v_p = zeros::<bf16>(&stream, p_len * vd);
+        let mut d_z_p = zeros::<bf16>(&stream, p_len * vd);
+        let mut d_cu_p = up(&stream, &[0i32, p_len as i32]);
+        let mut d_out_p = zeros::<bf16>(&stream, p_len * vd);
 
-        let d_qkvz_s = DeviceBuffer::from_slice(&qkvz_all[p_len * (cd + vd)..]).unwrap();
-        let d_a_s = DeviceBuffer::from_slice(&a_all[p_len * vh..]).unwrap();
-        let d_b_s = DeviceBuffer::from_slice(&b_all[p_len * vh..]).unwrap();
-        let d_q_s = DeviceBuffer::alloc(s_len * kd * 2).unwrap();
-        let d_k_s = DeviceBuffer::alloc(s_len * kd * 2).unwrap();
-        let d_v_s = DeviceBuffer::alloc(s_len * vd * 2).unwrap();
-        let d_z_s = DeviceBuffer::alloc(s_len * vd * 2).unwrap();
-        let d_cu_s = DeviceBuffer::from_slice(&[0i32, s_len as i32]).unwrap();
-        let d_t2b = DeviceBuffer::from_slice(&vec![0i32; s_len]).unwrap();
-        let d_conv_ptrs = DeviceBuffer::from_slice(&[d_conv_st_p.as_ptr()]).unwrap();
-        let d_rec_ptrs = DeviceBuffer::from_slice(&[d_rec_st_p.as_ptr() as *const f32]).unwrap();
-        let d_out_s = DeviceBuffer::alloc(s_len * vd * 2).unwrap();
+        let mut d_qkvz_s = up(&stream, &qkvz_all[p_len * (cd + vd)..]);
+        let mut d_a_s = up(&stream, &a_all[p_len * vh..]);
+        let mut d_b_s = up(&stream, &b_all[p_len * vh..]);
+        let mut d_q_s = zeros::<bf16>(&stream, s_len * kd);
+        let mut d_k_s = zeros::<bf16>(&stream, s_len * kd);
+        let mut d_v_s = zeros::<bf16>(&stream, s_len * vd);
+        let mut d_z_s = zeros::<bf16>(&stream, s_len * vd);
+        let mut d_cu_s = up(&stream, &[0i32, s_len as i32]);
+        let mut d_t2b = up(&stream, &vec![0i32; s_len]);
+        let mut d_conv_ptrs = up(&stream, &[d_conv_st_p.dev().addr()]);
+        let mut d_rec_ptrs = up(&stream, &[d_rec_st_p.dev().addr()]);
+        let mut d_out_s = zeros::<bf16>(&stream, s_len * vd);
 
+        // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
+        // which outlive the launches (the stream is synchronized before they drop).
         unsafe {
-            cuda_check(
-                ffi::tusk_gdn_conv1d_prefix(
-                    d_qkvz_p.as_ptr(),
-                    d_conv_w.as_ptr(),
-                    d_conv_st_p.as_mut_ptr(),
-                    d_q_p.as_mut_ptr(),
-                    d_k_p.as_mut_ptr(),
-                    d_v_p.as_mut_ptr(),
-                    d_z_p.as_mut_ptr(),
-                    p_len as i32,
-                    kd as i32,
-                    vd as i32,
-                    stream.raw(),
-                ),
-                "gdn_conv_p",
+            gdn::gdn_conv1d_prefix(
+                d_qkvz_p.dev(),
+                d_conv_w.dev(),
+                Some(d_conv_st_p.dev_mut()),
+                ConvOut {
+                    q: d_q_p.dev_mut(),
+                    k: d_k_p.dev_mut(),
+                    v: d_v_p.dev_mut(),
+                    z: d_z_p.dev_mut(),
+                },
+                p_len,
+                kd,
+                vd,
+                &stream,
             )
-            .unwrap();
-            cuda_check(
-                ffi::tusk_gdn_recurrence(
-                    d_q_p.as_ptr(),
-                    d_k_p.as_ptr(),
-                    d_v_p.as_ptr(),
-                    d_a_p.as_ptr(),
-                    d_b_p.as_ptr(),
-                    d_a_log.as_ptr(),
-                    d_dt_bias.as_ptr(),
-                    d_cu_p.as_ptr() as *const i32,
-                    std::ptr::null(),
-                    d_rec_st_p.as_mut_ptr() as *mut f32,
-                    d_out_p.as_mut_ptr(),
-                    1,
-                    kh as i32,
-                    vh as i32,
-                    stream.raw(),
-                ),
-                "gdn_rec_p",
+            .expect("gdn_conv_p");
+            gdn::gdn_recurrence(
+                RecurrenceIn {
+                    q: d_q_p.dev(),
+                    k: d_k_p.dev(),
+                    v: d_v_p.dev(),
+                    a_proj: d_a_p.dev(),
+                    b_proj: d_b_p.dev(),
+                    a_log: d_a_log.dev(),
+                    dt_bias: d_dt_bias.dev(),
+                },
+                d_cu_p.dev(),
+                None,
+                Some(d_rec_st_p.dev_mut()),
+                d_out_p.dev_mut(),
+                1,
+                kh,
+                vh,
+                &stream,
             )
-            .unwrap();
-            cuda_check(
-                ffi::tusk_gdn_conv1d_suffix_ragged(
-                    d_qkvz_s.as_ptr(),
-                    d_conv_w.as_ptr(),
-                    d_cu_s.as_ptr() as *const i32,
-                    d_t2b.as_ptr() as *const i32,
-                    d_conv_ptrs.as_ptr() as *const *const c_void,
-                    d_q_s.as_mut_ptr(),
-                    d_k_s.as_mut_ptr(),
-                    d_v_s.as_mut_ptr(),
-                    d_z_s.as_mut_ptr(),
-                    s_len as i32,
-                    kd as i32,
-                    vd as i32,
-                    stream.raw(),
-                ),
-                "gdn_conv_s",
+            .expect("gdn_rec_p");
+            gdn::gdn_conv1d_suffix_ragged(
+                d_qkvz_s.dev(),
+                d_conv_w.dev(),
+                d_cu_s.dev(),
+                d_t2b.dev(),
+                d_conv_ptrs.dev(),
+                ConvOut {
+                    q: d_q_s.dev_mut(),
+                    k: d_k_s.dev_mut(),
+                    v: d_v_s.dev_mut(),
+                    z: d_z_s.dev_mut(),
+                },
+                s_len,
+                kd,
+                vd,
+                &stream,
             )
-            .unwrap();
-            cuda_check(
-                ffi::tusk_gdn_recurrence(
-                    d_q_s.as_ptr(),
-                    d_k_s.as_ptr(),
-                    d_v_s.as_ptr(),
-                    d_a_s.as_ptr(),
-                    d_b_s.as_ptr(),
-                    d_a_log.as_ptr(),
-                    d_dt_bias.as_ptr(),
-                    d_cu_s.as_ptr() as *const i32,
-                    d_rec_ptrs.as_ptr() as *const *const f32,
-                    std::ptr::null_mut(),
-                    d_out_s.as_mut_ptr(),
-                    1,
-                    kh as i32,
-                    vh as i32,
-                    stream.raw(),
-                ),
-                "gdn_rec_s",
+            .expect("gdn_conv_s");
+            gdn::gdn_recurrence(
+                RecurrenceIn {
+                    q: d_q_s.dev(),
+                    k: d_k_s.dev(),
+                    v: d_v_s.dev(),
+                    a_proj: d_a_s.dev(),
+                    b_proj: d_b_s.dev(),
+                    a_log: d_a_log.dev(),
+                    dt_bias: d_dt_bias.dev(),
+                },
+                d_cu_s.dev(),
+                Some(d_rec_ptrs.dev()),
+                None,
+                d_out_s.dev_mut(),
+                1,
+                kh,
+                vh,
+                &stream,
             )
-            .unwrap();
+            .expect("gdn_rec_s");
         }
         stream.synchronize().unwrap();
 
         let mut h_full = vec![bf16::ZERO; total * vd];
         let mut h_suf = vec![bf16::ZERO; s_len * vd];
-        d_out_full.copy_to_host(&mut h_full).unwrap();
-        d_out_s.copy_to_host(&mut h_suf).unwrap();
+        read(&stream, d_out_full.dev(), &mut h_full).unwrap();
+        read(&stream, d_out_s.dev(), &mut h_suf).unwrap();
 
         let mut max_diff = 0.0_f32;
         for i in 0..(s_len * vd) {
@@ -1270,7 +1246,7 @@ mod gpu_tests {
 
     fn attn_splitkv_vs_reference(qh: usize, kvh: usize) {
         let _ = init_device(0).unwrap();
-        let stream = CudaStream::new().unwrap();
+        let stream = new_stream().unwrap();
 
         let p_len = 19usize;
         let s_len = 11usize;
@@ -1290,69 +1266,67 @@ mod gpu_tests {
         let ks = f32_to_bf16_vec(&det_vec(s_len * kvh * hd, 37, 0.35));
         let vs = f32_to_bf16_vec(&det_vec(s_len * kvh * hd, 38, 0.35));
 
-        let d_kp = DeviceBuffer::from_slice(&kp).unwrap();
-        let d_vp = DeviceBuffer::from_slice(&vp).unwrap();
-        let d_qp = DeviceBuffer::from_slice(&qp).unwrap();
-        let d_gp = DeviceBuffer::from_slice(&gp).unwrap();
-        let d_op = DeviceBuffer::alloc(p_len * qh * hd * 2).unwrap();
+        let mut d_kp = up(&stream, &kp);
+        let mut d_vp = up(&stream, &vp);
+        let mut d_qp = up(&stream, &qp);
+        let mut d_gp = up(&stream, &gp);
+        let mut d_op = zeros::<bf16>(&stream, p_len * qh * hd);
 
-        let d_qs = DeviceBuffer::from_slice(&qs).unwrap();
-        let d_gs = DeviceBuffer::from_slice(&gs).unwrap();
-        let d_ks = DeviceBuffer::from_slice(&ks).unwrap();
-        let d_vs = DeviceBuffer::from_slice(&vs).unwrap();
-        let d_os = DeviceBuffer::alloc(s_len * qh * hd * 2).unwrap();
+        let mut d_qs = up(&stream, &qs);
+        let mut d_gs = up(&stream, &gs);
+        let mut d_ks = up(&stream, &ks);
+        let mut d_vs = up(&stream, &vs);
+        let mut d_os = zeros::<bf16>(&stream, s_len * qh * hd);
 
-        let d_cu = DeviceBuffer::from_slice(&[0i32, s_len as i32]).unwrap();
-        let d_plens = DeviceBuffer::from_slice(&[p_len as i32]).unwrap();
-        let d_kptrs = DeviceBuffer::from_slice(&[d_kp.as_ptr()]).unwrap();
-        let d_vptrs = DeviceBuffer::from_slice(&[d_vp.as_ptr()]).unwrap();
+        let mut d_cu = up(&stream, &[0i32, s_len as i32]);
+        let mut d_plens = up(&stream, &[p_len as i32]);
+        let mut d_kptrs = up(&stream, &[d_kp.dev().addr()]);
+        let mut d_vptrs = up(&stream, &[d_vp.dev().addr()]);
 
         for is_causal in [0i32, 1i32] {
+            // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
+            // which outlive the launches (the stream is synchronized before they drop).
             unsafe {
-                cuda_check(
-                    ffi::tusk_attn_prefill_d256(
-                        d_qp.as_ptr(),
-                        d_gp.as_ptr(),
-                        d_kp.as_ptr(),
-                        d_vp.as_ptr(),
-                        d_op.as_mut_ptr(),
-                        p_len as i32,
-                        qh as i32,
-                        kvh as i32,
-                        is_causal,
-                        stream.raw(),
-                    ),
-                    "attn_prefill_d256",
+                attention::attn_prefill_d256(
+                    d_qp.dev(),
+                    d_gp.dev(),
+                    d_kp.dev(),
+                    d_vp.dev(),
+                    d_op.dev_mut(),
+                    p_len,
+                    qh,
+                    kvh,
+                    is_causal != 0,
+                    &stream,
                 )
-                .unwrap();
-                cuda_check(
-                    ffi::tusk_attn_suffix_splitkv_d256(
-                        d_qs.as_ptr(),
-                        d_gs.as_ptr(),
-                        d_ks.as_ptr(),
-                        d_vs.as_ptr(),
-                        d_cu.as_ptr() as *const i32,
-                        d_plens.as_ptr() as *const i32,
-                        d_kptrs.as_ptr() as *const *const c_void,
-                        d_vptrs.as_ptr() as *const *const c_void,
-                        d_os.as_mut_ptr(),
-                        1,
-                        s_len as i32,
-                        qh as i32,
-                        kvh as i32,
-                        is_causal,
-                        stream.raw(),
-                    ),
-                    "attn_suffix_splitkv_d256",
+                .expect("attn_prefill_d256");
+                attention::attn_suffix_splitkv_d256(
+                    SuffixIn {
+                        q: d_qs.dev(),
+                        gate: d_gs.dev(),
+                        k: d_ks.dev(),
+                        v: d_vs.dev(),
+                    },
+                    d_cu.dev(),
+                    d_plens.dev(),
+                    d_kptrs.dev(),
+                    d_vptrs.dev(),
+                    d_os.dev_mut(),
+                    1,
+                    s_len,
+                    qh,
+                    kvh,
+                    is_causal != 0,
+                    &stream,
                 )
-                .unwrap();
+                .expect("attn_suffix_splitkv_d256");
             }
             stream.synchronize().unwrap();
 
             let mut hop = vec![bf16::ZERO; p_len * qh * hd];
             let mut hos = vec![bf16::ZERO; s_len * qh * hd];
-            d_op.copy_to_host(&mut hop).unwrap();
-            d_os.copy_to_host(&mut hos).unwrap();
+            read(&stream, d_op.dev(), &mut hop).unwrap();
+            read(&stream, d_os.dev(), &mut hos).unwrap();
 
             // Verify prefix output against CPU fp64 reference
             let mut max_p_err = 0.0_f64;
@@ -1457,7 +1431,7 @@ mod gpu_tests {
     /// BF16 GEMM with weight `[n, k]`: all rows packed in one call vs each branch alone; returns per
     /// branch the max |packed - solo|.
     fn bf16_packed_vs_solo(
-        stream: &CudaStream,
+        stream: &Stream,
         cublas: &CublasContext,
         lens: &[usize],
         n: usize,
@@ -1466,26 +1440,15 @@ mod gpu_tests {
         let total_t: usize = lens.iter().sum();
         let w_bf16 = f32_to_bf16_vec(&det_vec(n * k, 201, 0.2));
         let x_bf16 = f32_to_bf16_vec(&det_vec(total_t * k, 202, 1.0));
-        let d_w = DeviceBuffer::from_slice(&w_bf16).unwrap();
+        let mut d_w = up(stream, &w_bf16);
         let run = |x: &[bf16], rows: usize| -> Vec<bf16> {
-            let d_x = DeviceBuffer::from_slice(x).unwrap();
-            let d_y = DeviceBuffer::alloc(rows * n * 2).unwrap();
-            let rc = unsafe {
-                ffi::tusk_gemm_bf16(
-                    cublas.raw(),
-                    d_x.as_ptr(),
-                    d_w.as_ptr(),
-                    d_y.as_mut_ptr(),
-                    rows as i32,
-                    n as i32,
-                    k as i32,
-                    stream.raw(),
-                )
-            };
-            assert_eq!(rc, 0, "BF16 GEMM failed");
+            let mut d_x = up(stream, x);
+            let mut d_y = zeros::<bf16>(stream, rows * n);
+            let rc = cublas.gemm_bf16(d_x.dev(), d_w.dev(), d_y.dev_mut(), rows, n, k, stream);
+            rc.unwrap_or_else(|e| panic!("BF16 GEMM failed: {e:#}"));
             stream.synchronize().unwrap();
             let mut y = vec![bf16::ZERO; rows * n];
-            d_y.copy_to_host(&mut y).unwrap();
+            read(stream, d_y.dev(), &mut y).unwrap();
             y
         };
         let packed = run(&x_bf16, total_t);
@@ -1508,7 +1471,7 @@ mod gpu_tests {
     /// returns per branch the max |packed - solo| over its outputs.
     fn w8a8_packed_vs_solo(
         fp8: bool,
-        stream: &CudaStream,
+        stream: &Stream,
         cublas: &CublasContext,
         lens: &[usize],
         n: usize,
@@ -1518,96 +1481,81 @@ mod gpu_tests {
         let (seed_w, seed_x) = if fp8 { (301, 302) } else { (101, 102) };
         let w_bf16 = f32_to_bf16_vec(&det_vec(n * k, seed_w, 0.2));
         let x_bf16 = f32_to_bf16_vec(&det_vec(total_t * k, seed_x, 1.0));
-        let d_w = DeviceBuffer::from_slice(&w_bf16).unwrap();
-        let d_wq = DeviceBuffer::alloc(n * k).unwrap();
-        let d_sw = DeviceBuffer::alloc(n * 4).unwrap();
-        unsafe {
-            let st = if fp8 {
-                ffi::tusk_quantize_rows_fp8(
-                    d_w.as_ptr(),
-                    d_wq.as_mut_ptr(),
-                    d_sw.as_mut_ptr() as *mut f32,
-                    n as i32,
-                    k as i32,
-                    stream.raw(),
-                )
-            } else {
-                ffi::tusk_hadamard_quantize_rows_int8(
-                    d_w.as_ptr(),
-                    d_wq.as_mut_ptr(),
-                    d_sw.as_mut_ptr() as *mut f32,
-                    n as i32,
-                    n as i32,
-                    k as i32,
-                    stream.raw(),
-                )
-            };
-            cuda_check(st, "quantize weights").unwrap();
-        }
+        let mut d_w = up(stream, &w_bf16);
+        let mut d_wq = zeros::<u8>(stream, n * k);
+        let mut d_sw = zeros::<f32>(stream, n);
+        let st = if fp8 {
+            quant::quantize_rows_fp8(d_w.dev(), d_wq.dev_mut(), d_sw.dev_mut(), n, k, stream)
+        } else {
+            quant::hadamard_quantize_rows_int8(
+                d_w.dev(),
+                d_wq.dev_mut(),
+                d_sw.dev_mut(),
+                n,
+                n,
+                k,
+                stream,
+            )
+        };
+        st.expect("quantize weights");
 
         // Quantizes `rows` tokens of x and multiplies them by W, returning bf16 [rows, n].
         let run = |x: &[bf16], rows: usize| -> Vec<bf16> {
-            let d_x = DeviceBuffer::from_slice(x).unwrap();
-            let d_xq = DeviceBuffer::alloc(rows * k).unwrap();
-            let d_sx = DeviceBuffer::alloc(rows * 4).unwrap();
-            let d_y = DeviceBuffer::alloc(rows * n * 2).unwrap();
-            unsafe {
-                let st = if fp8 {
-                    ffi::tusk_quantize_tokens_fp8(
-                        d_x.as_ptr(),
-                        d_xq.as_mut_ptr(),
-                        d_sx.as_mut_ptr() as *mut f32,
-                        rows as i32,
-                        rows as i32,
-                        k as i32,
-                        stream.raw(),
-                    )
-                } else {
-                    ffi::tusk_hadamard_quantize_rows_int8(
-                        d_x.as_ptr(),
-                        d_xq.as_mut_ptr(),
-                        d_sx.as_mut_ptr() as *mut f32,
-                        rows as i32,
-                        rows as i32,
-                        k as i32,
-                        stream.raw(),
-                    )
-                };
-                cuda_check(st, "quantize tokens").unwrap();
-                let rc = if fp8 {
-                    ffi::tusk_gemm_fp8_w8a8(
-                        cublas.raw(),
-                        d_xq.as_ptr(),
-                        d_sx.as_ptr() as *const f32,
-                        d_wq.as_ptr(),
-                        d_sw.as_ptr() as *const f32,
-                        d_y.as_mut_ptr(),
-                        rows as i32,
-                        rows as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    )
-                } else {
-                    ffi::tusk_gemm_int8_w8a8(
-                        cublas.raw(),
-                        d_xq.as_ptr(),
-                        d_sx.as_ptr() as *const f32,
-                        d_wq.as_ptr(),
-                        d_sw.as_ptr() as *const f32,
-                        d_y.as_mut_ptr(),
-                        rows as i32,
-                        rows as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    )
-                };
-                assert_eq!(rc, 0, "W8A8 GEMM failed (fp8={fp8})");
-            }
+            let mut d_x = up(stream, x);
+            let mut d_xq = zeros::<u8>(stream, rows * k);
+            let mut d_sx = zeros::<f32>(stream, rows);
+            let mut d_y = zeros::<bf16>(stream, rows * n);
+            let st = if fp8 {
+                quant::quantize_tokens_fp8(
+                    d_x.dev(),
+                    d_xq.dev_mut(),
+                    d_sx.dev_mut(),
+                    rows,
+                    rows,
+                    k,
+                    stream,
+                )
+            } else {
+                quant::hadamard_quantize_rows_int8(
+                    d_x.dev(),
+                    d_xq.dev_mut(),
+                    d_sx.dev_mut(),
+                    rows,
+                    rows,
+                    k,
+                    stream,
+                )
+            };
+            st.expect("quantize tokens");
+            let rc = if fp8 {
+                cublas.gemm_w8a8(
+                    QuantMode::Fp8,
+                    (d_xq.dev(), d_sx.dev()),
+                    (d_wq.dev(), d_sw.dev()),
+                    d_y.dev_mut(),
+                    rows,
+                    rows,
+                    n,
+                    k,
+                    stream,
+                )
+            } else {
+                cublas.gemm_w8a8(
+                    QuantMode::Int8,
+                    (d_xq.dev(), d_sx.dev()),
+                    (d_wq.dev(), d_sw.dev()),
+                    d_y.dev_mut(),
+                    rows,
+                    rows,
+                    n,
+                    k,
+                    stream,
+                )
+            };
+            rc.unwrap_or_else(|e| panic!("W8A8 GEMM failed (fp8={fp8}): {e:#}"));
             stream.synchronize().unwrap();
             let mut y = vec![bf16::ZERO; rows * n];
-            d_y.copy_to_host(&mut y).unwrap();
+            read(stream, d_y.dev(), &mut y).unwrap();
             y
         };
 
@@ -1634,8 +1582,8 @@ mod gpu_tests {
     #[ignore]
     fn bench_hadamard_quantize_bandwidth() {
         let _ = init_device(0).unwrap();
-        let stream = CudaStream::new().unwrap();
-        let time = |f: &dyn Fn()| {
+        let stream = new_stream().unwrap();
+        let time = |f: &mut dyn FnMut()| {
             for _ in 0..5 {
                 f();
             }
@@ -1654,34 +1602,35 @@ mod gpu_tests {
         );
         for &k in &[4096usize, 12288] {
             for &m in &[63usize, 228, 629, 2105] {
-                let x =
-                    DeviceBuffer::from_slice(&f32_to_bf16_vec(&det_vec(m * k, 3, 1.0))).unwrap();
-                let q = DeviceBuffer::alloc(m * k).unwrap();
-                let s = DeviceBuffer::alloc(m * 4).unwrap();
+                let x = up(&stream, &f32_to_bf16_vec(&det_vec(m * k, 3, 1.0)));
+                let mut q = zeros::<u8>(&stream, m * k);
+                let mut s = zeros::<f32>(&stream, m);
                 let bytes = (m * k * 3 + m * 4) as f64; // bf16 in, int8 + scales out
-                let t_kernel = time(&|| unsafe {
-                    ffi::tusk_hadamard_quantize_rows_int8(
-                        x.as_ptr(),
-                        q.as_mut_ptr(),
-                        s.as_mut_ptr() as *mut f32,
-                        m as i32,
-                        m as i32,
-                        k as i32,
-                        stream.raw(),
-                    );
+                let t_kernel = time(&mut || {
+                    quant::hadamard_quantize_rows_int8(
+                        x.dev(),
+                        q.dev_mut(),
+                        s.dev_mut(),
+                        m,
+                        m,
+                        k,
+                        &stream,
+                    )
+                    .unwrap();
                 });
                 // Same traffic as a plain copy: read m*k*2 bytes, write m*k bytes (copy half of x
                 // twice would double-count writes), so copy m*k*1.5 bytes each way.
-                let dst = DeviceBuffer::alloc(m * k * 2).unwrap();
+                let mut dst = zeros::<bf16>(&stream, m * k);
                 let copy_bytes = m * k * 3 / 2;
-                let t_copy = time(&|| unsafe {
-                    ffi::cudaMemcpyAsync(
-                        dst.as_mut_ptr(),
-                        x.as_ptr(),
-                        copy_bytes,
-                        ffi::CUDA_MEMCPY_DEVICE_TO_DEVICE,
-                        stream.raw(),
-                    );
+                let t_copy = time(&mut || {
+                    // SAFETY: the first `copy_bytes` bytes of each buffer, used by nothing else.
+                    let (src, mut d) = unsafe {
+                        (
+                            crate::cuda::Dev::<u8>::from_raw(x.dev().addr(), copy_bytes),
+                            crate::cuda::DevMut::<u8>::from_raw(dst.dev().addr(), copy_bytes),
+                        )
+                    };
+                    crate::cuda::copy(&stream, src, &mut d).unwrap();
                 });
                 let gbs = bytes / t_kernel / 1e9;
                 let copy_gbs = (2 * copy_bytes) as f64 / t_copy / 1e9;
@@ -1715,7 +1664,7 @@ mod gpu_tests {
             println!("skipped: sm_{} has no FP8 tensor cores", gpu.sm_code());
             return;
         }
-        let stream = CudaStream::new().unwrap();
+        let stream = new_stream().unwrap();
         let cublas = CublasContext::new(0).unwrap();
         for &(m, n, k) in &[
             (109usize, 512usize, 4096usize),
@@ -1724,67 +1673,36 @@ mod gpu_tests {
         ] {
             let w = f32_to_bf16_vec(&det_vec(n * k, 17, 0.05));
             let x = f32_to_bf16_vec(&det_vec(m * k, 18, 1.0));
-            let d_w = DeviceBuffer::from_slice(&w).unwrap();
-            let d_x = DeviceBuffer::from_slice(&x).unwrap();
-            let (d_wq, d_sw) = (
-                DeviceBuffer::alloc(n * k).unwrap(),
-                DeviceBuffer::alloc(n * 4).unwrap(),
+            let mut d_w = up(&stream, &w);
+            let mut d_x = up(&stream, &x);
+            let (mut d_wq, mut d_sw) = (zeros::<u8>(&stream, n * k), zeros::<f32>(&stream, n));
+            let (mut d_xq, mut d_sx) = (zeros::<u8>(&stream, m * k), zeros::<f32>(&stream, m));
+            let mut d_y = zeros::<bf16>(&stream, m * n);
+            quant::quantize_rows_fp8(d_w.dev(), d_wq.dev_mut(), d_sw.dev_mut(), n, k, &stream)
+                .expect("qw");
+            quant::quantize_tokens_fp8(d_x.dev(), d_xq.dev_mut(), d_sx.dev_mut(), m, m, k, &stream)
+                .expect("qx");
+            let rc = cublas.gemm_w8a8(
+                QuantMode::Fp8,
+                (d_xq.dev(), d_sx.dev()),
+                (d_wq.dev(), d_sw.dev()),
+                d_y.dev_mut(),
+                m,
+                m,
+                n,
+                k,
+                &stream,
             );
-            let (d_xq, d_sx) = (
-                DeviceBuffer::alloc(m * k).unwrap(),
-                DeviceBuffer::alloc(m * 4).unwrap(),
-            );
-            let d_y = DeviceBuffer::alloc(m * n * 2).unwrap();
-            unsafe {
-                cuda_check(
-                    ffi::tusk_quantize_rows_fp8(
-                        d_w.as_ptr(),
-                        d_wq.as_mut_ptr(),
-                        d_sw.as_mut_ptr() as *mut f32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    ),
-                    "qw",
-                )
-                .unwrap();
-                cuda_check(
-                    ffi::tusk_quantize_tokens_fp8(
-                        d_x.as_ptr(),
-                        d_xq.as_mut_ptr(),
-                        d_sx.as_mut_ptr() as *mut f32,
-                        m as i32,
-                        m as i32,
-                        k as i32,
-                        stream.raw(),
-                    ),
-                    "qx",
-                )
-                .unwrap();
-                let rc = ffi::tusk_gemm_fp8_w8a8(
-                    cublas.raw(),
-                    d_xq.as_ptr(),
-                    d_sx.as_ptr() as *const f32,
-                    d_wq.as_ptr(),
-                    d_sw.as_ptr() as *const f32,
-                    d_y.as_mut_ptr(),
-                    m as i32,
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                    stream.raw(),
-                );
-                assert_eq!(rc, 0);
-            }
+            rc.unwrap();
             stream.synchronize().unwrap();
             let (mut wq, mut xq) = (vec![0u8; n * k], vec![0u8; m * k]);
             let (mut sw, mut sx) = (vec![0f32; n], vec![0f32; m]);
             let mut y = vec![bf16::ZERO; m * n];
-            d_wq.copy_to_host(&mut wq).unwrap();
-            d_xq.copy_to_host(&mut xq).unwrap();
-            d_sw.copy_to_host(&mut sw).unwrap();
-            d_sx.copy_to_host(&mut sx).unwrap();
-            d_y.copy_to_host(&mut y).unwrap();
+            read(&stream, d_wq.dev(), &mut wq).unwrap();
+            read(&stream, d_xq.dev(), &mut xq).unwrap();
+            read(&stream, d_sw.dev(), &mut sw).unwrap();
+            read(&stream, d_sx.dev(), &mut sx).unwrap();
+            read(&stream, d_y.dev(), &mut y).unwrap();
             let (wf, xf): (Vec<f64>, Vec<f64>) = (
                 wq.iter().map(|&b| e4m3_to_f64(b)).collect(),
                 xq.iter().map(|&b| e4m3_to_f64(b)).collect(),
@@ -1821,10 +1739,10 @@ mod gpu_tests {
     #[ignore]
     fn sweep_w8a8_configs() {
         let gpu = init_device(0).unwrap();
-        let stream = CudaStream::new().unwrap();
-        let n_cfg = unsafe { ffi::tusk_gemm_w8a8_num_configs() };
+        let stream = new_stream().unwrap();
+        let n_cfg = gemm_w8a8::num_configs();
         let cublas = CublasContext::new(0).unwrap();
-        unsafe { ffi::tusk_cublas_set_force_cublaslt(cublas.raw(), 1) };
+        cublas.set_force_cublaslt(true);
         let modes: &[bool] = if gpu.sm_code() >= 89 {
             &[false, true]
         } else {
@@ -1844,49 +1762,30 @@ mod gpu_tests {
         );
         for &fp8 in modes {
             for &(n, k) in &shapes {
-                let w =
-                    DeviceBuffer::from_slice(&f32_to_bf16_vec(&det_vec(n * k, 1, 0.05))).unwrap();
-                let (wq, sw) = (
-                    DeviceBuffer::alloc(n * k).unwrap(),
-                    DeviceBuffer::alloc(n * 4).unwrap(),
-                );
-                unsafe {
-                    if fp8 {
-                        ffi::tusk_quantize_rows_fp8(
-                            w.as_ptr(),
-                            wq.as_mut_ptr(),
-                            sw.as_mut_ptr() as *mut f32,
-                            n as i32,
-                            k as i32,
-                            stream.raw(),
-                        );
-                    } else {
-                        ffi::tusk_hadamard_quantize_rows_int8(
-                            w.as_ptr(),
-                            wq.as_mut_ptr(),
-                            sw.as_mut_ptr() as *mut f32,
-                            n as i32,
-                            n as i32,
-                            k as i32,
-                            stream.raw(),
-                        );
-                    }
+                let w = up(&stream, &f32_to_bf16_vec(&det_vec(n * k, 1, 0.05)));
+                let (mut wq, mut sw) = (zeros::<u8>(&stream, n * k), zeros::<f32>(&stream, n));
+                if fp8 {
+                    quant::quantize_rows_fp8(w.dev(), wq.dev_mut(), sw.dev_mut(), n, k, &stream)
+                } else {
+                    quant::hadamard_quantize_rows_int8(
+                        w.dev(),
+                        wq.dev_mut(),
+                        sw.dev_mut(),
+                        n,
+                        n,
+                        k,
+                        &stream,
+                    )
                 }
+                .unwrap();
                 // Rotate through enough weight copies to exceed the L2 cache (L40S: 96 MB), so each
                 // timed GEMM streams its weights from DRAM as in a real forward pass, where every
                 // layer has different weights. Timing one resident copy overstates small-M speed.
                 let n_copies = ((256usize << 20) / (n * k)).max(2);
-                let copies: Vec<DeviceBuffer> = (0..n_copies)
+                let copies: Vec<CudaSlice<u8>> = (0..n_copies)
                     .map(|_| {
-                        let c = DeviceBuffer::alloc(n * k).unwrap();
-                        unsafe {
-                            ffi::cudaMemcpy(
-                                c.as_mut_ptr(),
-                                wq.as_ptr(),
-                                n * k,
-                                ffi::CUDA_MEMCPY_DEVICE_TO_DEVICE,
-                            );
-                        }
+                        let mut c = zeros::<u8>(&stream, n * k);
+                        crate::cuda::copy(&stream, wq.dev(), &mut c.dev_mut()).unwrap();
                         c
                     })
                     .collect();
@@ -1894,65 +1793,61 @@ mod gpu_tests {
                 let wcopy = || {
                     let i = next_copy.get();
                     next_copy.set(i + 1);
-                    copies[i % copies.len()].as_ptr()
+                    copies[i % copies.len()].dev()
                 };
                 for &m in &ms {
-                    let x = DeviceBuffer::from_slice(&f32_to_bf16_vec(&det_vec(m * k, 2, 1.0)))
+                    let mut x = up(&stream, &f32_to_bf16_vec(&det_vec(m * k, 2, 1.0)));
+                    let (mut xq, mut sx) = (zeros::<u8>(&stream, m * k), zeros::<f32>(&stream, m));
+                    let mut y = zeros::<bf16>(&stream, m * n);
+                    if fp8 {
+                        quant::quantize_tokens_fp8(
+                            x.dev(),
+                            xq.dev_mut(),
+                            sx.dev_mut(),
+                            m,
+                            m,
+                            k,
+                            &stream,
+                        )
                         .unwrap();
-                    let (xq, sx) = (
-                        DeviceBuffer::alloc(m * k).unwrap(),
-                        DeviceBuffer::alloc(m * 4).unwrap(),
-                    );
-                    let y = DeviceBuffer::alloc(m * n * 2).unwrap();
-                    unsafe {
-                        if fp8 {
-                            ffi::tusk_quantize_tokens_fp8(
-                                x.as_ptr(),
-                                xq.as_mut_ptr(),
-                                sx.as_mut_ptr() as *mut f32,
-                                m as i32,
-                                m as i32,
-                                k as i32,
-                                stream.raw(),
-                            );
-                        } else {
-                            ffi::tusk_hadamard_quantize_rows_int8(
-                                x.as_ptr(),
-                                xq.as_mut_ptr(),
-                                sx.as_mut_ptr() as *mut f32,
-                                m as i32,
-                                m as i32,
-                                k as i32,
-                                stream.raw(),
-                            );
-                        }
+                    } else {
+                        quant::hadamard_quantize_rows_int8(
+                            x.dev(),
+                            xq.dev_mut(),
+                            sx.dev_mut(),
+                            m,
+                            m,
+                            k,
+                            &stream,
+                        )
+                        .unwrap();
                     }
                     let mut reference: Option<Vec<bf16>> = None;
                     let mut times = Vec::new();
                     for cfg in 0..n_cfg {
-                        let run = || unsafe {
-                            ffi::tusk_gemm_w8a8_fused_config(
-                                i32::from(fp8),
+                        let run = |y: &mut CudaSlice<bf16>| {
+                            gemm_w8a8::gemm_w8a8_config(
+                                fp8,
                                 cfg,
-                                xq.as_ptr(),
-                                sx.as_ptr() as *const f32,
+                                xq.dev(),
+                                sx.dev(),
                                 wcopy(),
-                                sw.as_ptr() as *const f32,
-                                y.as_mut_ptr(),
-                                m as i32,
-                                n as i32,
-                                k as i32,
-                                stream.raw(),
+                                sw.dev(),
+                                y.dev_mut(),
+                                m,
+                                n,
+                                k,
+                                &stream,
                             )
+                            .unwrap()
                         };
-                        if run() != 0 {
+                        if !run(&mut y) {
                             times.push(f64::NAN); // shape does not fit this configuration
-                            unsafe { ffi::cudaGetLastError() };
                             continue;
                         }
                         stream.synchronize().unwrap();
                         let mut out = vec![bf16::ZERO; m * n];
-                        y.copy_to_host(&mut out).unwrap();
+                        read(&stream, y.dev(), &mut out).unwrap();
                         match &reference {
                             None => reference = Some(out),
                             Some(r) => assert!(
@@ -1961,13 +1856,13 @@ mod gpu_tests {
                             ),
                         }
                         for _ in 0..3 {
-                            run();
+                            run(&mut y);
                         }
                         stream.synchronize().unwrap();
                         let iters = 20;
                         let t0 = std::time::Instant::now();
                         for _ in 0..iters {
-                            run();
+                            run(&mut y);
                         }
                         stream.synchronize().unwrap();
                         times.push(t0.elapsed().as_secs_f64() / iters as f64 * 1e6);
@@ -1977,42 +1872,27 @@ mod gpu_tests {
                         .min_by(|&a, &b| times[a].partial_cmp(&times[b]).unwrap())
                         .unwrap();
                     // cuBLASLt + rescale on the same operands (bit-identical to the fused output for INT8).
-                    let run_lt = || unsafe {
-                        if fp8 {
-                            ffi::tusk_gemm_fp8_w8a8(
-                                cublas.raw(),
-                                xq.as_ptr(),
-                                sx.as_ptr() as *const f32,
-                                wcopy(),
-                                sw.as_ptr() as *const f32,
-                                y.as_mut_ptr(),
-                                m as i32,
-                                m as i32,
-                                n as i32,
-                                k as i32,
-                                stream.raw(),
+                    let mode = if fp8 { QuantMode::Fp8 } else { QuantMode::Int8 };
+                    let run_lt = |y: &mut CudaSlice<bf16>| {
+                        cublas
+                            .gemm_w8a8(
+                                mode,
+                                (xq.dev(), sx.dev()),
+                                (wcopy(), sw.dev()),
+                                y.dev_mut(),
+                                m,
+                                m,
+                                n,
+                                k,
+                                &stream,
                             )
-                        } else {
-                            ffi::tusk_gemm_int8_w8a8(
-                                cublas.raw(),
-                                xq.as_ptr(),
-                                sx.as_ptr() as *const f32,
-                                wcopy(),
-                                sw.as_ptr() as *const f32,
-                                y.as_mut_ptr(),
-                                m as i32,
-                                m as i32,
-                                n as i32,
-                                k as i32,
-                                stream.raw(),
-                            )
-                        }
+                            .unwrap()
                     };
-                    assert_eq!(run_lt(), 0);
+                    run_lt(&mut y);
                     stream.synchronize().unwrap();
                     if !fp8 {
                         let mut out = vec![bf16::ZERO; m * n];
-                        y.copy_to_host(&mut out).unwrap();
+                        read(&stream, y.dev(), &mut out).unwrap();
                         let r = reference.as_ref().unwrap();
                         assert!(
                             r.iter().zip(&out).all(|(a, b)| a.to_bits() == b.to_bits()),
@@ -2020,12 +1900,12 @@ mod gpu_tests {
                         );
                     }
                     for _ in 0..3 {
-                        run_lt();
+                        run_lt(&mut y);
                     }
                     stream.synchronize().unwrap();
                     let t0 = std::time::Instant::now();
                     for _ in 0..20 {
-                        run_lt();
+                        run_lt(&mut y);
                     }
                     stream.synchronize().unwrap();
                     let t_lt = t0.elapsed().as_secs_f64() / 20.0 * 1e6;
@@ -2057,18 +1937,18 @@ mod gpu_tests {
     #[ignore]
     fn bench_gemm_shapes() {
         let gpu = init_device(0).unwrap();
-        let stream = CudaStream::new().unwrap();
+        let stream = new_stream().unwrap();
         let cublas = CublasContext::new(0).unwrap();
         let fp8 = gpu.sm_code() >= 89;
-        let time = |f: &dyn Fn() -> i32| {
+        let time = |f: &mut dyn FnMut() -> anyhow::Result<()>| {
             for _ in 0..3 {
-                assert_eq!(f(), 0);
+                f().unwrap();
             }
             stream.synchronize().unwrap();
             let iters = 20;
             let t0 = std::time::Instant::now();
             for _ in 0..iters {
-                f();
+                f().unwrap();
             }
             stream.synchronize().unwrap();
             t0.elapsed().as_secs_f64() / iters as f64
@@ -2089,123 +1969,95 @@ mod gpu_tests {
             "linear", "M", "int8", "fp8", "bf16"
         );
         for &(name, n, k) in &shapes {
-            let w = DeviceBuffer::from_slice(&f32_to_bf16_vec(&det_vec(n * k, 1, 0.05))).unwrap();
-            let wq = DeviceBuffer::alloc(n * k).unwrap();
-            let sw = DeviceBuffer::alloc(n * 4).unwrap();
-            let wq8 = DeviceBuffer::alloc(n * k).unwrap();
-            let sw8 = DeviceBuffer::alloc(n * 4).unwrap();
-            unsafe {
-                ffi::tusk_hadamard_quantize_rows_int8(
-                    w.as_ptr(),
-                    wq.as_mut_ptr(),
-                    sw.as_mut_ptr() as *mut f32,
-                    n as i32,
-                    n as i32,
-                    k as i32,
-                    stream.raw(),
-                );
-                if fp8 {
-                    ffi::tusk_quantize_rows_fp8(
-                        w.as_ptr(),
-                        wq8.as_mut_ptr(),
-                        sw8.as_mut_ptr() as *mut f32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    );
-                }
+            let mut w = up(&stream, &f32_to_bf16_vec(&det_vec(n * k, 1, 0.05)));
+            let mut wq = zeros::<u8>(&stream, n * k);
+            let mut sw = zeros::<f32>(&stream, n);
+            let mut wq8 = zeros::<u8>(&stream, n * k);
+            let mut sw8 = zeros::<f32>(&stream, n);
+            quant::hadamard_quantize_rows_int8(
+                w.dev(),
+                wq.dev_mut(),
+                sw.dev_mut(),
+                n,
+                n,
+                k,
+                &stream,
+            )
+            .unwrap();
+            if fp8 {
+                quant::quantize_rows_fp8(w.dev(), wq8.dev_mut(), sw8.dev_mut(), n, k, &stream)
+                    .unwrap();
             }
             for &m in &[63usize, 629, 2105] {
-                let x =
-                    DeviceBuffer::from_slice(&f32_to_bf16_vec(&det_vec(m * k, 2, 1.0))).unwrap();
-                let xq = DeviceBuffer::alloc(m * k).unwrap();
-                let sx = DeviceBuffer::alloc(m * 4).unwrap();
-                let xq8 = DeviceBuffer::alloc(m * k).unwrap();
-                let sx8 = DeviceBuffer::alloc(m * 4).unwrap();
-                let y = DeviceBuffer::alloc(m * n * 2).unwrap();
-                unsafe {
-                    ffi::tusk_hadamard_quantize_rows_int8(
-                        x.as_ptr(),
-                        xq.as_mut_ptr(),
-                        sx.as_mut_ptr() as *mut f32,
-                        m as i32,
-                        m as i32,
-                        k as i32,
-                        stream.raw(),
-                    );
-                    if fp8 {
-                        ffi::tusk_quantize_tokens_fp8(
-                            x.as_ptr(),
-                            xq8.as_mut_ptr(),
-                            sx8.as_mut_ptr() as *mut f32,
-                            m as i32,
-                            m as i32,
-                            k as i32,
-                            stream.raw(),
-                        );
-                    }
+                let x = up(&stream, &f32_to_bf16_vec(&det_vec(m * k, 2, 1.0)));
+                let mut xq = zeros::<u8>(&stream, m * k);
+                let mut sx = zeros::<f32>(&stream, m);
+                let mut xq8 = zeros::<u8>(&stream, m * k);
+                let mut sx8 = zeros::<f32>(&stream, m);
+                let mut y = zeros::<bf16>(&stream, m * n);
+                quant::hadamard_quantize_rows_int8(
+                    x.dev(),
+                    xq.dev_mut(),
+                    sx.dev_mut(),
+                    m,
+                    m,
+                    k,
+                    &stream,
+                )
+                .unwrap();
+                if fp8 {
+                    quant::quantize_tokens_fp8(
+                        x.dev(),
+                        xq8.dev_mut(),
+                        sx8.dev_mut(),
+                        m,
+                        m,
+                        k,
+                        &stream,
+                    )
+                    .unwrap();
                 }
                 let flops = 2.0 * (m * n * k) as f64;
                 let cell = |t: f64| format!("{:>7.1} ({:>7.0})", flops / t / 1e12, t * 1e6);
-                let t_i8 = time(&|| unsafe {
-                    ffi::tusk_gemm_int8_w8a8(
-                        cublas.raw(),
-                        xq.as_ptr(),
-                        sx.as_ptr() as *const f32,
-                        wq.as_ptr(),
-                        sw.as_ptr() as *const f32,
-                        y.as_mut_ptr(),
-                        m as i32,
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
+                let t_i8 = time(&mut || {
+                    cublas.gemm_w8a8(
+                        QuantMode::Int8,
+                        (xq.dev(), sx.dev()),
+                        (wq.dev(), sw.dev()),
+                        y.dev_mut(),
+                        m,
+                        m,
+                        n,
+                        k,
+                        &stream,
                     )
                 });
                 let t_f8 = fp8.then(|| {
-                    time(&|| unsafe {
-                        ffi::tusk_gemm_fp8_w8a8(
-                            cublas.raw(),
-                            xq8.as_ptr(),
-                            sx8.as_ptr() as *const f32,
-                            wq8.as_ptr(),
-                            sw8.as_ptr() as *const f32,
-                            y.as_mut_ptr(),
-                            m as i32,
-                            m as i32,
-                            n as i32,
-                            k as i32,
-                            stream.raw(),
+                    time(&mut || {
+                        cublas.gemm_w8a8(
+                            QuantMode::Fp8,
+                            (xq8.dev(), sx8.dev()),
+                            (wq8.dev(), sw8.dev()),
+                            y.dev_mut(),
+                            m,
+                            m,
+                            n,
+                            k,
+                            &stream,
                         )
                     })
                 });
-                let t_bf = time(&|| unsafe {
-                    ffi::tusk_gemm_bf16(
-                        cublas.raw(),
-                        x.as_ptr(),
-                        w.as_ptr(),
-                        y.as_mut_ptr(),
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    )
-                });
-                let path = |fp8: bool| {
-                    let c = unsafe {
-                        ffi::tusk_gemm_w8a8_choose(
-                            gpu.sm_code(),
-                            i32::from(fp8),
-                            m as i32,
-                            n as i32,
-                            k as i32,
-                        )
-                    };
-                    if c < 0 {
-                        "lt".to_string()
-                    } else {
-                        format!("cfg {c}")
-                    }
+                let t_bf =
+                    time(&mut || cublas.gemm_bf16(x.dev(), w.dev(), y.dev_mut(), m, n, k, &stream));
+                let path = |fp8: bool| match gemm_w8a8::choose(
+                    gpu.sm_code(),
+                    fp8,
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                ) {
+                    None => "lt".to_string(),
+                    Some(c) => format!("cfg {c}"),
                 };
                 println!(
                     "{name:>12} {m:>6} {:>18} {:>7} {:>18} {:>7} {:>18}",
@@ -2246,7 +2098,7 @@ mod gpu_tests {
     #[test]
     fn test_gpu_int8_w8a8_exact() {
         let _ = init_device(0).unwrap();
-        let stream = CudaStream::new().unwrap();
+        let stream = new_stream().unwrap();
         let cublas = CublasContext::new(0).unwrap();
         for &(m, n, k) in &[
             (109usize, 512usize, 4096usize),
@@ -2261,66 +2113,60 @@ mod gpu_tests {
                 }
             }
             let x = f32_to_bf16_vec(&xf);
-            let d_w = DeviceBuffer::from_slice(&w).unwrap();
-            let d_x = DeviceBuffer::from_slice(&x).unwrap();
-            let d_wq = DeviceBuffer::alloc(n * k).unwrap();
-            let d_sw = DeviceBuffer::alloc(n * 4).unwrap();
-            let d_xq = DeviceBuffer::alloc(m * k).unwrap();
-            let d_sx = DeviceBuffer::alloc(m * 4).unwrap();
-            let d_y = DeviceBuffer::alloc(m * n * 2).unwrap();
-            unsafe {
-                cuda_check(
-                    ffi::tusk_hadamard_quantize_rows_int8(
-                        d_w.as_ptr(),
-                        d_wq.as_mut_ptr(),
-                        d_sw.as_mut_ptr() as *mut f32,
-                        n as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    ),
-                    "qw",
-                )
-                .unwrap();
-                cuda_check(
-                    ffi::tusk_hadamard_quantize_rows_int8(
-                        d_x.as_ptr(),
-                        d_xq.as_mut_ptr(),
-                        d_sx.as_mut_ptr() as *mut f32,
-                        m as i32,
-                        m as i32,
-                        k as i32,
-                        stream.raw(),
-                    ),
-                    "qx",
-                )
-                .unwrap();
-                let rc = ffi::tusk_gemm_int8_w8a8(
-                    cublas.raw(),
-                    d_xq.as_ptr(),
-                    d_sx.as_ptr() as *const f32,
-                    d_wq.as_ptr(),
-                    d_sw.as_ptr() as *const f32,
-                    d_y.as_mut_ptr(),
-                    m as i32,
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                    stream.raw(),
-                );
-                assert_eq!(rc, 0);
-            }
+            let mut d_w = up(&stream, &w);
+            let mut d_x = up(&stream, &x);
+            let mut d_wq = zeros::<u8>(&stream, n * k);
+            let mut d_sw = zeros::<f32>(&stream, n);
+            let mut d_xq = zeros::<u8>(&stream, m * k);
+            let mut d_sx = zeros::<f32>(&stream, m);
+            let mut d_y = zeros::<bf16>(&stream, m * n);
+            quant::hadamard_quantize_rows_int8(
+                d_w.dev(),
+                d_wq.dev_mut(),
+                d_sw.dev_mut(),
+                n,
+                n,
+                k,
+                &stream,
+            )
+            .expect("qw");
+            quant::hadamard_quantize_rows_int8(
+                d_x.dev(),
+                d_xq.dev_mut(),
+                d_sx.dev_mut(),
+                m,
+                m,
+                k,
+                &stream,
+            )
+            .expect("qx");
+            let rc = cublas.gemm_w8a8(
+                QuantMode::Int8,
+                (d_xq.dev(), d_sx.dev()),
+                (d_wq.dev(), d_sw.dev()),
+                d_y.dev_mut(),
+                m,
+                m,
+                n,
+                k,
+                &stream,
+            );
+            rc.unwrap();
             stream.synchronize().unwrap();
-            let mut wq = vec![0i8; n * k];
-            let mut xq = vec![0i8; m * k];
+            let mut wq = vec![0u8; n * k];
+            let mut xq = vec![0u8; m * k];
             let mut sw = vec![0f32; n];
             let mut sx = vec![0f32; m];
             let mut y = vec![bf16::ZERO; m * n];
-            d_wq.copy_to_host(&mut wq).unwrap();
-            d_xq.copy_to_host(&mut xq).unwrap();
-            d_sw.copy_to_host(&mut sw).unwrap();
-            d_sx.copy_to_host(&mut sx).unwrap();
-            d_y.copy_to_host(&mut y).unwrap();
+            read(&stream, d_wq.dev(), &mut wq).unwrap();
+            read(&stream, d_xq.dev(), &mut xq).unwrap();
+            read(&stream, d_sw.dev(), &mut sw).unwrap();
+            read(&stream, d_sx.dev(), &mut sx).unwrap();
+            read(&stream, d_y.dev(), &mut y).unwrap();
+            let (wq, xq): (Vec<i8>, Vec<i8>) = (
+                wq.iter().map(|&b| b as i8).collect(),
+                xq.iter().map(|&b| b as i8).collect(),
+            );
 
             // Rotate+quantize vs the CPU twin: scale = amax(Hx)/127, q = round_half_even(Hx / scale).
             let check_q = |vals: &[bf16], q: &[i8], scale: f32, label: &str| {
@@ -2398,7 +2244,7 @@ mod gpu_tests {
     #[test]
     fn test_gpu_packed3_vs_solo1_isolation() {
         let gpu = init_device(0).unwrap();
-        let stream = CudaStream::new().unwrap();
+        let stream = new_stream().unwrap();
         let cublas = CublasContext::new(0).unwrap();
 
         let lens = [63usize, 88usize, 77usize];
@@ -2491,11 +2337,11 @@ mod gpu_tests {
             let a_log = f32_to_bf16_vec(&det_vec(vh, 307, 0.3));
             let dt_bias = f32_to_bf16_vec(&det_vec(vh, 308, 0.2));
 
-            let d_cw = DeviceBuffer::from_slice(&conv_w).unwrap();
-            let d_cst = DeviceBuffer::from_slice(&conv_st).unwrap();
-            let d_rst = DeviceBuffer::from_slice(&rec_st).unwrap();
-            let d_alog = DeviceBuffer::from_slice(&a_log).unwrap();
-            let d_dt = DeviceBuffer::from_slice(&dt_bias).unwrap();
+            let mut d_cw = up(&stream, &conv_w);
+            let mut d_cst = up(&stream, &conv_st);
+            let mut d_rst = up(&stream, &rec_st);
+            let mut d_alog = up(&stream, &a_log);
+            let mut d_dt = up(&stream, &dt_bias);
 
             let mut cu = vec![0i32];
             let mut t2b = Vec::with_capacity(total_t);
@@ -2503,123 +2349,124 @@ mod gpu_tests {
                 t2b.extend(std::iter::repeat(bi as i32).take(l));
                 cu.push(*cu.last().unwrap() + l as i32);
             }
-            let d_cu = DeviceBuffer::from_slice(&cu).unwrap();
-            let d_t2b = DeviceBuffer::from_slice(&t2b).unwrap();
-            let d_cptrs = DeviceBuffer::from_slice(&[d_cst.as_ptr(); 3]).unwrap();
-            let d_rptrs = DeviceBuffer::from_slice(&[d_rst.as_ptr() as *const f32; 3]).unwrap();
+            let mut d_cu = up(&stream, &cu);
+            let mut d_t2b = up(&stream, &t2b);
+            let mut d_cptrs = up(&stream, &[d_cst.dev().addr(); 3]);
+            let mut d_rptrs = up(&stream, &[d_rst.dev().addr(); 3]);
 
-            let d_qkvz = DeviceBuffer::from_slice(&qkvz_all).unwrap();
-            let d_a = DeviceBuffer::from_slice(&a_all).unwrap();
-            let d_b = DeviceBuffer::from_slice(&b_all).unwrap();
-            let d_q = DeviceBuffer::alloc(total_t * kd * 2).unwrap();
-            let d_k = DeviceBuffer::alloc(total_t * kd * 2).unwrap();
-            let d_v = DeviceBuffer::alloc(total_t * vd * 2).unwrap();
-            let d_z = DeviceBuffer::alloc(total_t * vd * 2).unwrap();
-            let d_out_all = DeviceBuffer::alloc(total_t * vd * 2).unwrap();
+            let mut d_qkvz = up(&stream, &qkvz_all);
+            let mut d_a = up(&stream, &a_all);
+            let mut d_b = up(&stream, &b_all);
+            let mut d_q = zeros::<bf16>(&stream, total_t * kd);
+            let mut d_k = zeros::<bf16>(&stream, total_t * kd);
+            let mut d_v = zeros::<bf16>(&stream, total_t * vd);
+            let mut d_z = zeros::<bf16>(&stream, total_t * vd);
+            let mut d_out_all = zeros::<bf16>(&stream, total_t * vd);
 
+            // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
+            // which outlive the launches (the stream is synchronized before they drop).
             unsafe {
-                cuda_check(
-                    ffi::tusk_gdn_conv1d_suffix_ragged(
-                        d_qkvz.as_ptr(),
-                        d_cw.as_ptr(),
-                        d_cu.as_ptr() as *const i32,
-                        d_t2b.as_ptr() as *const i32,
-                        d_cptrs.as_ptr() as *const *const c_void,
-                        d_q.as_mut_ptr(),
-                        d_k.as_mut_ptr(),
-                        d_v.as_mut_ptr(),
-                        d_z.as_mut_ptr(),
-                        total_t as i32,
-                        kd as i32,
-                        vd as i32,
-                        stream.raw(),
-                    ),
-                    "conv_all",
+                gdn::gdn_conv1d_suffix_ragged(
+                    d_qkvz.dev(),
+                    d_cw.dev(),
+                    d_cu.dev(),
+                    d_t2b.dev(),
+                    d_cptrs.dev(),
+                    ConvOut {
+                        q: d_q.dev_mut(),
+                        k: d_k.dev_mut(),
+                        v: d_v.dev_mut(),
+                        z: d_z.dev_mut(),
+                    },
+                    total_t,
+                    kd,
+                    vd,
+                    &stream,
                 )
-                .unwrap();
-                cuda_check(
-                    ffi::tusk_gdn_recurrence(
-                        d_q.as_ptr(),
-                        d_k.as_ptr(),
-                        d_v.as_ptr(),
-                        d_a.as_ptr(),
-                        d_b.as_ptr(),
-                        d_alog.as_ptr(),
-                        d_dt.as_ptr(),
-                        d_cu.as_ptr() as *const i32,
-                        d_rptrs.as_ptr() as *const *const f32,
-                        std::ptr::null_mut(),
-                        d_out_all.as_mut_ptr(),
-                        3,
-                        kh as i32,
-                        vh as i32,
-                        stream.raw(),
-                    ),
-                    "rec_all",
+                .expect("conv_all");
+                gdn::gdn_recurrence(
+                    RecurrenceIn {
+                        q: d_q.dev(),
+                        k: d_k.dev(),
+                        v: d_v.dev(),
+                        a_proj: d_a.dev(),
+                        b_proj: d_b.dev(),
+                        a_log: d_alog.dev(),
+                        dt_bias: d_dt.dev(),
+                    },
+                    d_cu.dev(),
+                    Some(d_rptrs.dev()),
+                    None,
+                    d_out_all.dev_mut(),
+                    3,
+                    kh,
+                    vh,
+                    &stream,
                 )
-                .unwrap();
+                .expect("rec_all");
             }
             stream.synchronize().unwrap();
             let mut ho_all = vec![bf16::ZERO; total_t * vd];
-            d_out_all.copy_to_host(&mut ho_all).unwrap();
+            read(&stream, d_out_all.dev(), &mut ho_all).unwrap();
 
             let mut off = 0usize;
             for (bi, &blen) in lens.iter().enumerate() {
-                let d_qb =
-                    DeviceBuffer::from_slice(&qkvz_all[off * (cd + vd)..(off + blen) * (cd + vd)])
-                        .unwrap();
-                let d_ab = DeviceBuffer::from_slice(&a_all[off * vh..(off + blen) * vh]).unwrap();
-                let d_bb = DeviceBuffer::from_slice(&b_all[off * vh..(off + blen) * vh]).unwrap();
-                let d_cub = DeviceBuffer::from_slice(&[0i32, blen as i32]).unwrap();
-                let d_t2bb = DeviceBuffer::from_slice(&vec![0i32; blen]).unwrap();
-                let d_cpb = DeviceBuffer::from_slice(&[d_cst.as_ptr()]).unwrap();
-                let d_rpb = DeviceBuffer::from_slice(&[d_rst.as_ptr() as *const f32]).unwrap();
-                let d_ob = DeviceBuffer::alloc(blen * vd * 2).unwrap();
+                let d_qb = up(
+                    &stream,
+                    &qkvz_all[off * (cd + vd)..(off + blen) * (cd + vd)],
+                );
+                let mut d_ab = up(&stream, &a_all[off * vh..(off + blen) * vh]);
+                let mut d_bb = up(&stream, &b_all[off * vh..(off + blen) * vh]);
+                let mut d_cub = up(&stream, &[0i32, blen as i32]);
+                let mut d_t2bb = up(&stream, &vec![0i32; blen]);
+                let mut d_cpb = up(&stream, &[d_cst.dev().addr()]);
+                let mut d_rpb = up(&stream, &[d_rst.dev().addr()]);
+                let mut d_ob = zeros::<bf16>(&stream, blen * vd);
+                // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
+                // which outlive the launches (the stream is synchronized before they drop).
                 unsafe {
-                    cuda_check(
-                        ffi::tusk_gdn_conv1d_suffix_ragged(
-                            d_qb.as_ptr(),
-                            d_cw.as_ptr(),
-                            d_cub.as_ptr() as *const i32,
-                            d_t2bb.as_ptr() as *const i32,
-                            d_cpb.as_ptr() as *const *const c_void,
-                            d_q.as_mut_ptr(),
-                            d_k.as_mut_ptr(),
-                            d_v.as_mut_ptr(),
-                            d_z.as_mut_ptr(),
-                            blen as i32,
-                            kd as i32,
-                            vd as i32,
-                            stream.raw(),
-                        ),
-                        "conv_b",
+                    gdn::gdn_conv1d_suffix_ragged(
+                        d_qb.dev(),
+                        d_cw.dev(),
+                        d_cub.dev(),
+                        d_t2bb.dev(),
+                        d_cpb.dev(),
+                        ConvOut {
+                            q: d_q.dev_mut(),
+                            k: d_k.dev_mut(),
+                            v: d_v.dev_mut(),
+                            z: d_z.dev_mut(),
+                        },
+                        blen,
+                        kd,
+                        vd,
+                        &stream,
                     )
-                    .unwrap();
-                    cuda_check(
-                        ffi::tusk_gdn_recurrence(
-                            d_q.as_ptr(),
-                            d_k.as_ptr(),
-                            d_v.as_ptr(),
-                            d_ab.as_ptr(),
-                            d_bb.as_ptr(),
-                            d_alog.as_ptr(),
-                            d_dt.as_ptr(),
-                            d_cub.as_ptr() as *const i32,
-                            d_rpb.as_ptr() as *const *const f32,
-                            std::ptr::null_mut(),
-                            d_ob.as_mut_ptr(),
-                            1,
-                            kh as i32,
-                            vh as i32,
-                            stream.raw(),
-                        ),
-                        "rec_b",
+                    .expect("conv_b");
+                    gdn::gdn_recurrence(
+                        RecurrenceIn {
+                            q: d_q.dev(),
+                            k: d_k.dev(),
+                            v: d_v.dev(),
+                            a_proj: d_ab.dev(),
+                            b_proj: d_bb.dev(),
+                            a_log: d_alog.dev(),
+                            dt_bias: d_dt.dev(),
+                        },
+                        d_cub.dev(),
+                        Some(d_rpb.dev()),
+                        None,
+                        d_ob.dev_mut(),
+                        1,
+                        kh,
+                        vh,
+                        &stream,
                     )
-                    .unwrap();
+                    .expect("rec_b");
                 }
                 stream.synchronize().unwrap();
                 let mut hob = vec![bf16::ZERO; blen * vd];
-                d_ob.copy_to_host(&mut hob).unwrap();
+                read(&stream, d_ob.dev(), &mut hob).unwrap();
                 let mut max_d = 0.0_f32;
                 for i in 0..(blen * vd) {
                     max_d = max_d.max((ho_all[off * vd + i].to_f32() - hob[i].to_f32()).abs());
@@ -2642,92 +2489,90 @@ mod gpu_tests {
             let ks = f32_to_bf16_vec(&det_vec(total_t * kvh * hd, 405, 0.3));
             let vs = f32_to_bf16_vec(&det_vec(total_t * kvh * hd, 406, 0.3));
 
-            let d_kp = DeviceBuffer::from_slice(&kp).unwrap();
-            let d_vp = DeviceBuffer::from_slice(&vp).unwrap();
-            let d_qs = DeviceBuffer::from_slice(&qs).unwrap();
-            let d_gs = DeviceBuffer::from_slice(&gs).unwrap();
-            let d_ks = DeviceBuffer::from_slice(&ks).unwrap();
-            let d_vs = DeviceBuffer::from_slice(&vs).unwrap();
-            let d_out_all = DeviceBuffer::alloc(total_t * qh * hd * 2).unwrap();
+            let mut d_kp = up(&stream, &kp);
+            let mut d_vp = up(&stream, &vp);
+            let mut d_qs = up(&stream, &qs);
+            let mut d_gs = up(&stream, &gs);
+            let mut d_ks = up(&stream, &ks);
+            let mut d_vs = up(&stream, &vs);
+            let mut d_out_all = zeros::<bf16>(&stream, total_t * qh * hd);
 
             let mut cu = vec![0i32];
             for &l in &lens {
                 cu.push(*cu.last().unwrap() + l as i32);
             }
-            let d_cu = DeviceBuffer::from_slice(&cu).unwrap();
-            let d_pl = DeviceBuffer::from_slice(&[p_len as i32; 3]).unwrap();
-            let d_kptrs = DeviceBuffer::from_slice(&[d_kp.as_ptr(); 3]).unwrap();
-            let d_vptrs = DeviceBuffer::from_slice(&[d_vp.as_ptr(); 3]).unwrap();
+            let mut d_cu = up(&stream, &cu);
+            let mut d_pl = up(&stream, &[p_len as i32; 3]);
+            let mut d_kptrs = up(&stream, &[d_kp.dev().addr(); 3]);
+            let mut d_vptrs = up(&stream, &[d_vp.dev().addr(); 3]);
             let max_blen = *lens.iter().max().unwrap();
 
+            // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
+            // which outlive the launches (the stream is synchronized before they drop).
             unsafe {
-                cuda_check(
-                    ffi::tusk_attn_suffix_splitkv_d256(
-                        d_qs.as_ptr(),
-                        d_gs.as_ptr(),
-                        d_ks.as_ptr(),
-                        d_vs.as_ptr(),
-                        d_cu.as_ptr() as *const i32,
-                        d_pl.as_ptr() as *const i32,
-                        d_kptrs.as_ptr() as *const *const c_void,
-                        d_vptrs.as_ptr() as *const *const c_void,
-                        d_out_all.as_mut_ptr(),
-                        3,
-                        max_blen as i32,
-                        qh as i32,
-                        kvh as i32,
-                        0,
-                        stream.raw(),
-                    ),
-                    "attn_all",
+                attention::attn_suffix_splitkv_d256(
+                    SuffixIn {
+                        q: d_qs.dev(),
+                        gate: d_gs.dev(),
+                        k: d_ks.dev(),
+                        v: d_vs.dev(),
+                    },
+                    d_cu.dev(),
+                    d_pl.dev(),
+                    d_kptrs.dev(),
+                    d_vptrs.dev(),
+                    d_out_all.dev_mut(),
+                    3,
+                    max_blen,
+                    qh,
+                    kvh,
+                    false,
+                    &stream,
                 )
-                .unwrap();
+                .expect("attn_all");
             }
             stream.synchronize().unwrap();
             let mut ho_all = vec![bf16::ZERO; total_t * qh * hd];
-            d_out_all.copy_to_host(&mut ho_all).unwrap();
+            read(&stream, d_out_all.dev(), &mut ho_all).unwrap();
 
             let mut off = 0usize;
             for (bi, &blen) in lens.iter().enumerate() {
-                let d_qb =
-                    DeviceBuffer::from_slice(&qs[off * qh * hd..(off + blen) * qh * hd]).unwrap();
-                let d_gb =
-                    DeviceBuffer::from_slice(&gs[off * qh * hd..(off + blen) * qh * hd]).unwrap();
-                let d_kb =
-                    DeviceBuffer::from_slice(&ks[off * kvh * hd..(off + blen) * kvh * hd]).unwrap();
-                let d_vb =
-                    DeviceBuffer::from_slice(&vs[off * kvh * hd..(off + blen) * kvh * hd]).unwrap();
-                let d_cub = DeviceBuffer::from_slice(&[0i32, blen as i32]).unwrap();
-                let d_plb = DeviceBuffer::from_slice(&[p_len as i32]).unwrap();
-                let d_kpb = DeviceBuffer::from_slice(&[d_kp.as_ptr()]).unwrap();
-                let d_vpb = DeviceBuffer::from_slice(&[d_vp.as_ptr()]).unwrap();
-                let d_ob = DeviceBuffer::alloc(blen * qh * hd * 2).unwrap();
+                let d_qb = up(&stream, &qs[off * qh * hd..(off + blen) * qh * hd]);
+                let d_gb = up(&stream, &gs[off * qh * hd..(off + blen) * qh * hd]);
+                let d_kb = up(&stream, &ks[off * kvh * hd..(off + blen) * kvh * hd]);
+                let d_vb = up(&stream, &vs[off * kvh * hd..(off + blen) * kvh * hd]);
+                let mut d_cub = up(&stream, &[0i32, blen as i32]);
+                let mut d_plb = up(&stream, &[p_len as i32]);
+                let mut d_kpb = up(&stream, &[d_kp.dev().addr()]);
+                let mut d_vpb = up(&stream, &[d_vp.dev().addr()]);
+                let mut d_ob = zeros::<bf16>(&stream, blen * qh * hd);
+                // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
+                // which outlive the launches (the stream is synchronized before they drop).
                 unsafe {
-                    cuda_check(
-                        ffi::tusk_attn_suffix_splitkv_d256(
-                            d_qb.as_ptr(),
-                            d_gb.as_ptr(),
-                            d_kb.as_ptr(),
-                            d_vb.as_ptr(),
-                            d_cub.as_ptr() as *const i32,
-                            d_plb.as_ptr() as *const i32,
-                            d_kpb.as_ptr() as *const *const c_void,
-                            d_vpb.as_ptr() as *const *const c_void,
-                            d_ob.as_mut_ptr(),
-                            1,
-                            blen as i32,
-                            qh as i32,
-                            kvh as i32,
-                            0,
-                            stream.raw(),
-                        ),
-                        "attn_b",
+                    attention::attn_suffix_splitkv_d256(
+                        SuffixIn {
+                            q: d_qb.dev(),
+                            gate: d_gb.dev(),
+                            k: d_kb.dev(),
+                            v: d_vb.dev(),
+                        },
+                        d_cub.dev(),
+                        d_plb.dev(),
+                        d_kpb.dev(),
+                        d_vpb.dev(),
+                        d_ob.dev_mut(),
+                        1,
+                        blen,
+                        qh,
+                        kvh,
+                        false,
+                        &stream,
                     )
-                    .unwrap();
+                    .expect("attn_b");
                 }
                 stream.synchronize().unwrap();
                 let mut hob = vec![bf16::ZERO; blen * qh * hd];
-                d_ob.copy_to_host(&mut hob).unwrap();
+                read(&stream, d_ob.dev(), &mut hob).unwrap();
                 let mut max_d = 0.0_f32;
                 for i in 0..(blen * qh * hd) {
                     max_d = max_d.max((ho_all[off * qh * hd + i].to_f32() - hob[i].to_f32()).abs());
@@ -2742,7 +2587,7 @@ mod gpu_tests {
     #[test]
     fn test_gpu_block_reduce_war_and_fused_kernels() {
         let _ = init_device(0).unwrap();
-        let stream = CudaStream::new().unwrap();
+        let stream = new_stream().unwrap();
 
         // 1) Stress-test back-to-back block_reduce_sum -> block_reduce_max in rmsnorm_zc_fused (H=4096 INT8)
         let m = 29usize;
@@ -2751,40 +2596,39 @@ mod gpu_tests {
         let x0 = f32_to_bf16_vec(&det_vec(m * h, 501, 1.5));
         let delta = f32_to_bf16_vec(&det_vec(m * h, 502, 0.5));
         let w = f32_to_bf16_vec(&det_vec(h, 503, 0.3));
-        let d_delta = DeviceBuffer::from_slice(&delta).unwrap();
-        let d_w = DeviceBuffer::from_slice(&w).unwrap();
-        let d_q = DeviceBuffer::alloc(m_pad * h).unwrap();
-        let d_s = DeviceBuffer::alloc(m_pad * 4).unwrap();
+        let mut d_delta = up(&stream, &delta);
+        let mut d_w = up(&stream, &w);
+        let mut d_q = zeros::<u8>(&stream, m_pad * h);
+        let mut d_s = zeros::<f32>(&stream, m_pad);
 
-        let mut ref_q = vec![0i8; m_pad * h];
+        let mut ref_q = vec![0u8; m_pad * h];
         let mut ref_s = vec![0.0f32; m_pad];
         for iter in 0..25 {
-            let d_res = DeviceBuffer::from_slice(&x0).unwrap();
-            unsafe {
-                cuda_check(
-                    ffi::tusk_rmsnorm_zc_fused(
-                        d_res.as_mut_ptr(),
-                        d_delta.as_ptr(),
-                        d_w.as_ptr(),
-                        std::ptr::null_mut(),
-                        d_q.as_mut_ptr(),
-                        d_s.as_mut_ptr() as *mut f32,
-                        m as i32,
-                        m_pad as i32,
-                        h as i32,
-                        1e-6,
-                        ffi::TUSK_QUANT_INT8,
-                        stream.raw(),
-                    ),
-                    "rmsnorm_war_stress",
+            let mut d_res = up(&stream, &x0);
+            {
+                norm::rmsnorm_zc_fused(
+                    d_res.dev_mut(),
+                    Some(d_delta.dev()),
+                    d_w.dev(),
+                    None,
+                    Some(QuantOut {
+                        mode: QuantMode::Int8,
+                        q: d_q.dev_mut(),
+                        scales: d_s.dev_mut(),
+                    }),
+                    m,
+                    m_pad,
+                    h,
+                    1e-6,
+                    &stream,
                 )
-                .unwrap();
+                .expect("rmsnorm_war_stress");
             }
             stream.synchronize().unwrap();
-            let mut got_q = vec![0i8; m_pad * h];
+            let mut got_q = vec![0u8; m_pad * h];
             let mut got_s = vec![0.0f32; m_pad];
-            d_q.copy_to_host(&mut got_q).unwrap();
-            d_s.copy_to_host(&mut got_s).unwrap();
+            read(&stream, d_q.dev(), &mut got_q).unwrap();
+            read(&stream, d_s.dev(), &mut got_s).unwrap();
             if iter == 0 {
                 // Verify padding rows [m..m_pad) are zeroed!
                 for r in m..m_pad {
@@ -2811,32 +2655,29 @@ mod gpu_tests {
         let xv = f32_to_bf16_vec(&det_vec(mv * hv, 601, 1.2));
         let wv = f32_to_bf16_vec(&det_vec(hv, 602, 0.8));
         let bv = f32_to_bf16_vec(&det_vec(hv, 603, 0.2));
-        let d_xv = DeviceBuffer::from_slice(&xv).unwrap();
-        let d_wv = DeviceBuffer::from_slice(&wv).unwrap();
-        let d_bv = DeviceBuffer::from_slice(&bv).unwrap();
-        let d_ov = DeviceBuffer::alloc(mv * hv * 2).unwrap();
+        let mut d_xv = up(&stream, &xv);
+        let mut d_wv = up(&stream, &wv);
+        let mut d_bv = up(&stream, &bv);
+        let mut d_ov = zeros::<bf16>(&stream, mv * hv);
 
         let mut ref_ln = vec![bf16::ZERO; mv * hv];
         for iter in 0..25 {
-            unsafe {
-                cuda_check(
-                    ffi::tusk_layernorm_bf16(
-                        d_xv.as_ptr(),
-                        d_wv.as_ptr(),
-                        d_bv.as_ptr(),
-                        d_ov.as_mut_ptr(),
-                        mv as i32,
-                        hv as i32,
-                        1e-6,
-                        stream.raw(),
-                    ),
-                    "layernorm_war_stress",
+            {
+                norm::layernorm(
+                    d_xv.dev(),
+                    d_wv.dev(),
+                    d_bv.dev(),
+                    d_ov.dev_mut(),
+                    mv,
+                    hv,
+                    1e-6,
+                    &stream,
                 )
-                .unwrap();
+                .expect("layernorm_war_stress");
             }
             stream.synchronize().unwrap();
             let mut got_ln = vec![bf16::ZERO; mv * hv];
-            d_ov.copy_to_host(&mut got_ln).unwrap();
+            read(&stream, d_ov.dev(), &mut got_ln).unwrap();
             if iter == 0 {
                 ref_ln = got_ln;
             } else {
@@ -2849,49 +2690,43 @@ mod gpu_tests {
         let n_slots = 256usize;
         let h_f32 = det_vec(b_tot * h, 701, 1.0);
         let sw_f32 = det_vec(n_slots * h, 702, 0.3);
-        let d_h = DeviceBuffer::from_slice(&h_f32).unwrap();
-        let d_sw = DeviceBuffer::from_slice(&sw_f32).unwrap();
-        let d_out_all = DeviceBuffer::alloc(b_tot * n_slots * 4).unwrap();
-        unsafe {
-            cuda_check(
-                ffi::tusk_slot_readout_f32(
-                    d_h.as_ptr() as *const f32,
-                    d_sw.as_ptr() as *const f32,
-                    d_out_all.as_mut_ptr() as *mut f32,
-                    b_tot as i32,
-                    n_slots as i32,
-                    h as i32,
-                    stream.raw(),
-                ),
-                "slot_readout_all",
+        let mut d_h = up(&stream, &h_f32);
+        let mut d_sw = up(&stream, &sw_f32);
+        let mut d_out_all = zeros::<f32>(&stream, b_tot * n_slots);
+        {
+            mlp::slot_readout(
+                d_h.dev(),
+                d_sw.dev(),
+                d_out_all.dev_mut(),
+                b_tot,
+                n_slots,
+                h,
+                &stream,
             )
-            .unwrap();
+            .expect("slot_readout_all");
         }
         stream.synchronize().unwrap();
         let mut h_all = vec![0.0f32; b_tot * n_slots];
-        d_out_all.copy_to_host(&mut h_all).unwrap();
+        read(&stream, d_out_all.dev(), &mut h_all).unwrap();
 
         for bi in 0..b_tot {
-            let d_hb = DeviceBuffer::from_slice(&h_f32[bi * h..(bi + 1) * h]).unwrap();
-            let d_ob = DeviceBuffer::alloc(n_slots * 4).unwrap();
-            unsafe {
-                cuda_check(
-                    ffi::tusk_slot_readout_f32(
-                        d_hb.as_ptr() as *const f32,
-                        d_sw.as_ptr() as *const f32,
-                        d_ob.as_mut_ptr() as *mut f32,
-                        1,
-                        n_slots as i32,
-                        h as i32,
-                        stream.raw(),
-                    ),
-                    "slot_readout_solo",
+            let mut d_hb = up(&stream, &h_f32[bi * h..(bi + 1) * h]);
+            let mut d_ob = zeros::<f32>(&stream, n_slots);
+            {
+                mlp::slot_readout(
+                    d_hb.dev(),
+                    d_sw.dev(),
+                    d_ob.dev_mut(),
+                    1,
+                    n_slots,
+                    h,
+                    &stream,
                 )
-                .unwrap();
+                .expect("slot_readout_solo");
             }
             stream.synchronize().unwrap();
             let mut hb = vec![0.0f32; n_slots];
-            d_ob.copy_to_host(&mut hb).unwrap();
+            read(&stream, d_ob.dev(), &mut hb).unwrap();
             assert_eq!(
                 &h_all[bi * n_slots..(bi + 1) * n_slots],
                 &hb[..],
@@ -2903,7 +2738,7 @@ mod gpu_tests {
     #[test]
     fn test_gpu_tc_attention_multitile_and_vision_d72() {
         let _ = init_device(0).unwrap();
-        let stream = CudaStream::new().unwrap();
+        let stream = new_stream().unwrap();
 
         // 1) Multi-tile D=256 (crosses BQ=16/8 & BK=32 boundaries: p_len=71, s_len=45, 4:1 GQA)
         let p_len = 71usize;
@@ -2923,66 +2758,64 @@ mod gpu_tests {
         let ks = f32_to_bf16_vec(&det_vec(s_len * kvh * hd, 817, 0.3));
         let vs = f32_to_bf16_vec(&det_vec(s_len * kvh * hd, 818, 0.3));
 
-        let d_kp = DeviceBuffer::from_slice(&kp).unwrap();
-        let d_vp = DeviceBuffer::from_slice(&vp).unwrap();
-        let d_qp = DeviceBuffer::from_slice(&qp).unwrap();
-        let d_gp = DeviceBuffer::from_slice(&gp).unwrap();
-        let d_op = DeviceBuffer::alloc(p_len * qh * hd * 2).unwrap();
-        let d_qs = DeviceBuffer::from_slice(&qs).unwrap();
-        let d_gs = DeviceBuffer::from_slice(&gs).unwrap();
-        let d_ks = DeviceBuffer::from_slice(&ks).unwrap();
-        let d_vs = DeviceBuffer::from_slice(&vs).unwrap();
-        let d_os = DeviceBuffer::alloc(s_len * qh * hd * 2).unwrap();
-        let d_cu = DeviceBuffer::from_slice(&[0i32, s_len as i32]).unwrap();
-        let d_pl = DeviceBuffer::from_slice(&[p_len as i32]).unwrap();
-        let d_kptrs = DeviceBuffer::from_slice(&[d_kp.as_ptr()]).unwrap();
-        let d_vptrs = DeviceBuffer::from_slice(&[d_vp.as_ptr()]).unwrap();
+        let mut d_kp = up(&stream, &kp);
+        let mut d_vp = up(&stream, &vp);
+        let mut d_qp = up(&stream, &qp);
+        let mut d_gp = up(&stream, &gp);
+        let mut d_op = zeros::<bf16>(&stream, p_len * qh * hd);
+        let mut d_qs = up(&stream, &qs);
+        let mut d_gs = up(&stream, &gs);
+        let mut d_ks = up(&stream, &ks);
+        let mut d_vs = up(&stream, &vs);
+        let mut d_os = zeros::<bf16>(&stream, s_len * qh * hd);
+        let mut d_cu = up(&stream, &[0i32, s_len as i32]);
+        let mut d_pl = up(&stream, &[p_len as i32]);
+        let mut d_kptrs = up(&stream, &[d_kp.dev().addr()]);
+        let mut d_vptrs = up(&stream, &[d_vp.dev().addr()]);
 
         for is_causal in [0i32, 1i32] {
+            // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
+            // which outlive the launches (the stream is synchronized before they drop).
             unsafe {
-                cuda_check(
-                    ffi::tusk_attn_prefill_d256(
-                        d_qp.as_ptr(),
-                        d_gp.as_ptr(),
-                        d_kp.as_ptr(),
-                        d_vp.as_ptr(),
-                        d_op.as_mut_ptr(),
-                        p_len as i32,
-                        qh as i32,
-                        kvh as i32,
-                        is_causal,
-                        stream.raw(),
-                    ),
-                    "tc_prefill_multitile",
+                attention::attn_prefill_d256(
+                    d_qp.dev(),
+                    d_gp.dev(),
+                    d_kp.dev(),
+                    d_vp.dev(),
+                    d_op.dev_mut(),
+                    p_len,
+                    qh,
+                    kvh,
+                    is_causal != 0,
+                    &stream,
                 )
-                .unwrap();
-                cuda_check(
-                    ffi::tusk_attn_suffix_splitkv_d256(
-                        d_qs.as_ptr(),
-                        d_gs.as_ptr(),
-                        d_ks.as_ptr(),
-                        d_vs.as_ptr(),
-                        d_cu.as_ptr() as *const i32,
-                        d_pl.as_ptr() as *const i32,
-                        d_kptrs.as_ptr() as *const *const c_void,
-                        d_vptrs.as_ptr() as *const *const c_void,
-                        d_os.as_mut_ptr(),
-                        1,
-                        s_len as i32,
-                        qh as i32,
-                        kvh as i32,
-                        is_causal,
-                        stream.raw(),
-                    ),
-                    "tc_suffix_multitile",
+                .expect("tc_prefill_multitile");
+                attention::attn_suffix_splitkv_d256(
+                    SuffixIn {
+                        q: d_qs.dev(),
+                        gate: d_gs.dev(),
+                        k: d_ks.dev(),
+                        v: d_vs.dev(),
+                    },
+                    d_cu.dev(),
+                    d_pl.dev(),
+                    d_kptrs.dev(),
+                    d_vptrs.dev(),
+                    d_os.dev_mut(),
+                    1,
+                    s_len,
+                    qh,
+                    kvh,
+                    is_causal != 0,
+                    &stream,
                 )
-                .unwrap();
+                .expect("tc_suffix_multitile");
             }
             stream.synchronize().unwrap();
             let mut hop = vec![bf16::ZERO; p_len * qh * hd];
             let mut hos = vec![bf16::ZERO; s_len * qh * hd];
-            d_op.copy_to_host(&mut hop).unwrap();
-            d_os.copy_to_host(&mut hos).unwrap();
+            read(&stream, d_op.dev(), &mut hop).unwrap();
+            read(&stream, d_os.dev(), &mut hos).unwrap();
 
             // Check sampled boundary tokens (0, 15, 16, 31, 32, 63, 70) in prefill
             let mut max_p_err = 0.0_f64;
@@ -3089,32 +2922,31 @@ mod gpu_tests {
         let vv = f32_to_bf16_vec(&det_vec(total_v * nh * vd, 903, 0.35));
         let cu_v = [0i32, seg_lens[0] as i32, total_v as i32];
 
-        let d_vq = DeviceBuffer::from_slice(&vq).unwrap();
-        let d_vk = DeviceBuffer::from_slice(&vk).unwrap();
-        let d_vv = DeviceBuffer::from_slice(&vv).unwrap();
-        let d_cu_v = DeviceBuffer::from_slice(&cu_v).unwrap();
-        let d_vo = DeviceBuffer::alloc(total_v * nh * vd * 2).unwrap();
+        let mut d_vq = up(&stream, &vq);
+        let mut d_vk = up(&stream, &vk);
+        let mut d_vv = up(&stream, &vv);
+        let mut d_cu_v = up(&stream, &cu_v);
+        let mut d_vo = zeros::<bf16>(&stream, total_v * nh * vd);
 
+        // SAFETY: the cu_seqlens / pointer-table arguments describe the buffers above,
+        // which outlive the launches (the stream is synchronized before they drop).
         unsafe {
-            cuda_check(
-                ffi::tusk_vision_attn_varlen_d72(
-                    d_vq.as_ptr(),
-                    d_vk.as_ptr(),
-                    d_vv.as_ptr(),
-                    d_cu_v.as_ptr() as *const i32,
-                    d_vo.as_mut_ptr(),
-                    seg_lens.len() as i32,
-                    73,
-                    nh as i32,
-                    stream.raw(),
-                ),
-                "tc_vision_attn_d72",
+            attention::vision_attn_varlen_d72(
+                d_vq.dev(),
+                d_vk.dev(),
+                d_vv.dev(),
+                d_cu_v.dev(),
+                d_vo.dev_mut(),
+                seg_lens.len(),
+                73,
+                nh,
+                &stream,
             )
-            .unwrap();
+            .expect("tc_vision_attn_d72");
         }
         stream.synchronize().unwrap();
         let mut hvo = vec![bf16::ZERO; total_v * nh * vd];
-        d_vo.copy_to_host(&mut hvo).unwrap();
+        read(&stream, d_vo.dev(), &mut hvo).unwrap();
 
         let mut max_v_err = 0.0_f64;
         for (si, &slen) in seg_lens.iter().enumerate() {

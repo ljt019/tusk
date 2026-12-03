@@ -12,19 +12,18 @@
 //! compute capability and driver version, and stamped with the tusk version; the engine applies
 //! a matching table at startup and otherwise uses the built-in one.
 
-use crate::cuda::{CublasContext, CudaStream, DeviceBuffer, GpuInfo, cuda_check, ffi};
+use crate::cuda::gemm_w8a8 as w8a8;
+use crate::cuda::{self, AsDev, AsDevMut, CublasContext, Dev, DevMut, GpuInfo, Stream, bf16};
+use crate::weights::QuantMode;
 use anyhow::{Context, Result, bail};
-use half::bf16;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
-use std::ffi::c_char;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tracing::warn;
 
 /// Bump when the table layout or its meaning changes; older files are ignored.
 const FORMAT: u32 = 1;
-const CUDA_ERROR_NOT_SUPPORTED: i32 = 801;
 /// INT8 uses the fused kernel only when it beats cuBLASLt by more than this (noise margin).
 const FUSED_MARGIN: f64 = 0.97;
 
@@ -49,22 +48,7 @@ pub struct DeviceId {
 }
 
 pub fn device_id(gpu: &GpuInfo) -> Result<DeviceId> {
-    let mut name = [0 as c_char; 256];
-    let mut driver = 0i32;
-    unsafe {
-        cuda_check(
-            ffi::tusk_device_identity(
-                gpu.device_id,
-                name.as_mut_ptr(),
-                name.len() as i32,
-                &mut driver,
-            ),
-            "device identity",
-        )?;
-    }
-    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
-        .to_string_lossy()
-        .into_owned();
+    let (name, driver) = cuda::device_identity().context("device identity")?;
     Ok(DeviceId {
         name,
         sm: gpu.sm_code(),
@@ -94,21 +78,14 @@ pub fn cache_path(id: &DeviceId) -> PathBuf {
 }
 
 fn shapes() -> Vec<(usize, usize)> {
-    let n_shapes = unsafe { ffi::tusk_gemm_w8a8_num_shapes() };
-    (0..n_shapes)
-        .map(|i| {
-            let (mut n, mut k) = (0, 0);
-            unsafe { ffi::tusk_gemm_w8a8_shape(i, &mut n, &mut k) };
-            (n as usize, k as usize)
-        })
+    w8a8::shapes()
+        .iter()
+        .map(|&(n, k)| (n as usize, k as usize))
         .collect()
 }
 
 fn bucket_ms() -> Vec<usize> {
-    let n = unsafe { ffi::tusk_gemm_w8a8_num_buckets() };
-    (0..n)
-        .map(|b| unsafe { ffi::tusk_gemm_w8a8_bucket_m(b) } as usize)
-        .collect()
+    w8a8::bucket_ms().iter().map(|&m| m as usize).collect()
 }
 
 /// Applies the cached table for this GPU if there is a valid one; returns its path.
@@ -151,12 +128,8 @@ pub fn apply(file: &TuneFile) -> Result<()> {
         }
         for (s, row) in table.iter().enumerate() {
             for (b, &cfg) in row.iter().enumerate() {
-                unsafe {
-                    cuda_check(
-                        ffi::tusk_gemm_w8a8_set_tuned(i32::from(fp8), s as i32, b as i32, cfg),
-                        "set GEMM tuning",
-                    )?;
-                }
+                let cfg = (cfg >= 0).then_some(cfg as usize);
+                w8a8::set_tuned(fp8, s, b, cfg).context("set GEMM tuning")?;
             }
         }
     }
@@ -181,10 +154,10 @@ fn rand_bf16(len: usize, seed: u64, scale: f32) -> Vec<bf16> {
 /// `progress` receives one line per measured case.
 pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
     let id = device_id(gpu)?;
-    let stream = CudaStream::new()?;
+    let stream = cuda::new_stream()?;
     let cublas = CublasContext::new(gpu.device_id)?;
-    unsafe { ffi::tusk_cublas_set_force_cublaslt(cublas.raw(), 1) };
-    let n_cfg = unsafe { ffi::tusk_gemm_w8a8_num_configs() };
+    cublas.set_force_cublaslt(true);
+    let n_cfg = w8a8::num_configs();
     let modes: &[bool] = if gpu.supports_native_fp8() {
         &[false, true]
     } else {
@@ -192,15 +165,15 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
     };
     let (shapes, ms) = (shapes(), bucket_ms());
 
-    let time = |f: &dyn Fn() -> i32| -> Result<f64> {
+    let time = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
         for _ in 0..2 {
-            f();
+            f()?;
         }
         stream.synchronize()?;
         let iters = 10;
         let t0 = Instant::now();
         for _ in 0..iters {
-            f();
+            f()?;
         }
         stream.synchronize()?;
         Ok(t0.elapsed().as_secs_f64() / iters as f64 * 1e6)
@@ -209,50 +182,30 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
     let mut int8 = Vec::new();
     let mut fp8_table = Vec::new();
     for &fp8 in modes {
+        let mode = if fp8 { QuantMode::Fp8 } else { QuantMode::Int8 };
         for &(n, k) in &shapes {
-            let w = DeviceBuffer::from_slice(&rand_bf16(n * k, 1, 0.05))?;
-            let wq = DeviceBuffer::alloc(n * k)?;
-            let sw = DeviceBuffer::alloc(n * 4)?;
-            unsafe {
-                let rc = if fp8 {
-                    ffi::tusk_quantize_rows_fp8(
-                        w.as_ptr(),
-                        wq.as_mut_ptr(),
-                        sw.as_mut_ptr() as *mut f32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    )
-                } else {
-                    ffi::tusk_hadamard_quantize_rows_int8(
-                        w.as_ptr(),
-                        wq.as_mut_ptr(),
-                        sw.as_mut_ptr() as *mut f32,
-                        n as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    )
-                };
-                cuda_check(rc, "quantize tuning weights")?;
-            }
+            let w = cuda::upload(&stream, &rand_bf16(n * k, 1, 0.05))?;
+            let mut wq = cuda::alloc::<u8>(&stream, n * k)?;
+            let mut sw = cuda::alloc::<f32>(&stream, n)?;
+            quantize(
+                fp8,
+                false,
+                &stream,
+                w.dev(),
+                wq.dev_mut(),
+                sw.dev_mut(),
+                n,
+                k,
+            )
+            .context("quantize tuning weights")?;
             drop(w);
             // Rotate through enough weight copies to exceed L2, so every timed GEMM streams its
             // weights from DRAM as in a forward pass (each layer has different weights).
-            let copies: Vec<DeviceBuffer> = (0..((256usize << 20) / (n * k)).max(2))
+            let copies: Vec<cuda::CudaSlice<u8>> = (0..((256usize << 20) / (n * k)).max(2))
                 .map(|_| {
-                    let c = DeviceBuffer::alloc(n * k)?;
-                    unsafe {
-                        cuda_check(
-                            ffi::cudaMemcpy(
-                                c.as_mut_ptr(),
-                                wq.as_ptr(),
-                                n * k,
-                                ffi::CUDA_MEMCPY_DEVICE_TO_DEVICE,
-                            ),
-                            "copy tuning weights",
-                        )?;
-                    }
+                    let mut c = cuda::alloc::<u8>(&stream, n * k)?;
+                    cuda::copy(&stream, wq.dev(), &mut c.dev_mut())
+                        .context("copy tuning weights")?;
                     Ok(c)
                 })
                 .collect::<Result<_>>()?;
@@ -260,71 +213,38 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
             let w_next = || {
                 let i = next.get();
                 next.set(i + 1);
-                copies[i % copies.len()].as_ptr()
+                copies[i % copies.len()].dev()
             };
 
             let mut row = Vec::with_capacity(ms.len());
             for &m in &ms {
-                let x = DeviceBuffer::from_slice(&rand_bf16(m * k, 2, 1.0))?;
-                let xq = DeviceBuffer::alloc(m * k)?;
-                let sx = DeviceBuffer::alloc(m * 4)?;
-                let y = DeviceBuffer::alloc(m * n * 2)?;
-                unsafe {
-                    let rc = if fp8 {
-                        ffi::tusk_quantize_tokens_fp8(
-                            x.as_ptr(),
-                            xq.as_mut_ptr(),
-                            sx.as_mut_ptr() as *mut f32,
-                            m as i32,
-                            m as i32,
-                            k as i32,
-                            stream.raw(),
-                        )
-                    } else {
-                        ffi::tusk_hadamard_quantize_rows_int8(
-                            x.as_ptr(),
-                            xq.as_mut_ptr(),
-                            sx.as_mut_ptr() as *mut f32,
-                            m as i32,
-                            m as i32,
-                            k as i32,
-                            stream.raw(),
-                        )
-                    };
-                    cuda_check(rc, "quantize tuning activations")?;
-                }
-                let read_y = || -> Result<Vec<u16>> {
-                    stream.synchronize()?;
-                    let mut out = vec![0u16; m * n];
-                    y.copy_to_host(&mut out)?;
-                    Ok(out)
-                };
+                let x = cuda::upload(&stream, &rand_bf16(m * k, 2, 1.0))?;
+                let mut xq = cuda::alloc::<u8>(&stream, m * k)?;
+                let mut sx = cuda::alloc::<f32>(&stream, m)?;
+                let mut y = cuda::alloc::<bf16>(&stream, m * n)?;
+                quantize(
+                    fp8,
+                    true,
+                    &stream,
+                    x.dev(),
+                    xq.dev_mut(),
+                    sx.dev_mut(),
+                    m,
+                    k,
+                )
+                .context("quantize tuning activations")?;
+                let (xq, sx, sw) = (xq.dev(), sx.dev(), sw.dev());
 
-                let mut reference: Option<Vec<u16>> = None;
+                let mut reference: Option<Vec<bf16>> = None;
                 let mut best = (f64::INFINITY, -1i32);
                 for cfg in 0..n_cfg {
-                    let run = |wp| unsafe {
-                        ffi::tusk_gemm_w8a8_fused_config(
-                            i32::from(fp8),
-                            cfg,
-                            xq.as_ptr(),
-                            sx.as_ptr() as *const f32,
-                            wp,
-                            sw.as_ptr() as *const f32,
-                            y.as_mut_ptr(),
-                            m as i32,
-                            n as i32,
-                            k as i32,
-                            stream.raw(),
-                        )
+                    let run = |wp: Dev<u8>, y: DevMut<bf16>| {
+                        w8a8::gemm_w8a8_config(fp8, cfg, xq, sx, wp, sw, y, m, n, k, &stream)
                     };
-                    let rc = run(wq.as_ptr());
-                    if rc == CUDA_ERROR_NOT_SUPPORTED {
-                        unsafe { ffi::cudaGetLastError() };
-                        continue;
+                    if !run(wq.dev(), y.dev_mut())? {
+                        continue; // shape does not fit this configuration
                     }
-                    cuda_check(rc, "fused W8A8 GEMM")?;
-                    let out = read_y()?;
+                    let out = cuda::download(&stream, y.dev(), m * n)?;
                     match &reference {
                         None => reference = Some(out),
                         Some(r) if *r != out => bail!(
@@ -333,38 +253,25 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
                         ),
                         Some(_) => {}
                     }
-                    let t = time(&|| run(w_next()))?;
+                    let t = time(&mut || run(w_next(), y.dev_mut()).map(|_| ()))?;
                     if t < best.0 {
-                        best = (t, cfg);
+                        best = (t, cfg as i32);
                     }
                 }
                 let choice = if fp8 {
                     best.1
                 } else {
-                    let run_lt = |wp| unsafe {
-                        ffi::tusk_gemm_int8_w8a8(
-                            cublas.raw(),
-                            xq.as_ptr(),
-                            sx.as_ptr() as *const f32,
-                            wp,
-                            sw.as_ptr() as *const f32,
-                            y.as_mut_ptr(),
-                            m as i32,
-                            m as i32,
-                            n as i32,
-                            k as i32,
-                            stream.raw(),
-                        )
+                    let run_lt = |wp: Dev<u8>, y: DevMut<bf16>| {
+                        cublas.gemm_w8a8(mode, (xq, sx), (wp, sw), y, m, m, n, k, &stream)
                     };
-                    if run_lt(wq.as_ptr()) != 0 {
-                        bail!("cuBLASLt INT8 GEMM failed (M={m} N={n} K={k})");
-                    }
-                    if reference.as_ref() != Some(&read_y()?) {
+                    run_lt(wq.dev(), y.dev_mut())
+                        .with_context(|| format!("cuBLASLt INT8 GEMM (M={m} N={n} K={k})"))?;
+                    if reference.as_ref() != Some(&cuda::download(&stream, y.dev(), m * n)?) {
                         bail!(
                             "cuBLASLt INT8 is not bit-identical to the fused kernel (M={m} N={n} K={k}); refusing to tune"
                         );
                     }
-                    let t_lt = time(&|| run_lt(w_next()))?;
+                    let t_lt = time(&mut || run_lt(w_next(), y.dev_mut()))?;
                     progress(&format!(
                         "int8 N={n:>5} K={k:>5} M={m:>4}: fused cfg {:>2} {:>8.1} us, cuBLASLt {t_lt:>8.1} us",
                         best.1, best.0
@@ -408,4 +315,26 @@ pub fn save(file: &TuneFile, path: &Path) -> Result<()> {
     }
     std::fs::write(path, serde_json::to_vec_pretty(file)?)
         .with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// Quantizes `[rows, k]` bf16 into FP8 (`fp8`; weight or activation rows) or Hadamard-rotated
+/// INT8, as the engine does.
+#[allow(clippy::too_many_arguments)]
+fn quantize(
+    fp8: bool,
+    activations: bool,
+    stream: &Stream,
+    x: Dev<bf16>,
+    q: DevMut<u8>,
+    scales: DevMut<f32>,
+    rows: usize,
+    k: usize,
+) -> Result<()> {
+    if fp8 && activations {
+        cuda::quant::quantize_tokens_fp8(x, q, scales, rows, rows, k, stream)
+    } else if fp8 {
+        cuda::quant::quantize_rows_fp8(x, q, scales, rows, k, stream)
+    } else {
+        cuda::quant::hadamard_quantize_rows_int8(x, q, scales, rows, rows, k, stream)
+    }
 }

@@ -34,7 +34,7 @@ The default build is a fatbin for `sm_86`, `sm_89`, and `sm_120`. For a faster s
 TUSK_CUDA_ARCHS=86 cargo build --release
 ```
 
-The GPU kernels are written in Rust too. They live in `crates/tusk-kernels` and are compiled to PTX by [cuda-oxide](https://github.com/NVIDIA/cuda-rust); `crates/tusk/build.rs` runs `cargo oxide build`, turns the PTX into a cubin per arch with `ptxas`, and embeds the fatbin. The kernels need Rust 1.99.1 with `rustc-dev` and `llvm-tools` (pinned in `rust-toolchain.toml`) and `cargo-oxide`; `nix develop` provides all of it. Without Nix:
+The GPU kernels are written in Rust too. They live in `crates/tusk-kernels` and are compiled to PTX by [cuda-oxide](https://github.com/NVIDIA/cuda-rust); `crates/tusk/build.rs` runs `cargo oxide build`, turns the PTX into a cubin per arch with `ptxas`, and embeds the fatbin. The kernels need Rust 1.99.1 with `rustc-dev` and `llvm-tools` (pinned in `crates/tusk-kernels/rust-toolchain.toml`; the server crate itself builds on any recent stable) and `cargo-oxide`; `nix develop` provides all of it. Without Nix:
 
 ```bash
 cargo install --locked --git https://github.com/NVIDIA/cuda-rust.git \

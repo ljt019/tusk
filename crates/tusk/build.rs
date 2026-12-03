@@ -3,21 +3,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 // Builds tusk's GPU kernels (crates/tusk-kernels, Rust compiled to PTX by cuda-oxide) into a
-// fatbin that src/cuda/launch.rs embeds, and links the CUDA runtime and cuBLASLt.
+// fatbin that src/cuda/launch.rs embeds.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=TUSK_CUDA_ARCHS");
-    println!("cargo:rerun-if-env-changed=CUDA_LIB_DIRS");
+    // The CUDA driver, cuBLAS and cuBLASLt are loaded at run time by cudarc; nothing to link.
     build_rust_kernels();
-
-    let lib_dirs =
-        env::var("CUDA_LIB_DIRS").unwrap_or_else(|_| "/usr/local/cuda/lib64".to_string());
-    for dir in lib_dirs.split(':').filter(|s| !s.is_empty()) {
-        println!("cargo:rustc-link-search=native={dir}");
-    }
-    println!("cargo:rustc-link-lib=dylib=cudart");
-    println!("cargo:rustc-link-lib=dylib=cublasLt");
 }
 
 /// Compiles the Rust kernel crate (crates/tusk-kernels) to PTX with cuda-oxide, then to a cubin per arch in
@@ -25,7 +17,8 @@ fn main() {
 /// `$OUT_DIR/tusk_kernels.fatbin`, which src/cuda/launch.rs embeds and loads at startup.
 ///
 /// Two PTX builds: sm_86 for Ampere, and sm_89 with the `fp8` feature (FP8 conversions and
-/// tensor-core MMAs) for Ada and newer; the sm_89 PTX is also embedded for JIT on future GPUs.
+/// tensor-core MMAs) for Ada and newer (native sm_120 PTX measured no faster on Blackwell); the
+/// newest PTX is also embedded for JIT on future GPUs.
 fn build_rust_kernels() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let kernels_dir = manifest_dir.join("../tusk-kernels");
@@ -53,8 +46,14 @@ fn build_rust_kernels() {
     );
 
     // Which PTX builds are needed: sm_86 for Ampere, sm_89+fp8 for Ada and newer.
-    let need_86 = archs.iter().any(|&a| a < 89);
-    let need_89 = archs.iter().any(|&a| a >= 89);
+    // The PTX target used for each cubin arch.
+    let ptx_target = |arch: u32| match arch {
+        ..89 => 86,
+        _ => 89,
+    };
+    let mut targets: Vec<u32> = archs.iter().map(|&a| ptx_target(a)).collect();
+    targets.sort_unstable();
+    targets.dedup();
     let ptx_for = |ptx_arch: u32| -> PathBuf {
         let ptx_dir = out_dir.join(format!("ptx_sm{ptx_arch}"));
         std::fs::create_dir_all(&ptx_dir).unwrap();
@@ -67,7 +66,9 @@ fn build_rust_kernels() {
             cmd.arg("--features").arg("fp8");
         }
         cmd.current_dir(&kernels_dir);
-        // Run the inner build as if from a shell: drop everything cargo set for this build script.
+        // Run the inner build as if from a shell: drop everything cargo set for this build script,
+        // and rustup's RUSTUP_TOOLCHAIN so the kernel crate's own rust-toolchain.toml (the exact
+        // compiler cuda-oxide's backend needs) applies instead of the host build's toolchain.
         for (k, _) in env::vars_os() {
             let k = k.to_string_lossy();
             let keep =
@@ -83,7 +84,8 @@ fn build_rust_kernels() {
                 || k == "NUM_JOBS"
                 || k == "OPT_LEVEL"
                 || k == "DEBUG"
-                || k == "PROFILE";
+                || k == "PROFILE"
+                || k == "RUSTUP_TOOLCHAIN";
             if cargo_set && !keep {
                 cmd.env_remove(&*k);
             }
@@ -110,8 +112,8 @@ fn build_rust_kernels() {
         }
         ptx
     };
-    let ptx86 = need_86.then(|| ptx_for(86));
-    let ptx89 = need_89.then(|| ptx_for(89));
+    let ptxs: std::collections::BTreeMap<u32, PathBuf> =
+        targets.iter().map(|&t| (t, ptx_for(t))).collect();
 
     let tool = |var: &str, name: &str| -> String {
         env::var(var).unwrap_or_else(|_| {
@@ -129,12 +131,7 @@ fn build_rust_kernels() {
 
     let mut images = Vec::new();
     for &arch in &archs {
-        let ptx = if arch >= 89 {
-            ptx89.as_ref()
-        } else {
-            ptx86.as_ref()
-        }
-        .unwrap();
+        let ptx = &ptxs[&ptx_target(arch)];
         let cubin = out_dir.join(format!("tusk_kernels_sm{arch}.cubin"));
         let status = Command::new(&ptxas)
             .arg(format!("-arch=sm_{arch}"))
@@ -150,11 +147,7 @@ fn build_rust_kernels() {
             cubin.display()
         ));
     }
-    let (ptx_arch, ptx) = match (&ptx89, &ptx86) {
-        (Some(p), _) => (89, p),
-        (None, Some(p)) => (86, p),
-        _ => unreachable!(),
-    };
+    let (ptx_arch, ptx) = ptxs.iter().next_back().unwrap();
     images.push(format!(
         "--image3=kind=ptx,sm={ptx_arch},file={}",
         ptx.display()

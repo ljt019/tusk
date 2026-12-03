@@ -1,5 +1,5 @@
 use crate::config::{LayerType, ModelConfig};
-use crate::cuda::{CudaStream, DeviceBuffer, GpuInfo, cuda_check, ffi};
+use crate::cuda::{self, AsDev, AsDevMut, CudaSlice, GpuInfo, Stream};
 use anyhow::{Context, Result, bail};
 use half::bf16;
 use memmap2::Mmap;
@@ -19,11 +19,12 @@ pub enum QuantMode {
 }
 
 impl QuantMode {
-    pub fn ffi_code(self) -> i32 {
+    /// The mode code the kernels take (`QUANT_*` in crates/tusk-kernels/src/common.rs).
+    pub fn kernel_code(self) -> i32 {
         match self {
-            QuantMode::Bf16 => ffi::TUSK_QUANT_BF16,
-            QuantMode::Fp8 => ffi::TUSK_QUANT_FP8,
-            QuantMode::Int8 => ffi::TUSK_QUANT_INT8,
+            QuantMode::Bf16 => 0,
+            QuantMode::Fp8 => 1,
+            QuantMode::Int8 => 2,
         }
     }
 
@@ -38,16 +39,27 @@ impl QuantMode {
 
 /// Linear weight stored in either BF16, FP8 W8A8 (with fp32 per-row scales), or INT8 W8A8.
 pub struct LinearWeight {
-    pub data: DeviceBuffer,
-    pub scales: Option<DeviceBuffer>, // [out_features] fp32 for FP8/INT8
+    pub data: LinearData,
     pub out_features: usize,
     pub in_features: usize,
     pub quant: QuantMode,
 }
 
+/// `[out_features, in_features]` weights: bf16, or FP8/INT8 bytes with fp32 per-row scales.
+pub enum LinearData {
+    Bf16(CudaSlice<bf16>),
+    Quant {
+        q: CudaSlice<u8>,
+        scales: CudaSlice<f32>,
+    },
+}
+
 impl LinearWeight {
     pub fn vram_bytes(&self) -> usize {
-        self.data.len_bytes() + self.scales.as_ref().map_or(0, |s| s.len_bytes())
+        match &self.data {
+            LinearData::Bf16(w) => w.num_bytes(),
+            LinearData::Quant { q, scales } => q.num_bytes() + scales.num_bytes(),
+        }
     }
 }
 
@@ -55,90 +67,101 @@ pub struct GdnLayerWeights {
     /// Concatenated `[in_proj_qkv (8192), in_proj_z (4096)]` -> `[12288, H]`
     pub qkvz_proj: LinearWeight,
     /// Small gate projections kept in BF16 (`32 < 128`)
-    pub in_proj_a: DeviceBuffer, // [num_v_heads, H] bf16
-    pub in_proj_b: DeviceBuffer, // [num_v_heads, H] bf16
-    pub conv1d_w: DeviceBuffer,  // [conv_dim, 4] bf16
-    pub a_log: DeviceBuffer,     // [num_v_heads] bf16
-    pub dt_bias: DeviceBuffer,   // [num_v_heads] bf16
-    pub norm_w: DeviceBuffer,    // [head_v_dim] bf16 (plain weight for Qwen3_5RMSNormGated)
-    pub out_proj: LinearWeight,  // [H, value_dim]
+    pub in_proj_a: CudaSlice<bf16>, // [num_v_heads, H] bf16
+    pub in_proj_b: CudaSlice<bf16>, // [num_v_heads, H] bf16
+    pub conv1d_w: CudaSlice<bf16>,  // [conv_dim, 4] bf16
+    pub a_log: CudaSlice<bf16>,     // [num_v_heads] bf16
+    pub dt_bias: CudaSlice<bf16>,   // [num_v_heads] bf16
+    pub norm_w: CudaSlice<bf16>,    // [head_v_dim] bf16 (plain weight for Qwen3_5RMSNormGated)
+    pub out_proj: LinearWeight,     // [H, value_dim]
 }
 
 pub struct FullAttnLayerWeights {
     /// Concatenated `[q_proj (q_heads*2*D), k_proj (kv_heads*D), v_proj (kv_heads*D)]` -> `[10240, H]`
     pub qkv_proj: LinearWeight,
-    pub q_norm_w: DeviceBuffer, // [head_dim] bf16 (zero-centered)
-    pub k_norm_w: DeviceBuffer, // [head_dim] bf16 (zero-centered)
-    pub o_proj: LinearWeight,   // [H, q_heads * head_dim]
+    pub q_norm_w: CudaSlice<bf16>, // [head_dim] bf16 (zero-centered)
+    pub k_norm_w: CudaSlice<bf16>, // [head_dim] bf16 (zero-centered)
+    pub o_proj: LinearWeight,      // [H, q_heads * head_dim]
 }
 
+// One per decoder layer, built once: the size difference between the variants is irrelevant.
+#[allow(clippy::large_enum_variant)]
 pub enum TokenMixerWeights {
     Gdn(GdnLayerWeights),
     FullAttn(FullAttnLayerWeights),
 }
 
 pub struct DecoderLayerWeights {
-    pub input_layernorm_w: DeviceBuffer,
+    pub input_layernorm_w: CudaSlice<bf16>,
     pub mixer: TokenMixerWeights,
-    pub post_attention_layernorm_w: DeviceBuffer,
+    pub post_attention_layernorm_w: CudaSlice<bf16>,
     /// Concatenated `[mlp.gate_proj, mlp.up_proj]` -> `[2 * inter, H]`
     pub gate_up_proj: LinearWeight,
     pub down_proj: LinearWeight, // [H, inter]
 }
 
 pub struct VisionBlockWeights {
-    pub norm1_w: DeviceBuffer,
-    pub norm1_b: DeviceBuffer,
-    pub qkv_w: DeviceBuffer,  // [3*1152, 1152] bf16
-    pub qkv_b: DeviceBuffer,  // [3*1152] bf16
-    pub proj_w: DeviceBuffer, // [1152, 1152] bf16
-    pub proj_b: DeviceBuffer, // [1152] bf16
-    pub norm2_w: DeviceBuffer,
-    pub norm2_b: DeviceBuffer,
-    pub fc1_w: DeviceBuffer, // [4304, 1152] bf16
-    pub fc1_b: DeviceBuffer, // [4304] bf16
-    pub fc2_w: DeviceBuffer, // [1152, 4304] bf16
-    pub fc2_b: DeviceBuffer, // [1152] bf16
+    pub norm1_w: CudaSlice<bf16>,
+    pub norm1_b: CudaSlice<bf16>,
+    pub qkv_w: CudaSlice<bf16>,  // [3*1152, 1152] bf16
+    pub qkv_b: CudaSlice<bf16>,  // [3*1152] bf16
+    pub proj_w: CudaSlice<bf16>, // [1152, 1152] bf16
+    pub proj_b: CudaSlice<bf16>, // [1152] bf16
+    pub norm2_w: CudaSlice<bf16>,
+    pub norm2_b: CudaSlice<bf16>,
+    pub fc1_w: CudaSlice<bf16>, // [4304, 1152] bf16
+    pub fc1_b: CudaSlice<bf16>, // [4304] bf16
+    pub fc2_w: CudaSlice<bf16>, // [1152, 4304] bf16
+    pub fc2_b: CudaSlice<bf16>, // [1152] bf16
 }
 
 pub struct VisionWeights {
-    pub patch_embed_w: DeviceBuffer, // [1152, 1536] bf16
-    pub patch_embed_b: DeviceBuffer, // [1152] bf16
-    pub pos_embed: DeviceBuffer,     // [2304, 1152] bf16
+    pub patch_embed_w: CudaSlice<bf16>, // [1152, 1536] bf16
+    pub patch_embed_b: CudaSlice<bf16>, // [1152] bf16
+    pub pos_embed: CudaSlice<bf16>,     // [2304, 1152] bf16
     pub blocks: Vec<VisionBlockWeights>,
-    pub merger_norm_w: DeviceBuffer, // [1152] bf16
-    pub merger_norm_b: DeviceBuffer, // [1152] bf16
-    pub merger_fc1_w: DeviceBuffer,  // [4608, 4608] bf16
-    pub merger_fc1_b: DeviceBuffer,  // [4608] bf16
-    pub merger_fc2_w: DeviceBuffer,  // [4096, 4608] bf16
-    pub merger_fc2_b: DeviceBuffer,  // [4096] bf16
+    pub merger_norm_w: CudaSlice<bf16>, // [1152] bf16
+    pub merger_norm_b: CudaSlice<bf16>, // [1152] bf16
+    pub merger_fc1_w: CudaSlice<bf16>,  // [4608, 4608] bf16
+    pub merger_fc1_b: CudaSlice<bf16>,  // [4608] bf16
+    pub merger_fc2_w: CudaSlice<bf16>,  // [4096, 4608] bf16
+    pub merger_fc2_b: CudaSlice<bf16>,  // [4096] bf16
+}
+
+/// A bf16 tensor left in the checkpoint's memory map (shared with the other mmap'd tensors).
+pub struct MmapTensor {
+    mmaps: Arc<Vec<Mmap>>,
+    shard: usize,
+    range: std::ops::Range<usize>,
+}
+
+impl MmapTensor {
+    pub fn bytes(&self) -> &[u8] {
+        &self.mmaps[self.shard][self.range.clone()]
+    }
+    /// The tensor's elements (alignment was checked when it was created).
+    pub fn bf16(&self) -> &[bf16] {
+        bytemuck::cast_slice(self.bytes())
+    }
 }
 
 /// CPU-mmap'd embedding table or GPU-resident embedding table.
 pub enum EmbedStorage {
-    Gpu(DeviceBuffer),
+    Gpu(CudaSlice<bf16>),
+    /// `embed_tokens.weight` (`[vocab_size, hidden_size]` bf16) left in the memory map.
     CpuMmap {
-        _mmaps: Arc<Vec<Mmap>>,
-        /// Raw pointer into mmap'd `embed_tokens.weight` (`[vocab_size, hidden_size]` bf16).
-        ptr: *const u8,
+        table: MmapTensor,
         vocab_size: usize,
         hidden_size: usize,
     },
 }
 
-unsafe impl Send for EmbedStorage {}
-unsafe impl Sync for EmbedStorage {}
-
 /// Host mmap slice of full `lm_head.weight` (`[vocab_size, hidden_size]` bf16), used ONLY when `?debug=1`.
 pub struct CpuLmHeadMmap {
-    _mmaps: Arc<Vec<Mmap>>,
-    ptr: *const u8,
+    table: MmapTensor,
     pub vocab_size: usize,
     pub hidden_size: usize,
 }
-
-unsafe impl Send for CpuLmHeadMmap {}
-unsafe impl Sync for CpuLmHeadMmap {}
 
 impl CpuLmHeadMmap {
     /// Computes exact `allowed_token_mass = exp(logsumexp(slot_logits) - logsumexp(all_vocab_logits))`
@@ -146,7 +169,7 @@ impl CpuLmHeadMmap {
     pub fn compute_allowed_mass(&self, h_f32: &[f32], slot_logits: &[f64]) -> f64 {
         let h = self.hidden_size;
         let v = self.vocab_size;
-        let table = unsafe { std::slice::from_raw_parts(self.ptr as *const bf16, v * h) };
+        let table = self.table.bf16();
 
         // Compute logsumexp over all V vocab rows in parallel chunks
         let (max_v, sum_exp_v) = (0..v)
@@ -203,9 +226,9 @@ pub struct ModelWeights {
     pub quant_mode: QuantMode,
     pub embed_tokens: EmbedStorage,
     pub layers: Vec<DecoderLayerWeights>,
-    pub final_norm_w: DeviceBuffer,
+    pub final_norm_w: CudaSlice<bf16>,
     /// `[n_slots (256), hidden_size (4096)]` in fp32 (4 MiB!)
-    pub slot_w_f32: DeviceBuffer,
+    pub slot_w_f32: CudaSlice<f32>,
     pub cpu_lm_head: CpuLmHeadMmap,
     pub vision: Option<VisionWeights>,
     pub resident_vram_bytes: usize,
@@ -251,6 +274,8 @@ impl SafetensorsStore {
         for (shard_idx, path) in shard_paths.iter().enumerate() {
             let f =
                 File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+            // SAFETY: the checkpoint is treated as immutable while tusk runs; modifying the file
+            // underneath a mapping is the one hazard memory maps cannot rule out.
             let mmap = unsafe { Mmap::map(&f)? };
             // Parse safetensors header to record exact raw byte slices into the mmap
             let header_len = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
@@ -275,6 +300,22 @@ impl SafetensorsStore {
         })
     }
 
+    /// A bf16 tensor kept in the memory map, with its shape.
+    fn mmap_tensor(&self, name: &str) -> Result<(MmapTensor, Vec<usize>)> {
+        let (shard, off, len, shape) = self
+            .index
+            .get(name)
+            .with_context(|| format!("missing tensor {name:?} in checkpoint"))?;
+        let t = MmapTensor {
+            mmaps: self.mmaps.clone(),
+            shard: *shard,
+            range: *off..*off + *len,
+        };
+        bytemuck::try_cast_slice::<u8, bf16>(t.bytes())
+            .map_err(|e| anyhow::anyhow!("tensor {name:?} is not a bf16 array: {e}"))?;
+        Ok((t, shape.clone()))
+    }
+
     fn tensor_bytes(&self, name: &str) -> Result<(&[u8], &[usize])> {
         let (shard, off, len, shape) = self
             .index
@@ -287,17 +328,17 @@ impl SafetensorsStore {
         self.index.contains_key(name)
     }
 
-    fn upload_bf16(&self, name: &str) -> Result<DeviceBuffer> {
+    fn upload_bf16(&self, name: &str, stream: &Stream) -> Result<CudaSlice<bf16>> {
         let (bytes, _) = self.tensor_bytes(name)?;
-        DeviceBuffer::from_bytes(bytes)
+        cuda::upload_bytes(stream, bytes)
     }
 
     fn upload_linear(
         &self,
         names: &[&str],
         quant: QuantMode,
-        stream: &CudaStream,
-        staging: &mut DeviceBuffer,
+        stream: &Stream,
+        staging: &mut CudaSlice<bf16>,
     ) -> Result<LinearWeight> {
         let mut total_out = 0usize;
         let mut in_dim = 0usize;
@@ -321,28 +362,23 @@ impl SafetensorsStore {
             slices.push(bytes);
         }
 
-        let bf16_bytes = total_out * in_dim * 2;
-
-        if quant == QuantMode::Bf16 {
-            let dst = DeviceBuffer::alloc(bf16_bytes)?;
+        let elems = total_out * in_dim;
+        let upload = |dst: &mut CudaSlice<bf16>| -> Result<()> {
             let mut off = 0usize;
-            for s in slices {
-                unsafe {
-                    cuda_check(
-                        ffi::cudaMemcpy(
-                            (dst.as_mut_ptr() as *mut u8).add(off) as *mut _,
-                            s.as_ptr() as *const _,
-                            s.len(),
-                            ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
-                        ),
-                        "upload bf16 linear",
-                    )?;
-                }
+            for s in &slices {
+                cuda::write_bytes(stream, s, &mut dst.dev_mut(), off)
+                    .context("upload bf16 linear")?;
                 off += s.len();
             }
+            Ok(())
+        };
+
+        if quant == QuantMode::Bf16 {
+            let mut dst = cuda::alloc::<bf16>(stream, elems)?;
+            upload(&mut dst)?;
+            stream.synchronize()?;
             return Ok(LinearWeight {
-                data: dst,
-                scales: None,
+                data: LinearData::Bf16(dst),
                 out_features: total_out,
                 in_features: in_dim,
                 quant,
@@ -350,56 +386,38 @@ impl SafetensorsStore {
         }
 
         // Upload BF16 into reusable staging buffer, then quantize on GPU -> 1 byte/weight + fp32 row scale
-        staging.ensure_capacity(bf16_bytes)?;
-        let mut off = 0usize;
-        for s in slices {
-            unsafe {
-                cuda_check(
-                    ffi::cudaMemcpyAsync(
-                        (staging.as_mut_ptr() as *mut u8).add(off) as *mut _,
-                        s.as_ptr() as *const _,
-                        s.len(),
-                        ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
-                        stream.raw(),
-                    ),
-                    "stage bf16 linear",
-                )?;
-            }
-            off += s.len();
+        cuda::grow(stream, staging, elems)?;
+        upload(staging)?;
+
+        let mut q = cuda::alloc::<u8>(stream, elems)?;
+        let mut scales = cuda::alloc::<f32>(stream, total_out)?;
+        let w = staging.dev().sub(0, elems);
+        match quant {
+            QuantMode::Fp8 => cuda::quant::quantize_rows_fp8(
+                w,
+                q.dev_mut(),
+                scales.dev_mut(),
+                total_out,
+                in_dim,
+                stream,
+            ),
+            // INT8 weights are Hadamard-rotated along K; `run_linear` rotates activations to match.
+            QuantMode::Int8 => cuda::quant::hadamard_quantize_rows_int8(
+                w,
+                q.dev_mut(),
+                scales.dev_mut(),
+                total_out,
+                total_out,
+                in_dim,
+                stream,
+            ),
+            QuantMode::Bf16 => unreachable!(),
         }
-
-        let q_buf = DeviceBuffer::alloc(total_out * in_dim)?;
-        let s_buf = DeviceBuffer::alloc(total_out * std::mem::size_of::<f32>())?;
-
-        let err = unsafe {
-            match quant {
-                QuantMode::Fp8 => ffi::tusk_quantize_rows_fp8(
-                    staging.as_ptr(),
-                    q_buf.as_mut_ptr(),
-                    s_buf.as_mut_ptr() as *mut f32,
-                    total_out as i32,
-                    in_dim as i32,
-                    stream.raw(),
-                ),
-                // INT8 weights are Hadamard-rotated along K; `run_linear` rotates activations to match.
-                QuantMode::Int8 => ffi::tusk_hadamard_quantize_rows_int8(
-                    staging.as_ptr(),
-                    q_buf.as_mut_ptr(),
-                    s_buf.as_mut_ptr() as *mut f32,
-                    total_out as i32,
-                    total_out as i32,
-                    in_dim as i32,
-                    stream.raw(),
-                ),
-                QuantMode::Bf16 => unreachable!(),
-            }
-        };
-        cuda_check(err, "quantize_rows")?;
+        .context("quantize_rows")?;
         stream.synchronize()?;
 
         Ok(LinearWeight {
-            data: q_buf,
-            scales: Some(s_buf),
+            data: LinearData::Quant { q, scales },
             out_features: total_out,
             in_features: in_dim,
             quant,
@@ -419,7 +437,7 @@ impl ModelWeights {
         gpu: &GpuInfo,
         slot_ids: &[u32],
         opts: &LoadOptions,
-        stream: &CudaStream,
+        stream: &Stream,
     ) -> Result<Self> {
         let store = SafetensorsStore::open(&cfg.model_dir)?;
         let quant_mode = opts.quant;
@@ -474,21 +492,20 @@ impl ModelWeights {
         }
 
         let mut resident = 0usize;
-        let mut staging = DeviceBuffer::alloc(0)?;
+        let mut staging = cuda::alloc::<bf16>(stream, 0)?;
 
         // 1. embed_tokens
         let embed_key = format!("{lm_prefix}.embed_tokens.weight");
         let embed_tokens = if cpu_embed {
-            let (bytes, shape) = store.tensor_bytes(&embed_key)?;
+            let (table, shape) = store.mmap_tensor(&embed_key)?;
             EmbedStorage::CpuMmap {
-                _mmaps: store.mmaps.clone(),
-                ptr: bytes.as_ptr(),
+                table,
                 vocab_size: shape[0],
                 hidden_size: shape[1],
             }
         } else {
-            let buf = store.upload_bf16(&embed_key)?;
-            resident += buf.len_bytes();
+            let buf = store.upload_bf16(&embed_key, stream)?;
+            resident += buf.num_bytes();
             EmbedStorage::Gpu(buf)
         };
 
@@ -498,11 +515,9 @@ impl ModelWeights {
         } else {
             embed_key.clone()
         };
-        let (lm_bytes, lm_shape) = store.tensor_bytes(&lm_head_key)?;
+        let (lm_table, lm_shape) = store.mmap_tensor(&lm_head_key)?;
         let (vocab_size, hidden_size) = (lm_shape[0], lm_shape[1]);
-        let lm_bf16 = unsafe {
-            std::slice::from_raw_parts(lm_bytes.as_ptr() as *const bf16, vocab_size * hidden_size)
-        };
+        let lm_bf16 = lm_table.bf16();
         let mut slot_host_f32 = vec![0.0f32; slot_ids.len() * hidden_size];
         for (si, &tid) in slot_ids.iter().enumerate() {
             let tid = tid as usize;
@@ -512,19 +527,18 @@ impl ModelWeights {
                 dst[j] = src[j].to_f32();
             }
         }
-        let slot_w_f32 = DeviceBuffer::from_slice(&slot_host_f32)?;
-        resident += slot_w_f32.len_bytes();
+        let slot_w_f32 = cuda::upload(stream, &slot_host_f32)?;
+        resident += slot_w_f32.num_bytes();
 
         let cpu_lm_head = CpuLmHeadMmap {
-            _mmaps: store.mmaps.clone(),
-            ptr: lm_bytes.as_ptr(),
+            table: lm_table,
             vocab_size,
             hidden_size,
         };
 
         // 3. Final norm
-        let final_norm_w = store.upload_bf16(&format!("{lm_prefix}.norm.weight"))?;
-        resident += final_norm_w.len_bytes();
+        let final_norm_w = store.upload_bf16(&format!("{lm_prefix}.norm.weight"), stream)?;
+        resident += final_norm_w.num_bytes();
 
         // 4. All decoder layers (32 for elephant-1)
         let mut layers = Vec::with_capacity(cfg.text.num_hidden_layers);
@@ -532,10 +546,11 @@ impl ModelWeights {
 
         for (i, &ltype) in cfg.text.layer_types.iter().enumerate() {
             let p = format!("{lm_prefix}.layers.{i}");
-            let input_layernorm_w = store.upload_bf16(&format!("{p}.input_layernorm.weight"))?;
+            let input_layernorm_w =
+                store.upload_bf16(&format!("{p}.input_layernorm.weight"), stream)?;
             let post_attention_layernorm_w =
-                store.upload_bf16(&format!("{p}.post_attention_layernorm.weight"))?;
-            resident += input_layernorm_w.len_bytes() + post_attention_layernorm_w.len_bytes();
+                store.upload_bf16(&format!("{p}.post_attention_layernorm.weight"), stream)?;
+            resident += input_layernorm_w.num_bytes() + post_attention_layernorm_w.num_bytes();
 
             let mixer = match ltype {
                 LayerType::LinearAttention => {
@@ -552,22 +567,24 @@ impl ModelWeights {
                         store.upload_linear(&[k_out.as_str()], quant_mode, stream, &mut staging)?;
 
                     let in_proj_a =
-                        store.upload_bf16(&format!("{p}.linear_attn.in_proj_a.weight"))?;
+                        store.upload_bf16(&format!("{p}.linear_attn.in_proj_a.weight"), stream)?;
                     let in_proj_b =
-                        store.upload_bf16(&format!("{p}.linear_attn.in_proj_b.weight"))?;
-                    let conv1d_w = store.upload_bf16(&format!("{p}.linear_attn.conv1d.weight"))?;
-                    let a_log = store.upload_bf16(&format!("{p}.linear_attn.A_log"))?;
-                    let dt_bias = store.upload_bf16(&format!("{p}.linear_attn.dt_bias"))?;
-                    let norm_w = store.upload_bf16(&format!("{p}.linear_attn.norm.weight"))?;
+                        store.upload_bf16(&format!("{p}.linear_attn.in_proj_b.weight"), stream)?;
+                    let conv1d_w =
+                        store.upload_bf16(&format!("{p}.linear_attn.conv1d.weight"), stream)?;
+                    let a_log = store.upload_bf16(&format!("{p}.linear_attn.A_log"), stream)?;
+                    let dt_bias = store.upload_bf16(&format!("{p}.linear_attn.dt_bias"), stream)?;
+                    let norm_w =
+                        store.upload_bf16(&format!("{p}.linear_attn.norm.weight"), stream)?;
 
                     resident += qkvz_proj.vram_bytes()
                         + out_proj.vram_bytes()
-                        + in_proj_a.len_bytes()
-                        + in_proj_b.len_bytes()
-                        + conv1d_w.len_bytes()
-                        + a_log.len_bytes()
-                        + dt_bias.len_bytes()
-                        + norm_w.len_bytes();
+                        + in_proj_a.num_bytes()
+                        + in_proj_b.num_bytes()
+                        + conv1d_w.num_bytes()
+                        + a_log.num_bytes()
+                        + dt_bias.num_bytes()
+                        + norm_w.num_bytes();
                     if quant_mode != QuantMode::Bf16 {
                         num_quantized_layers += 3; // in_proj_qkv + in_proj_z + out_proj
                     }
@@ -596,13 +613,15 @@ impl ModelWeights {
                     let k_o = format!("{p}.self_attn.o_proj.weight");
                     let o_proj =
                         store.upload_linear(&[k_o.as_str()], quant_mode, stream, &mut staging)?;
-                    let q_norm_w = store.upload_bf16(&format!("{p}.self_attn.q_norm.weight"))?;
-                    let k_norm_w = store.upload_bf16(&format!("{p}.self_attn.k_norm.weight"))?;
+                    let q_norm_w =
+                        store.upload_bf16(&format!("{p}.self_attn.q_norm.weight"), stream)?;
+                    let k_norm_w =
+                        store.upload_bf16(&format!("{p}.self_attn.k_norm.weight"), stream)?;
 
                     resident += qkv_proj.vram_bytes()
                         + o_proj.vram_bytes()
-                        + q_norm_w.len_bytes()
-                        + k_norm_w.len_bytes();
+                        + q_norm_w.num_bytes()
+                        + k_norm_w.num_bytes();
                     if quant_mode != QuantMode::Bf16 {
                         num_quantized_layers += 4; // q + k + v + o
                     }
@@ -650,39 +669,40 @@ impl ModelWeights {
             && store.has("model.visual.patch_embed.proj.weight")
         {
             let vcfg = cfg.vision.as_ref().unwrap();
-            let patch_embed_w = store.upload_bf16("model.visual.patch_embed.proj.weight")?;
-            let patch_embed_b = store.upload_bf16("model.visual.patch_embed.proj.bias")?;
-            let pos_embed = store.upload_bf16("model.visual.pos_embed.weight")?;
+            let patch_embed_w =
+                store.upload_bf16("model.visual.patch_embed.proj.weight", stream)?;
+            let patch_embed_b = store.upload_bf16("model.visual.patch_embed.proj.bias", stream)?;
+            let pos_embed = store.upload_bf16("model.visual.pos_embed.weight", stream)?;
             resident +=
-                patch_embed_w.len_bytes() + patch_embed_b.len_bytes() + pos_embed.len_bytes();
+                patch_embed_w.num_bytes() + patch_embed_b.num_bytes() + pos_embed.num_bytes();
 
             let mut blocks = Vec::with_capacity(vcfg.depth);
             for b in 0..vcfg.depth {
                 let vp = format!("model.visual.blocks.{b}");
-                let norm1_w = store.upload_bf16(&format!("{vp}.norm1.weight"))?;
-                let norm1_b = store.upload_bf16(&format!("{vp}.norm1.bias"))?;
-                let qkv_w = store.upload_bf16(&format!("{vp}.attn.qkv.weight"))?;
-                let qkv_b = store.upload_bf16(&format!("{vp}.attn.qkv.bias"))?;
-                let proj_w = store.upload_bf16(&format!("{vp}.attn.proj.weight"))?;
-                let proj_b = store.upload_bf16(&format!("{vp}.attn.proj.bias"))?;
-                let norm2_w = store.upload_bf16(&format!("{vp}.norm2.weight"))?;
-                let norm2_b = store.upload_bf16(&format!("{vp}.norm2.bias"))?;
-                let fc1_w = store.upload_bf16(&format!("{vp}.mlp.linear_fc1.weight"))?;
-                let fc1_b = store.upload_bf16(&format!("{vp}.mlp.linear_fc1.bias"))?;
-                let fc2_w = store.upload_bf16(&format!("{vp}.mlp.linear_fc2.weight"))?;
-                let fc2_b = store.upload_bf16(&format!("{vp}.mlp.linear_fc2.bias"))?;
-                resident += norm1_w.len_bytes()
-                    + norm1_b.len_bytes()
-                    + qkv_w.len_bytes()
-                    + qkv_b.len_bytes()
-                    + proj_w.len_bytes()
-                    + proj_b.len_bytes()
-                    + norm2_w.len_bytes()
-                    + norm2_b.len_bytes()
-                    + fc1_w.len_bytes()
-                    + fc1_b.len_bytes()
-                    + fc2_w.len_bytes()
-                    + fc2_b.len_bytes();
+                let norm1_w = store.upload_bf16(&format!("{vp}.norm1.weight"), stream)?;
+                let norm1_b = store.upload_bf16(&format!("{vp}.norm1.bias"), stream)?;
+                let qkv_w = store.upload_bf16(&format!("{vp}.attn.qkv.weight"), stream)?;
+                let qkv_b = store.upload_bf16(&format!("{vp}.attn.qkv.bias"), stream)?;
+                let proj_w = store.upload_bf16(&format!("{vp}.attn.proj.weight"), stream)?;
+                let proj_b = store.upload_bf16(&format!("{vp}.attn.proj.bias"), stream)?;
+                let norm2_w = store.upload_bf16(&format!("{vp}.norm2.weight"), stream)?;
+                let norm2_b = store.upload_bf16(&format!("{vp}.norm2.bias"), stream)?;
+                let fc1_w = store.upload_bf16(&format!("{vp}.mlp.linear_fc1.weight"), stream)?;
+                let fc1_b = store.upload_bf16(&format!("{vp}.mlp.linear_fc1.bias"), stream)?;
+                let fc2_w = store.upload_bf16(&format!("{vp}.mlp.linear_fc2.weight"), stream)?;
+                let fc2_b = store.upload_bf16(&format!("{vp}.mlp.linear_fc2.bias"), stream)?;
+                resident += norm1_w.num_bytes()
+                    + norm1_b.num_bytes()
+                    + qkv_w.num_bytes()
+                    + qkv_b.num_bytes()
+                    + proj_w.num_bytes()
+                    + proj_b.num_bytes()
+                    + norm2_w.num_bytes()
+                    + norm2_b.num_bytes()
+                    + fc1_w.num_bytes()
+                    + fc1_b.num_bytes()
+                    + fc2_w.num_bytes()
+                    + fc2_b.num_bytes();
 
                 blocks.push(VisionBlockWeights {
                     norm1_w,
@@ -700,18 +720,20 @@ impl ModelWeights {
                 });
             }
 
-            let merger_norm_w = store.upload_bf16("model.visual.merger.norm.weight")?;
-            let merger_norm_b = store.upload_bf16("model.visual.merger.norm.bias")?;
-            let merger_fc1_w = store.upload_bf16("model.visual.merger.linear_fc1.weight")?;
-            let merger_fc1_b = store.upload_bf16("model.visual.merger.linear_fc1.bias")?;
-            let merger_fc2_w = store.upload_bf16("model.visual.merger.linear_fc2.weight")?;
-            let merger_fc2_b = store.upload_bf16("model.visual.merger.linear_fc2.bias")?;
-            resident += merger_norm_w.len_bytes()
-                + merger_norm_b.len_bytes()
-                + merger_fc1_w.len_bytes()
-                + merger_fc1_b.len_bytes()
-                + merger_fc2_w.len_bytes()
-                + merger_fc2_b.len_bytes();
+            let merger_norm_w = store.upload_bf16("model.visual.merger.norm.weight", stream)?;
+            let merger_norm_b = store.upload_bf16("model.visual.merger.norm.bias", stream)?;
+            let merger_fc1_w =
+                store.upload_bf16("model.visual.merger.linear_fc1.weight", stream)?;
+            let merger_fc1_b = store.upload_bf16("model.visual.merger.linear_fc1.bias", stream)?;
+            let merger_fc2_w =
+                store.upload_bf16("model.visual.merger.linear_fc2.weight", stream)?;
+            let merger_fc2_b = store.upload_bf16("model.visual.merger.linear_fc2.bias", stream)?;
+            resident += merger_norm_w.num_bytes()
+                + merger_norm_b.num_bytes()
+                + merger_fc1_w.num_bytes()
+                + merger_fc1_b.num_bytes()
+                + merger_fc2_w.num_bytes()
+                + merger_fc2_b.num_bytes();
 
             Some(VisionWeights {
                 patch_embed_w,

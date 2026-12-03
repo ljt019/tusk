@@ -2,14 +2,11 @@
 //! configurations, the per-GPU selection tables, per-device tuning overrides
 //! (`tusk tune-gemm`), and the launchers.
 
-use super::ffi::{self, CudaError, CudaStream};
-use super::launch::Kernel;
-use std::ffi::{c_int, c_void};
+use super::launch::{Kernel, launch};
+use super::{Dev, DevMut, Stream, bf16, check_len};
+use anyhow::{Result, bail};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
-
-pub const CUDA_ERROR_INVALID_VALUE: CudaError = 1;
-pub const CUDA_ERROR_NOT_SUPPORTED: CudaError = 801;
 
 /// A tile configuration: CTA BM x BN, warp WM x WN, pipeline stages, stage width in bytes of K.
 #[derive(Clone, Copy)]
@@ -167,144 +164,127 @@ fn choose_config(sm: i32, fp8: bool, m: i32, n: i32, k: i32) -> i32 {
 }
 
 /// The kernel for (fp8, config), looked up and opted in to its dynamic shared memory once.
-fn config_kernel(fp8: bool, config: usize) -> Result<Kernel, CudaError> {
-    static KERNELS: [[OnceLock<Result<Kernel, CudaError>>; NUM_CONFIGS]; 2] =
+fn config_kernel(fp8: bool, config: usize) -> Result<Kernel> {
+    static KERNELS: [[OnceLock<Result<Kernel, String>>; NUM_CONFIGS]; 2] =
         [const { [const { OnceLock::new() }; NUM_CONFIGS] }; 2];
-    *KERNELS[fp8 as usize][config].get_or_init(|| {
-        let k = Kernel::lookup(KERNEL_NAMES[fp8 as usize][config])?;
-        // A driver call costing tens of microseconds: once per variant, not per launch.
-        match k.set_max_dynamic_smem(CONFIGS[config].smem() as usize) {
-            ffi::CUDA_SUCCESS => Ok(k),
-            e => Err(e),
-        }
-    })
+    KERNELS[fp8 as usize][config]
+        .get_or_init(|| {
+            let k =
+                Kernel::lookup(KERNEL_NAMES[fp8 as usize][config]).map_err(|e| e.to_string())?;
+            // A driver call costing tens of microseconds: once per variant, not per launch.
+            k.set_max_dynamic_smem(CONFIGS[config].smem() as usize)
+                .map_err(|e| e.to_string())?;
+            Ok(k)
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)
 }
 
-unsafe fn launch_config(
+/// Launches one configuration. `Ok(false)` if the shape does not fit it.
+fn launch_config(
     fp8: bool,
-    config: i32,
-    x: *const c_void,
-    sx: *const f32,
-    w: *const c_void,
-    sw: *const f32,
-    y: *mut c_void,
-    m: c_int,
-    n: c_int,
-    k: c_int,
-    stream: CudaStream,
-) -> CudaError {
-    if config < 0 || config as usize >= NUM_CONFIGS {
-        return CUDA_ERROR_INVALID_VALUE;
+    config: usize,
+    (x, sx): (Dev<u8>, Dev<f32>),
+    (w, sw): (Dev<u8>, Dev<f32>),
+    y: DevMut<bf16>,
+    (m, n, k): (usize, usize, usize),
+    stream: &Stream,
+) -> Result<bool> {
+    if config >= NUM_CONFIGS {
+        bail!("W8A8 GEMM: no configuration {config}");
     }
-    let cfg = CONFIGS[config as usize];
-    if n % cfg.bn as i32 != 0 || k % cfg.bks as i32 != 0 {
-        return CUDA_ERROR_NOT_SUPPORTED;
+    check_len("W8A8 GEMM x", x.len(), m * k)?;
+    check_len("W8A8 GEMM sx", sx.len(), m)?;
+    check_len("W8A8 GEMM w", w.len(), n * k)?;
+    check_len("W8A8 GEMM sw", sw.len(), n)?;
+    check_len("W8A8 GEMM y", y.len(), m * n)?;
+    let cfg = CONFIGS[config];
+    if n % cfg.bn as usize != 0 || k % cfg.bks as usize != 0 {
+        return Ok(false);
     }
-    let kernel = match config_kernel(fp8, config as usize) {
-        Ok(k) => k,
-        Err(e) => return e,
-    };
+    if m == 0 {
+        return Ok(true);
+    }
+    let kernel = config_kernel(fp8, config)?;
     let grid = ((m as u32).div_ceil(cfg.bm), n as u32 / cfg.bn);
-    let (mut x, mut sx, mut w, mut sw, mut y, mut m, mut n, mut k) = (x, sx, w, sw, y, m, n, k);
-    let args: [*mut c_void; 8] = [
-        &mut x as *mut _ as *mut c_void,
-        &mut sx as *mut _ as *mut c_void,
-        &mut w as *mut _ as *mut c_void,
-        &mut sw as *mut _ as *mut c_void,
-        &mut y as *mut _ as *mut c_void,
-        &mut m as *mut _ as *mut c_void,
-        &mut n as *mut _ as *mut c_void,
-        &mut k as *mut _ as *mut c_void,
-    ];
-    unsafe { kernel.launch(grid, cfg.threads(), cfg.smem() as usize, stream, &args) }
+    launch!(Ok::<Kernel, anyhow::Error>(kernel), grid, cfg.threads(), cfg.smem() as usize, stream;
+        x.addr(), sx.addr(), w.addr(), sw.addr(), y.addr(), m as i32, n as i32, k as i32)?;
+    Ok(true)
 }
 
-/// Runs the fused GEMM with the configuration the selection picks. Returns
-/// cudaErrorNotSupported when cuBLASLt should run the call instead (shape not covered, or INT8
-/// where cuBLASLt measured faster); the caller falls back.
-pub unsafe fn tusk_gemm_w8a8_fused(
-    sm: c_int,
-    fp8: c_int,
-    x_q: *const c_void,
-    sx: *const f32,
-    w_q: *const c_void,
-    sw: *const f32,
-    y_bf16: *mut c_void,
-    m: c_int,
-    n: c_int,
-    k: c_int,
-    stream: CudaStream,
-) -> CudaError {
-    if m <= 0 {
-        return ffi::CUDA_SUCCESS;
+/// Runs the fused GEMM with the configuration the selection picks. `Ok(false)` when cuBLASLt
+/// should run the call instead (shape not covered, or INT8 where cuBLASLt measured faster).
+pub(crate) fn gemm_w8a8_fused(
+    sm: i32,
+    fp8: bool,
+    x: (Dev<u8>, Dev<f32>),
+    w: (Dev<u8>, Dev<f32>),
+    y: DevMut<bf16>,
+    (m, n, k): (usize, usize, usize),
+    stream: &Stream,
+) -> Result<bool> {
+    if m == 0 {
+        return Ok(true);
     }
-    let config = choose_config(sm, fp8 != 0, m, n, k);
-    if config == CUBLAS {
-        return CUDA_ERROR_NOT_SUPPORTED;
+    match choose(sm, fp8, m as i32, n as i32, k as i32) {
+        None => Ok(false),
+        Some(config) => launch_config(fp8, config, x, w, y, (m, n, k), stream),
     }
-    unsafe { launch_config(fp8 != 0, config, x_q, sx, w_q, sw, y_bf16, m, n, k, stream) }
 }
 
-/// Runs one specific configuration (benchmarks and tests). cudaErrorNotSupported if the shape
-/// does not fit it, cudaErrorInvalidValue for an unknown configuration.
-pub unsafe fn tusk_gemm_w8a8_fused_config(
-    fp8: c_int,
-    config: c_int,
-    x_q: *const c_void,
-    sx: *const f32,
-    w_q: *const c_void,
-    sw: *const f32,
-    y_bf16: *mut c_void,
-    m: c_int,
-    n: c_int,
-    k: c_int,
-    stream: CudaStream,
-) -> CudaError {
-    if m <= 0 {
-        return ffi::CUDA_SUCCESS;
-    }
-    unsafe { launch_config(fp8 != 0, config, x_q, sx, w_q, sw, y_bf16, m, n, k, stream) }
+/// `y[m, n] = bf16((x[m, k] . w[n, k]) * sx[m] * sw[n])` with one specific configuration
+/// (benchmarks and tests). `Ok(false)` if the shape does not fit the configuration.
+pub fn gemm_w8a8_config(
+    fp8: bool,
+    config: usize,
+    x: Dev<u8>,
+    sx: Dev<f32>,
+    w: Dev<u8>,
+    sw: Dev<f32>,
+    y: DevMut<bf16>,
+    m: usize,
+    n: usize,
+    k: usize,
+    stream: &Stream,
+) -> Result<bool> {
+    launch_config(fp8, config, (x, sx), (w, sw), y, (m, n, k), stream)
 }
 
-pub unsafe fn tusk_gemm_w8a8_num_configs() -> c_int {
-    NUM_CONFIGS as c_int
+/// Number of fused tile configurations.
+pub fn num_configs() -> usize {
+    NUM_CONFIGS
 }
 
-// Tuning interface: the shapes and buckets the selection table covers, and a setter for one cell
-// (config index, or -1 for cuBLASLt; INT8 only).
-pub unsafe fn tusk_gemm_w8a8_num_shapes() -> c_int {
-    SHAPES.len() as c_int
-}
-pub unsafe fn tusk_gemm_w8a8_num_buckets() -> c_int {
-    BUCKET_M.len() as c_int
-}
-pub unsafe fn tusk_gemm_w8a8_shape(i: c_int, n: *mut c_int, k: *mut c_int) {
-    let (sn, sk) = SHAPES[i as usize];
-    unsafe {
-        *n = sn;
-        *k = sk;
-    }
-}
-pub unsafe fn tusk_gemm_w8a8_bucket_m(b: c_int) -> c_int {
-    BUCKET_M[b as usize]
-}
-pub unsafe fn tusk_gemm_w8a8_set_tuned(
-    fp8: c_int,
-    shape: c_int,
-    bucket: c_int,
-    config: c_int,
-) -> CudaError {
-    if !(0..5).contains(&shape) || !(0..8).contains(&bucket) {
-        return CUDA_ERROR_INVALID_VALUE;
-    }
-    if config < CUBLAS || config >= NUM_CONFIGS as i32 || (fp8 != 0 && config == CUBLAS) {
-        return CUDA_ERROR_INVALID_VALUE;
-    }
-    TUNED[(fp8 != 0) as usize][shape as usize][bucket as usize].store(config, Ordering::Relaxed);
-    ffi::CUDA_SUCCESS
+// Tuning interface: the shapes and M buckets the selection table covers, and a setter for one
+// cell (a configuration, or `None` for cuBLASLt; INT8 only).
+
+/// The (N, K) weight shapes covered by the selection table.
+pub fn shapes() -> &'static [(i32, i32)] {
+    &SHAPES
 }
 
-/// The configuration `tusk_gemm_w8a8_fused` would pick, or -1 when the call goes to cuBLASLt.
-pub unsafe fn tusk_gemm_w8a8_choose(sm: c_int, fp8: c_int, m: c_int, n: c_int, k: c_int) -> c_int {
-    choose_config(sm, fp8 != 0, m, n, k)
+/// The representative M of each bucket (what tuning times).
+pub fn bucket_ms() -> &'static [i32] {
+    &BUCKET_M
+}
+
+/// Overrides one selection cell.
+pub fn set_tuned(fp8: bool, shape: usize, bucket: usize, config: Option<usize>) -> Result<()> {
+    if shape >= SHAPES.len() || bucket >= BUCKET_M.len() {
+        bail!("W8A8 tuning: no cell ({shape}, {bucket})");
+    }
+    let v = match config {
+        None if fp8 => bail!("W8A8 tuning: FP8 always uses the fused kernel"),
+        None => CUBLAS,
+        Some(c) if c < NUM_CONFIGS => c as i32,
+        Some(c) => bail!("W8A8 tuning: no configuration {c}"),
+    };
+    TUNED[fp8 as usize][shape][bucket].store(v, Ordering::Relaxed);
+    Ok(())
+}
+
+/// The configuration the fused GEMM would use, or `None` when the call goes to cuBLASLt.
+pub fn choose(sm: i32, fp8: bool, m: i32, n: i32, k: i32) -> Option<usize> {
+    let c = choose_config(sm, fp8, m, n, k);
+    (c != CUBLAS).then_some(c as usize)
 }
