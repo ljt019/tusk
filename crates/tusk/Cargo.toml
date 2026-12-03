@@ -1,0 +1,33 @@
+[package]
+name = "tusk"
+version = "0.2.0"
+edition = "2024"
+description = "Dedicated Rust + CUDA inference engine for baselabs/elephant-1 decision model"
+license = "MIT"
+build = "build.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+blake3 = "1"
+# CUDA driver, cuBLAS and cuBLASLt bindings. Loaded at run time (dlopen), so the build needs no
+# CUDA libraries; `nvrtc` only enables module loading from embedded images (NVRTC is never called).
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cublas", "cublaslt", "f16", "dynamic-loading", "cuda-12090"] }
+clap = { version = "4", features = ["derive", "env"] }
+bytemuck = "1"
+half = { version = "2", features = ["bytemuck"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+indexmap = { version = "2", features = ["serde"] }
+parking_lot = "0.12"
+rayon = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+thiserror = "2"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }

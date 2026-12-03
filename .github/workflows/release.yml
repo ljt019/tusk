@@ -24,11 +24,12 @@ jobs:
 
       - id: version
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tusk") | .version')
+          # Read directly: running cargo here would make rustup install the pinned kernel toolchain.
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/tusk/Cargo.toml | head -n1)
           tag="v${version}"
           if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null; then
             exists=true
-            echo "::notice::${tag} already released; bump the version in Cargo.toml to cut a new release."
+            echo "::notice::${tag} already released; bump the version in crates/tusk/Cargo.toml to cut a new release."
           else
             exists=false
           fi

@@ -16,16 +16,28 @@
 # ]
 # ///
 """
-Reference PyTorch / transformers oracle generator for `tusk verify --oracle <out.json>`.
+Ground-truth oracle generator for `tusk verify --oracle <out.json>`.
 
-Runs `baselabs/elephant-1` (or any Qwen3.5 decision model) with exact block-bidirectional
-attention (`block_sequence_ids`: block 0 = prefix, block 1 = suffix) and fp32 LM-head slot
-readout, writing ground-truth `expected_slot_logits` and `expected_answers` JSON that
-`tusk verify --oracle` compares against bit-for-bit / within quantization tolerance.
+Runs elephant-1 through qev's text engine (`qev.engine.DecisionEngine`) unquantized, with the
+block-bidirectional full-attention mask the checkpoint declares and was trained with, and an
+fp32 LM-head slot readout. Writes `expected_slot_logits` and `expected_answers` per case.
 
-Usage (needs a CUDA GPU, `uv` and `git`):
-    uv run scripts/ref_oracle.py --model baselabs/elephant-1 --out oracle.json
-    uv run scripts/ref_oracle.py --model baselabs/elephant-1 --quantize fp8 --out oracle_fp8.json
+Two things this deliberately avoids, because both silently produce a *causal* reference:
+- `qev.mm_engine.MMDecisionEngine` (qev's multimodal/production engine) builds its own plain causal
+  mask; the model's serve.patch only taught `DecisionEngine` the block mask. So the oracle is
+  text-only: no qev engine applies the trained mask to image requests.
+- `DecisionEngine` given a Hub ID instead of a local path ignores the checkpoint's attention
+  setting and falls back to causal. The script resolves the model to a local snapshot and
+  aborts unless block-bidirectional attention is active.
+qev's FP8 mode exists only in MMDecisionEngine, so there is no quantized oracle: compare tusk's
+quantized modes against this unquantized truth with a tolerance.
+
+Usage (needs `uv` and `git`):
+    uv run scripts/ref_oracle.py --out oracle.json                 # CUDA GPU (~19 GiB VRAM)
+    CUDA_VISIBLE_DEVICES= uv run scripts/ref_oracle.py --device cpu --out oracle.json
+                                                                   # CPU (~20 GB RAM)
+    uv run scripts/ref_oracle.py --cases corpus.json --out oracle.json
+                                                                   # requests from a file
 
 `qev` is the serving runtime elephant-1 was evaluated with: OneJev at a pinned commit with the
 model's `serve.patch` applied (what the model's `setup.sh` installs). On first run the script
@@ -206,40 +218,73 @@ def ensure_qev(model: str) -> Path:
     return src
 
 
+def use_reference_kernels() -> None:
+    """Swap transformers' hub-kernel wrappers for their pure-PyTorch reference implementations.
+
+    transformers 5.19 wraps these Qwen3.5 functions so they dispatch to CUDA-only kernels
+    (causal-conv1d, flash-linear-attention) when installed, even for CPU tensors; the reference
+    implementation is kept on `__wrapped__`. Must run before qev imports the model code."""
+    import transformers.models.qwen3_5.modeling_qwen3_5 as m
+
+    for name in ("causal_conv1d_fn", "causal_conv1d_update",
+                 "torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule"):
+        fn = getattr(m, name, None)
+        if fn is not None and hasattr(fn, "__wrapped__"):
+            setattr(m, name, fn.__wrapped__)
+
+
+def local_model_dir(model: str) -> str:
+    """A local directory for `model`: qev only honours the checkpoint's attention setting for local paths."""
+    if Path(model).is_dir():
+        return str(Path(model).resolve())
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(model)
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="baselabs/elephant-1")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", default="baselabs/elephant-1", help="Hub ID or local checkpoint directory")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--quantize", default="none", choices=["none", "fp8"])
-    ap.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
-    ap.add_argument("--no-vision", action="store_true")
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
+    ap.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float32"])
+    ap.add_argument("--cases", help="JSON list of {name, request, debias} (e.g. an existing oracle) to "
+                                    "use instead of the built-in text cases")
+    ap.add_argument("--threads", type=int, default=0, help="CPU threads (default: all physical cores)")
     args = ap.parse_args()
 
-    sys.path.insert(0, str(ensure_qev(args.model)))
-    from qev.mm_engine import MMDecisionEngine
+    if args.device == "cpu":
+        torch.set_num_threads(args.threads or max(1, (os.cpu_count() or 2) // 2))
+    elif not torch.cuda.is_available():
+        sys.exit("--device cuda requested but no CUDA device is visible; use --device cpu")
+
+    model_dir = local_model_dir(args.model)
+    sys.path.insert(0, str(ensure_qev(model_dir)))
+    use_reference_kernels()
+    from qev.engine import DecisionEngine
     from qev.schema import SystemOneRequest
 
-    engine = MMDecisionEngine(
-        model_path=args.model,
-        device=args.device,
-        dtype=args.dtype,
-        head_dtype="float32",
-        # qev treats any truthy value as a quantization kind and rejects "none".
-        quantize=None if args.quantize == "none" else args.quantize,
-    )
+    engine = DecisionEngine(model_dir, device=args.device, dtype=args.dtype, head_dtype="float32")
+    attention = engine.readout.config.attention
+    if not engine.readout.config.noncausal:
+        sys.exit(f"qev loaded {model_dir} with attention={attention!r}, not block-bidirectional "
+                 "('noncausal'); refusing to write a causal oracle")
+
+    if args.cases:
+        cases = [{"name": c["name"], "request": c["request"], "debias": c.get("debias", 1)}
+                 for c in json.loads(Path(args.cases).read_text())]
+    else:
+        cases = default_cases(include_vision=False)
+    media_cases = [c["name"] for c in cases if c["request"].get("media")]
+    if media_cases:
+        sys.exit(f"cases with media are not supported (no qev engine applies the block mask to images): "
+                 f"{media_cases}")
 
     out_cases = []
-    for c in default_cases(include_vision=not args.no_vision):
+    for c in cases:
         req = SystemOneRequest.model_validate(c["request"])
         resp, meta = engine.decide(req, debias=c["debias"], debug=True)
-        attn_mode = meta.get("attention")
-        if attn_mode != "block_bidirectional":
-            print(
-                f"WARNING: qev reported attention={attn_mode!r} (not 'block_bidirectional')! "
-                "Verify your qev/mm_engine.py passes block_sequence_ids."
-            )
-        # Flatten slot logits in rendered branch order
+        # Slot logits in tusk verify's order: questions in request order, then each question's branches.
         slot_logits: list[list[float]] = []
         diag = meta.get("diagnostics", {})
         for qid in c["request"]["questions"]:
@@ -254,15 +299,17 @@ def main() -> None:
                 "expected_slot_logits": slot_logits,
                 "expected_answers": resp.model_dump()["answers"],
                 "meta": {
-                    "attention": meta.get("attention"),
+                    "engine": "qev.engine.DecisionEngine",
+                    "attention": attention,
+                    "dtype": args.dtype,
+                    "device": args.device,
                     "prompt_sha256": meta.get("prompt_sha256"),
-                    "quantize": args.quantize,
                 },
             }
         )
-        print(f"Generated oracle case: {c['name']} ({len(slot_logits)} branch(es))")
+        print(f"Generated oracle case: {c['name']} ({len(slot_logits)} branch(es))", flush=True)
 
-    Path(args.out).write_text(json.dumps(out_cases, indent=2))
+    Path(args.out).write_text(json.dumps(out_cases, indent=1))
     print(f"Wrote {len(out_cases)} oracle cases to {args.out}")
 
 

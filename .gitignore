@@ -10,3 +10,5 @@ __pycache__/
 .venv/
 runs/
 parity_*.json
+.env
+/crates/tusk-kernels/target

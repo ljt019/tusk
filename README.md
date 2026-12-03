@@ -4,13 +4,25 @@ Inference engine built for a single model: **`baselabs/elephant-1`**.
 
 ## Supported hardware
 
-| GPU | Quantization | Resident VRAM |
+| GPU | Quantization | Weight VRAM |
 |---|---|---|
 | RTX 3060 (12 GB) | INT8 | 7.31 GiB |
-| RTX 6000 Ada (48 GB) | FP8 | ~9.21 GiB |
-| RTX PRO 6000 Blackwell (96 GB) | FP8 | TBD |
+| RTX 6000 Ada (48 GB) | INT8 or FP8 | 9.21 GiB |
+| RTX PRO 6000 Blackwell (96 GB) | INT8 or FP8 | 9.21 GiB |
 
 No other platforms are supported yet. Strix Halo support is planned.
+
+### VRAM budgeting
+
+Tusk pre-allocates a fixed VRAM budget at startup via `--gpu-memory-utilization` / `TUSK_GPU_MEMORY_UTILIZATION` (default `0.90` of total GPU VRAM). Weights and scratch buffers come out of that budget first, and the entire remainder becomes the prefix cache. Lower it to co-locate multiple models on one GPU (e.g. `0.45` each), or on tighter deployments pair it with `--max-branch-tokens` (e.g. `--gpu-memory-utilization 0.70 --max-branch-tokens 1728`, or `--no-vision`).
+
+### GEMM tuning
+
+`tusk tune-gemm` times every INT8/FP8 GEMM variant on your GPU (about 30 s) and caches the fastest
+choice per shape in `~/.cache/tusk/` (or `$XDG_CACHE_HOME/tusk/`), keyed by GPU model and driver.
+All variants give bit-identical results, so tuning only changes speed. The other commands use the
+cached table when one matches and the built-in table otherwise. Re-run it after a driver or tusk
+upgrade.
 
 ## Quick start
 
@@ -26,29 +38,41 @@ The default build is a fatbin for `sm_86`, `sm_89`, and `sm_120`. For a faster s
 TUSK_CUDA_ARCHS=86 cargo build --release
 ```
 
-### Image inputs
+The GPU kernels live in `crates/tusk-kernels` and are compiled to PTX by [cuda-oxide](https://github.com/NVIDIA/cuda-rust); `crates/tusk/build.rs` runs `cargo oxide build`, turns the PTX into a cubin per arch with `ptxas`, and embeds the fatbin. The kernels need Rust 1.99.1 with `rustc-dev` and `llvm-tools` (pinned in `crates/tusk-kernels/rust-toolchain.toml`; the server crate itself builds on any recent stable) and `cargo-oxide`; `nix develop` provides all of it.
 
-Images can be sent as base64 (`data`) or a `data:` URI. Limits:
+### Image and video inputs
+
+Media goes in the request's `media` list and is referenced from the state as `<image:N>` / `<video:N>`, each item once, in order:
+
+```json
+{"type": "image", "data": "data:image/png;base64,..."}
+{"type": "video", "frames": ["data:image/jpeg;base64,...", {"url": "https://..."}], "fps": 2.0}
+```
+
+A video is a list of pre-extracted frames, 2 to 768 of them, all the same size. Each frame is a `data:` URI, a URL or a path, or an object with `data`, `url` or `path`. `fps` sets the timestamps the model sees and defaults to 1.0.
+
+Limits, which apply to every image and every video frame:
 
 - **Size:** at most 32 MiB per image (`--max-image-bytes` / `TUSK_MAX_IMAGE_BYTES`).
 - **Dimensions:** at most 8192 pixels on each side.
 
-Remote `http(s)` image URLs are **off by default**. Enable them with `--allow-remote-media` (or `TUSK_ALLOW_REMOTE_MEDIA=true`). Even then, tusk only connects to public addresses. It refuses loopback, private-network, link-local and cloud-metadata addresses, checks every redirect the same way, and ignores proxy settings.
+Remote `http(s)` URLs are **off by default**. Enable them with `--allow-remote-media` (or `TUSK_ALLOW_REMOTE_MEDIA=true`). Even then, tusk only connects to public addresses. It refuses loopback, private-network, link-local and cloud-metadata addresses, checks every redirect the same way, and ignores proxy settings.
 
 ## Testing and verification
 
 ```bash
-cargo test                      # 16 unit + CUDA GPU kernel tests
+cargo test                      # unit + CUDA GPU kernel tests
 ./target/release/tusk verify    # end-to-end cache/batch/slot/vision verification
 ./target/release/tusk bench     # cold prefill, warm cache scaling, multimodal bench
 ```
 
-To check parity against the PyTorch reference:
+To check parity against the reference implementation:
 
 ```bash
-uv run scripts/ref_oracle.py --model baselabs/elephant-1 --quantize fp8 --out oracle_fp8.json
+uv run scripts/ref_oracle.py --out oracle.json                                   # CUDA, ~19 GiB VRAM
+CUDA_VISIBLE_DEVICES= uv run scripts/ref_oracle.py --device cpu --out oracle.json  # or CPU, ~20 GB RAM
 
-tusk verify --oracle oracle_fp8.json
+tusk verify --oracle oracle.json
 ```
 
 ## Docker deployment
@@ -66,11 +90,12 @@ services:
       - "8000:8000"
     volumes:
       - /path/to/hf-cache:/root/.cache/huggingface:ro
+      - /path/to/tusk-cache:/root/.cache/tusk  # GEMM tuning table from `tusk tune-gemm`
     environment:
       - TUSK_MODEL=baselabs/elephant-1
-      - TUSK_QUANT=auto   
-      - TUSK_PREFIX_CACHE_MB=8192
-      # - TUSK_ALLOW_REMOTE_MEDIA=true  # accept http(s) image URLs (see "Image inputs")
+      - TUSK_QUANT=int8
+      - TUSK_GPU_MEMORY_UTILIZATION=0.90
+      # - TUSK_ALLOW_REMOTE_MEDIA=true  # accept http(s) image URLs (see "Image and video inputs")
       - RUST_LOG=info
     deploy:
       resources:
@@ -79,4 +104,10 @@ services:
             - driver: nvidia
               device_ids: ["<your-gpu-uuid>"]
               capabilities: [gpu]
+```
+
+Tune the GEMMs once into the mounted cache before (or after) starting the service:
+
+```bash
+docker compose run --rm elephant-tusk tune-gemm
 ```
