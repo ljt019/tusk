@@ -34,6 +34,16 @@ The default build is a fatbin for `sm_86`, `sm_89`, and `sm_120`. For a faster s
 TUSK_CUDA_ARCHS=86 cargo build --release
 ```
 
+The GPU kernels are written in Rust too. They live in `crates/tusk-kernels` and are compiled to PTX by [cuda-oxide](https://github.com/NVIDIA/cuda-rust); `crates/tusk/build.rs` runs `cargo oxide build`, turns the PTX into a cubin per arch with `ptxas`, and embeds the fatbin. The kernels need Rust 1.99.1 with `rustc-dev` and `llvm-tools` (pinned in `rust-toolchain.toml`) and `cargo-oxide`; `nix develop` provides all of it. Without Nix:
+
+```bash
+cargo install --locked --git https://github.com/NVIDIA/cuda-rust.git \
+  --rev 32b93c104dc6e6445a9884f8e16f4862f2da951f cargo-oxide
+export RUSTC_BOOTSTRAP=1 CUDA_HOME=/usr/local/cuda   # toolkit with ptxas, fatbinary, libdevice
+```
+
+The first build also compiles cuda-oxide's codegen backend (a few minutes, cached in `~/.cargo/cuda-oxide`).
+
 ### Image and video inputs
 
 Media goes in the request's `media` list and is referenced from the state as `<image:N>` / `<video:N>`, each item once, in order:

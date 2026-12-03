@@ -11,3 +11,4 @@ __pycache__/
 runs/
 parity_*.json
 .env
+/crates/tusk-kernels/target

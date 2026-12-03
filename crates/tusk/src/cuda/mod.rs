@@ -1,5 +1,15 @@
 #![allow(dead_code)]
+#![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
+mod attention;
+mod cublaslt;
 pub mod ffi;
+mod gdn;
+mod gemm_w8a8;
+pub mod launch;
+mod mlp;
+mod norm;
+mod quant;
+mod rope;
 
 use anyhow::{Result, bail};
 use std::ffi::{CStr, c_void};

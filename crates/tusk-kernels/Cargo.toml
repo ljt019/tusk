@@ -1,0 +1,23 @@
+[package]
+name = "tusk-kernels"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "tusk's GPU kernels, written in Rust and compiled to PTX by cuda-oxide"
+
+# Built on its own by tusk's build.rs (`cargo oxide build`), never as part of tusk's workspace:
+# it needs the pinned toolchain and codegen backend that cuda-oxide provides.
+[workspace]
+
+[dependencies]
+cuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "32b93c104dc6e6445a9884f8e16f4862f2da951f" }
+# Only for `libm::erff`, which cuda-oxide lowers to libdevice `__nv_erff`.
+libm = "=0.2.16"
+
+[profile.release]
+debug = false
+
+[features]
+# FP8 conversions and tensor-core MMAs (sm_89+); build.rs enables it for the sm_89 PTX.
+fp8 = []

@@ -1263,13 +1263,17 @@ mod gpu_tests {
 
     #[test]
     fn test_gpu_attn_block_bidirectional_splitkv_exact() {
+        // 4:1 GQA takes the tensor-core kernels; 2:1 takes the generic fallbacks.
+        attn_splitkv_vs_reference(8, 2);
+        attn_splitkv_vs_reference(6, 3);
+    }
+
+    fn attn_splitkv_vs_reference(qh: usize, kvh: usize) {
         let _ = init_device(0).unwrap();
         let stream = CudaStream::new().unwrap();
 
         let p_len = 19usize;
         let s_len = 11usize;
-        let qh = 8usize;
-        let kvh = 2usize;
         let hd = 256usize;
         let group = qh / kvh;
         let scale = 1.0_f64 / (hd as f64).sqrt();
@@ -1389,7 +1393,7 @@ mod gpu_tests {
             }
             assert!(
                 max_p_err < 1.5e-2,
-                "attn prefill error (is_causal={is_causal}): {max_p_err}"
+                "attn prefill error (qh={qh}, kvh={kvh}, is_causal={is_causal}): {max_p_err}"
             );
 
             // Verify suffix output (attending to ALL prefix + (bidirectional or causal) suffix)
@@ -1445,7 +1449,7 @@ mod gpu_tests {
             }
             assert!(
                 max_s_err < 1.5e-2,
-                "attn suffix splitkv error (is_causal={is_causal}): {max_s_err}"
+                "attn suffix splitkv error (qh={qh}, kvh={kvh}, is_causal={is_causal}): {max_s_err}"
             );
         }
     }
