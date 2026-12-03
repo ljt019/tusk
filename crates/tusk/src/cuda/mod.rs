@@ -125,19 +125,17 @@ pub fn new_stream() -> Result<Stream> {
 pub trait Pod: DeviceRepr + ValidAsZeroBits + bytemuck::Pod + Default + 'static {}
 impl<T: DeviceRepr + ValidAsZeroBits + bytemuck::Pod + Default + 'static> Pod for T {}
 
-/// Allocates `len` elements on `stream` with unspecified contents, from the device's
-/// stream-ordered pool: allocation and the free on drop are ordered with the stream's work, so a
-/// buffer can be dropped while kernels using it are still queued. [`mem_info`] trims the pool
-/// first, so free-memory queries still count only what tusk holds.
+/// Allocates `len` zeroed elements on `stream`, from the device's stream-ordered pool: allocation
+/// and the free on drop are ordered with the stream's work, so a buffer can be dropped while
+/// kernels using it are still queued. [`mem_info`] trims the pool first, so free-memory queries
+/// still count only what tusk holds.
 pub fn alloc<T: Pod>(stream: &Stream, len: usize) -> Result<CudaSlice<T>> {
     context()?;
-    // SAFETY: every bit pattern is a valid `T` (`Pod`), so unspecified contents are fine.
-    Ok(unsafe { stream.alloc::<T>(len) }?)
+    Ok(stream.alloc_zeros::<T>(len)?)
 }
 
 pub fn alloc_zeros<T: Pod>(stream: &Stream, len: usize) -> Result<CudaSlice<T>> {
-    context()?;
-    Ok(stream.alloc_zeros::<T>(len)?)
+    alloc(stream, len)
 }
 
 /// A device copy of `data`, complete when this returns.
@@ -148,57 +146,6 @@ pub fn upload<T: Pod>(stream: &Stream, data: &[T]) -> Result<CudaSlice<T>> {
         stream.synchronize()?;
     }
     Ok(buf)
-}
-
-/// A device copy of raw bytes reinterpreted as `T` (e.g. a bf16 tensor straight from a
-/// safetensors mmap), complete when this returns.
-pub fn upload_bytes<T: Pod>(stream: &Stream, bytes: &[u8]) -> Result<CudaSlice<T>> {
-    let size = std::mem::size_of::<T>();
-    if !bytes.len().is_multiple_of(size) {
-        bail!(
-            "{} bytes is not a whole number of {size}-byte elements",
-            bytes.len()
-        );
-    }
-    let mut buf = alloc::<T>(stream, bytes.len() / size)?;
-    write_bytes(stream, bytes, buf.as_view_mut(), 0)?;
-    stream.synchronize()?;
-    Ok(buf)
-}
-
-/// Copies raw bytes into `dst` starting `byte_off` bytes in (stream-ordered).
-pub fn write_bytes<T: Pod>(
-    stream: &Stream,
-    bytes: &[u8],
-    mut dst: CudaViewMut<'_, T>,
-    byte_off: usize,
-) -> Result<()> {
-    let size = std::mem::size_of::<T>();
-    if !byte_off.is_multiple_of(size) || !bytes.len().is_multiple_of(size) {
-        bail!(
-            "host-to-device copy of {} bytes at {byte_off} is not a multiple of {size}",
-            bytes.len()
-        );
-    }
-    let elem_off = byte_off / size;
-    let elems_len = bytes.len() / size;
-    if elem_off + elems_len > dst.len() {
-        bail!(
-            "host-to-device copy of {} bytes at {byte_off} overruns the buffer",
-            bytes.len()
-        );
-    }
-    if !bytes.is_empty() {
-        let mut target = dst.slice_mut(elem_off..elem_off + elems_len);
-        match bytemuck::try_cast_slice::<u8, T>(bytes) {
-            Ok(elems) => stream.memcpy_htod(elems, &mut target)?,
-            Err(_) => {
-                let owned: Vec<T> = bytemuck::pod_collect_to_vec(bytes);
-                stream.memcpy_htod(&owned, &mut target)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Copies `data` into the start of `dst` (stream-ordered).
@@ -273,14 +220,29 @@ pub fn grow<T: Pod>(stream: &Stream, buf: &mut CudaSlice<T>, len: usize) -> Resu
     Ok(())
 }
 
+/// A raw device pointer passed to PTX kernel `.param .u64 .ptr` arguments (distinct from `i64`
+/// scalar parameters so pointer and integer arguments cannot be swapped at compile time).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DevPtr(pub(crate) u64);
+
+impl DevPtr {
+    pub(crate) const NULL: Self = Self(0);
+}
+
 /// Raw device address of any view or slice (zero-overhead because event tracking is disabled).
 pub(crate) fn dev_addr<T>(v: &impl DevicePtr<T>) -> u64 {
     v.device_ptr(v.stream()).0
 }
 
-/// `Some(view)` as a device address, `None` as null (kernels treat null as "absent").
-pub(crate) fn opt_addr<T>(v: &Option<impl DevicePtr<T>>) -> u64 {
-    v.as_ref().map_or(0, dev_addr)
+/// Device pointer of any view or slice, for typed kernel launches.
+pub(crate) fn dev_ptr<T>(v: &impl DevicePtr<T>) -> DevPtr {
+    DevPtr(dev_addr(v))
+}
+
+/// `Some(view)` as a device pointer, `None` as null (kernels treat null as "absent").
+pub(crate) fn opt_ptr<T>(v: &Option<impl DevicePtr<T>>) -> DevPtr {
+    v.as_ref().map_or(DevPtr::NULL, dev_ptr)
 }
 
 /// Fails unless a view holds at least `need` elements.
@@ -325,8 +287,8 @@ impl<'a> RowIndices<'a> {
         self.row_limit
     }
 
-    pub(crate) fn addr(&self) -> u64 {
-        dev_addr(&self.view)
+    pub(crate) fn ptr(&self) -> DevPtr {
+        dev_ptr(&self.view)
     }
 }
 
@@ -399,8 +361,8 @@ impl<'a> SeqLens<'a> {
         self.max_seq_len
     }
 
-    pub(crate) fn addr(&self) -> u64 {
-        dev_addr(&self.view)
+    pub(crate) fn ptr(&self) -> DevPtr {
+        dev_ptr(&self.view)
     }
 }
 
@@ -489,8 +451,8 @@ impl<'a> TokToBranch<'a> {
         self.num_branches
     }
 
-    pub(crate) fn addr(&self) -> u64 {
-        dev_addr(&self.view)
+    pub(crate) fn ptr(&self) -> DevPtr {
+        dev_ptr(&self.view)
     }
 }
 
@@ -523,8 +485,8 @@ impl<'a> PrefixLens<'a> {
         self.host.len()
     }
 
-    pub(crate) fn addr(&self) -> u64 {
-        dev_addr(&self.view)
+    pub(crate) fn ptr(&self) -> DevPtr {
+        dev_ptr(&self.view)
     }
 }
 
@@ -663,8 +625,8 @@ impl<T> PtrTable<'_, '_, T> {
         self.min_elems
     }
 
-    pub(crate) fn addr(&self) -> u64 {
-        dev_addr(&self.view)
+    pub(crate) fn ptr(&self) -> DevPtr {
+        dev_ptr(&self.view)
     }
 }
 

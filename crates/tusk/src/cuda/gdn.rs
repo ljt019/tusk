@@ -1,9 +1,9 @@
 //! Host launchers for crates/tusk-kernels/src/gdn.rs (Gated DeltaNet linear attention).
 
-use super::launch::{kernel, launch};
+use super::launch::kernels;
 use super::{
-    CudaView, CudaViewMut, PtrTable, SeqLens, Stream, TokToBranch, bf16, check_len, dev_addr,
-    opt_addr,
+    CudaView, CudaViewMut, DevPtr, PtrTable, SeqLens, Stream, TokToBranch, bf16, check_len,
+    dev_ptr, opt_ptr,
 };
 use anyhow::{Result, bail};
 
@@ -30,9 +30,20 @@ pub fn gdn_ab_proj(
     check_len("gdn_ab_proj wb", wb.len(), v * h)?;
     check_len("gdn_ab_proj out_a", out_a.len(), t * v)?;
     check_len("gdn_ab_proj out_b", out_b.len(), t * v)?;
-    launch!(kernel!("gdn_ab_proj_bf16_kernel"), (t as u32, v as u32), 128u32, 0, stream;
-        dev_addr(&x), dev_addr(&wa), dev_addr(&wb), dev_addr(&out_a), dev_addr(&out_b),
-        t as i32, v as i32, h as i32)
+    kernels::gdn_ab_proj_bf16_kernel(
+        (t as u32, v as u32),
+        128u32,
+        0,
+        stream,
+        dev_ptr(&x),
+        dev_ptr(&wa),
+        dev_ptr(&wb),
+        dev_ptr(&out_a),
+        dev_ptr(&out_b),
+        t as i32,
+        v as i32,
+        h as i32,
+    )
 }
 
 /// Outputs of the causal depthwise conv1d: q/k `[T, key_dim]`, v/z `[T, value_dim]`.
@@ -80,9 +91,22 @@ pub fn gdn_conv1d_prefix(
     out.check(t, key_dim, value_dim)?;
     // Tokens on grid.x (2^31-1 limit), channel tiles on grid.y.
     let threads = 256u32;
-    launch!(kernel!("gdn_conv1d_prefix_kernel"), (t as u32, (total_stride as u32).div_ceil(threads)), threads, 0, stream;
-        dev_addr(&qkvz), dev_addr(&conv_w), opt_addr(&conv_state_out), dev_addr(&out.q),
-        dev_addr(&out.k), dev_addr(&out.v), dev_addr(&out.z), t as i32, key_dim as i32, value_dim as i32)
+    kernels::gdn_conv1d_prefix_kernel(
+        (t as u32, (total_stride as u32).div_ceil(threads)),
+        threads,
+        0,
+        stream,
+        dev_ptr(&qkvz),
+        dev_ptr(&conv_w),
+        opt_ptr(&conv_state_out),
+        dev_ptr(&out.q),
+        dev_ptr(&out.k),
+        dev_ptr(&out.v),
+        dev_ptr(&out.z),
+        t as i32,
+        key_dim as i32,
+        value_dim as i32,
+    )
 }
 
 /// The conv1d for ragged suffix branches, each continuing its prefix's conv state.
@@ -120,10 +144,24 @@ pub fn gdn_conv1d_suffix_ragged(
     )?;
     out.check(total_t, key_dim, value_dim)?;
     let threads = 256u32;
-    launch!(kernel!("gdn_conv1d_suffix_ragged_kernel"), (total_t as u32, (total_stride as u32).div_ceil(threads)), threads, 0, stream;
-        dev_addr(&qkvz), dev_addr(&conv_w), cu_seqlens.addr(), token_to_branch.addr(),
-        prefix_conv_ptrs.addr(), dev_addr(&out.q), dev_addr(&out.k), dev_addr(&out.v),
-        dev_addr(&out.z), total_t as i32, key_dim as i32, value_dim as i32)
+    kernels::gdn_conv1d_suffix_ragged_kernel(
+        (total_t as u32, (total_stride as u32).div_ceil(threads)),
+        threads,
+        0,
+        stream,
+        dev_ptr(&qkvz),
+        dev_ptr(&conv_w),
+        cu_seqlens.ptr(),
+        token_to_branch.ptr(),
+        prefix_conv_ptrs.ptr(),
+        dev_ptr(&out.q),
+        dev_ptr(&out.k),
+        dev_ptr(&out.v),
+        dev_ptr(&out.z),
+        total_t as i32,
+        key_dim as i32,
+        value_dim as i32,
+    )
 }
 
 /// Inputs of [`gdn_recurrence`] (token-major, branches packed back to back).
@@ -196,11 +234,26 @@ pub fn gdn_recurrence(
             num_branches * state_elems,
         )?;
     }
-    let init_addr = init_state_ptrs.as_ref().map_or(0, PtrTable::addr);
+    let init_ptr = init_state_ptrs.as_ref().map_or(DevPtr::NULL, PtrTable::ptr);
     let i = &input;
-    launch!(kernel!("gdn_recurrence_kernel"), ((num_branches * num_v_heads) as u32, GDN_K_DIM / GDN_V_TILE), GDN_K_DIM, 0, stream;
-        dev_addr(&i.q), dev_addr(&i.k), dev_addr(&i.v), dev_addr(&i.a_proj), dev_addr(&i.b_proj),
-        dev_addr(&i.a_log), dev_addr(&i.dt_bias), cu_seqlens.addr(), init_addr,
-        opt_addr(&final_state_out), dev_addr(&out), num_branches as i32, num_k_heads as i32,
-        num_v_heads as i32)
+    kernels::gdn_recurrence_kernel(
+        ((num_branches * num_v_heads) as u32, GDN_K_DIM / GDN_V_TILE),
+        GDN_K_DIM,
+        0,
+        stream,
+        dev_ptr(&i.q),
+        dev_ptr(&i.k),
+        dev_ptr(&i.v),
+        dev_ptr(&i.a_proj),
+        dev_ptr(&i.b_proj),
+        dev_ptr(&i.a_log),
+        dev_ptr(&i.dt_bias),
+        cu_seqlens.ptr(),
+        init_ptr,
+        opt_ptr(&final_state_out),
+        dev_ptr(&out),
+        num_branches as i32,
+        num_k_heads as i32,
+        num_v_heads as i32,
+    )
 }

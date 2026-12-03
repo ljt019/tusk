@@ -19,11 +19,9 @@ bytemuck = "1"
 half = { version = "2", features = ["bytemuck"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 indexmap = { version = "2", features = ["serde"] }
-memmap2 = "0.9"
 parking_lot = "0.12"
 rayon = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
-safetensors = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"

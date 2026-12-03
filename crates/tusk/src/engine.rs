@@ -512,7 +512,7 @@ impl ElephantEngine {
             sm_code: gpu.sm_code(),
             quant_mode: weights.quant_mode.name(),
             fp8_outer_vec: cublas.fp8_outer_vec_supported,
-            cpu_embed: matches!(weights.embed_tokens, EmbedStorage::CpuMmap { .. }),
+            cpu_embed: matches!(weights.embed_tokens, EmbedStorage::Cpu { .. }),
             multimodal: weights.vision.is_some(),
             attention: match cfg.full_attention_mode {
                 FullAttentionMode::BlockBidirectional => "block_bidirectional",
@@ -884,7 +884,7 @@ impl ElephantEngine {
                 )
                 .context("embed_gather_bf16")?;
             }
-            EmbedStorage::CpuMmap {
+            EmbedStorage::Cpu {
                 table,
                 vocab_size,
                 hidden_size,
@@ -898,15 +898,16 @@ impl ElephantEngine {
                 // The previous gather's copy out of this staging buffer must have finished.
                 self.stream.synchronize()?;
                 let dst = &mut pinned.as_mut_slice()?[..total_elems];
-                let rows = table.bf16();
                 let vmax = *vocab_size;
                 for (i, &tid) in token_ids.iter().enumerate() {
                     let tid = tid as usize;
                     if tid >= vmax {
                         bail!("token id {tid} out of vocab range {vmax}");
                     }
-                    dst[i * row_elems..(i + 1) * row_elems]
-                        .copy_from_slice(&rows[tid * row_elems..(tid + 1) * row_elems]);
+                    table.read_bf16_at(
+                        tid * row_elems,
+                        &mut dst[i * row_elems..(i + 1) * row_elems],
+                    )?;
                 }
                 let src = &pinned.as_slice()?[..total_elems];
                 cuda::write(&self.stream, src, sc.hidden.as_view_mut())?;
@@ -1950,7 +1951,7 @@ impl ElephantEngine {
                 if let Some(hs) = branch_hidden_f32 {
                     self.weights
                         .cpu_lm_head
-                        .compute_allowed_mass(&hs[bi], logits)
+                        .compute_allowed_mass(&hs[bi], logits)?
                 } else {
                     f64::NAN
                 }

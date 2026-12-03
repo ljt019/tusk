@@ -1,7 +1,7 @@
 //! Host launchers for crates/tusk-kernels/src/norm.rs.
 
-use super::launch::{kernel, launch};
-use super::{CudaView, CudaViewMut, Stream, bf16, check_len, dev_addr, opt_addr};
+use super::launch::kernels;
+use super::{CudaView, CudaViewMut, DevPtr, Stream, bf16, check_len, dev_ptr, opt_ptr};
 use crate::weights::QuantMode;
 use anyhow::{Result, bail};
 
@@ -18,16 +18,16 @@ fn quant_parts(
     quant: &Option<QuantOut<'_>>,
     m_pad: usize,
     width: usize,
-) -> Result<(i32, u64, u64)> {
+) -> Result<(i32, DevPtr, DevPtr)> {
     match quant {
-        None => Ok((QuantMode::Bf16.kernel_code(), 0, 0)),
+        None => Ok((QuantMode::Bf16.kernel_code(), DevPtr::NULL, DevPtr::NULL)),
         Some(qo) => {
             if qo.mode == QuantMode::Bf16 {
                 bail!("{what}: a quantized output needs an FP8 or INT8 mode");
             }
             check_len(what, qo.q.len(), m_pad * width)?;
             check_len(what, qo.scales.len(), m_pad)?;
-            Ok((qo.mode.kernel_code(), dev_addr(&qo.q), dev_addr(&qo.scales)))
+            Ok((qo.mode.kernel_code(), dev_ptr(&qo.q), dev_ptr(&qo.scales)))
         }
     }
 }
@@ -62,9 +62,23 @@ pub fn rmsnorm_zc_fused(
         bail!("rmsnorm: no output");
     }
     let (mode, q, sc) = quant_parts("rmsnorm quantized output", &quant, m_pad, h)?;
-    launch!(kernel!("rmsnorm_zc_fused_kernel"), m_pad as u32, 256u32, 0, stream;
-        dev_addr(&residual), opt_addr(&delta), dev_addr(&weight), opt_addr(&out), q, sc,
-        m as i32, m_pad as i32, h as i32, eps, mode)
+    kernels::rmsnorm_zc_fused_kernel(
+        m_pad as u32,
+        256u32,
+        0,
+        stream,
+        dev_ptr(&residual),
+        opt_ptr(&delta),
+        dev_ptr(&weight),
+        opt_ptr(&out),
+        q,
+        sc,
+        m as i32,
+        m_pad as i32,
+        h as i32,
+        eps,
+        mode,
+    )
 }
 
 /// Gated RMSNorm (`w * norm(x) * silu(z)`, per value head) with an optional fused quantization.
@@ -98,9 +112,24 @@ pub fn rmsnorm_gated_quant(
         bail!("gated rmsnorm: needs a bf16 output");
     }
     let (mode, q, sc) = quant_parts("gated rmsnorm quantized output", &quant, m_pad, h)?;
-    launch!(kernel!("rmsnorm_gated_quant_kernel"), m_pad as u32, 256u32, 0, stream;
-        dev_addr(&x), dev_addr(&z), dev_addr(&weight), opt_addr(&out), q, sc, m as i32, m_pad as i32,
-        num_v_heads as i32, head_v_dim as i32, eps, mode)
+    kernels::rmsnorm_gated_quant_kernel(
+        m_pad as u32,
+        256u32,
+        0,
+        stream,
+        dev_ptr(&x),
+        dev_ptr(&z),
+        dev_ptr(&weight),
+        opt_ptr(&out),
+        q,
+        sc,
+        m as i32,
+        m_pad as i32,
+        num_v_heads as i32,
+        head_v_dim as i32,
+        eps,
+        mode,
+    )
 }
 
 /// LayerNorm with weight and bias over rows of `h`.
@@ -121,9 +150,19 @@ pub fn layernorm(
     check_len("layernorm weight", weight.len(), h)?;
     check_len("layernorm bias", bias.len(), h)?;
     check_len("layernorm out", out.len(), m * h)?;
-    launch!(kernel!("layernorm_bf16_kernel"), m as u32, 256u32, 0, stream;
-        dev_addr(&x), dev_addr(&weight), dev_addr(&bias), dev_addr(&out),
-        m as i32, h as i32, eps)
+    kernels::layernorm_bf16_kernel(
+        m as u32,
+        256u32,
+        0,
+        stream,
+        dev_ptr(&x),
+        dev_ptr(&weight),
+        dev_ptr(&bias),
+        dev_ptr(&out),
+        m as i32,
+        h as i32,
+        eps,
+    )
 }
 
 /// `dst[i] += src[i]` for the first `n` elements.
@@ -139,8 +178,15 @@ pub fn add_inplace(
     check_len("add_inplace dst", dst.len(), n)?;
     check_len("add_inplace src", src.len(), n)?;
     let blocks = n.div_ceil(256) as u32;
-    launch!(kernel!("add_inplace_bf16_kernel"), blocks, 256u32, 0, stream;
-        dev_addr(&dst), dev_addr(&src), n as i64)
+    kernels::add_inplace_bf16_kernel(
+        blocks,
+        256u32,
+        0,
+        stream,
+        dev_ptr(&dst),
+        dev_ptr(&src),
+        n as i64,
+    )
 }
 
 /// `x[m, n] += bias[n]`.
@@ -158,10 +204,26 @@ pub fn add_bias(
     check_len("add_bias bias", bias.len(), n)?;
     if n.is_multiple_of(8) {
         let n_vec = (n / 8) as u32;
-        launch!(kernel!("add_bias_bf16_vec8_kernel"), (m as u32, n_vec.div_ceil(256)), 256u32, 0, stream;
-            dev_addr(&x), dev_addr(&bias), m as i32, n as i32)
+        kernels::add_bias_bf16_vec8_kernel(
+            (m as u32, n_vec.div_ceil(256)),
+            256u32,
+            0,
+            stream,
+            dev_ptr(&x),
+            dev_ptr(&bias),
+            m as i32,
+            n as i32,
+        )
     } else {
-        launch!(kernel!("add_bias_bf16_scalar_kernel"), (m as u32, (n as u32).div_ceil(256)), 256u32, 0, stream;
-            dev_addr(&x), dev_addr(&bias), m as i32, n as i32)
+        kernels::add_bias_bf16_scalar_kernel(
+            (m as u32, (n as u32).div_ceil(256)),
+            256u32,
+            0,
+            stream,
+            dev_ptr(&x),
+            dev_ptr(&bias),
+            m as i32,
+            n as i32,
+        )
     }
 }

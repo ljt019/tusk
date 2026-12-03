@@ -1,8 +1,8 @@
 //! Host launchers for crates/tusk-kernels/src/mlp.rs.
 
-use super::launch::{kernel, launch};
+use super::launch::{Dim3, kernels};
 use super::norm::QuantOut;
-use super::{CudaView, CudaViewMut, RowIndices, Stream, bf16, check_len, dev_addr, opt_addr};
+use super::{CudaView, CudaViewMut, DevPtr, RowIndices, Stream, bf16, check_len, dev_ptr, opt_ptr};
 use crate::weights::QuantMode;
 use anyhow::{Result, bail};
 
@@ -29,14 +29,14 @@ pub fn swiglu_quant(
         bail!("swiglu: no output");
     }
     let (mode, q, sc) = match &quant {
-        None => (QuantMode::Bf16.kernel_code(), 0, 0),
+        None => (QuantMode::Bf16.kernel_code(), DevPtr::NULL, DevPtr::NULL),
         Some(qo) => {
             if qo.mode == QuantMode::Bf16 {
                 bail!("swiglu: a quantized output needs an FP8 or INT8 mode");
             }
             check_len("swiglu quantized output", qo.q.len(), m_pad * inter)?;
             check_len("swiglu scales", qo.scales.len(), m_pad)?;
-            (qo.mode.kernel_code(), dev_addr(&qo.q), dev_addr(&qo.scales))
+            (qo.mode.kernel_code(), dev_ptr(&qo.q), dev_ptr(&qo.scales))
         }
     };
     let threads = if inter.is_multiple_of(8) && inter <= 12288 {
@@ -44,8 +44,20 @@ pub fn swiglu_quant(
     } else {
         256u32
     };
-    launch!(kernel!("swiglu_quant_kernel"), m_pad as u32, threads, 0, stream;
-        dev_addr(&gate_up), opt_addr(&out), q, sc, m as i32, m_pad as i32, inter as i32, mode)
+    kernels::swiglu_quant_kernel(
+        m_pad as u32,
+        threads,
+        0,
+        stream,
+        dev_ptr(&gate_up),
+        opt_ptr(&out),
+        q,
+        sc,
+        m as i32,
+        m_pad as i32,
+        inter as i32,
+        mode,
+    )
 }
 
 /// Which GELU a [`gelu_bias`] applies.
@@ -69,22 +81,32 @@ pub fn gelu_bias(
     }
     check_len("gelu x", x.len(), m * n)?;
     check_len("gelu bias", bias.len(), n)?;
-    let (m32, n32) = (m as i32, n as i32);
-    if n.is_multiple_of(8) {
-        let grid = (m as u32, ((n / 8) as u32).div_ceil(256));
-        let k = match kind {
-            Gelu::Tanh => kernel!("gelu_tanh_bias_vec8_kernel"),
-            Gelu::Exact => kernel!("gelu_exact_bias_vec8_kernel"),
+    type GeluFn = fn(Dim3, Dim3, usize, &Stream, DevPtr, DevPtr, i32, i32) -> Result<()>;
+    let (grid, k): (Dim3, GeluFn) = if n.is_multiple_of(8) {
+        let grid = (m as u32, ((n / 8) as u32).div_ceil(256)).into();
+        let k: GeluFn = match kind {
+            Gelu::Tanh => kernels::gelu_tanh_bias_vec8_kernel,
+            Gelu::Exact => kernels::gelu_exact_bias_vec8_kernel,
         };
-        launch!(k, grid, 256u32, 0, stream; dev_addr(&x), dev_addr(&bias), m32, n32)
+        (grid, k)
     } else {
-        let grid = (m as u32, (n as u32).div_ceil(256));
-        let k = match kind {
-            Gelu::Tanh => kernel!("gelu_tanh_bias_scalar_kernel"),
-            Gelu::Exact => kernel!("gelu_exact_bias_scalar_kernel"),
+        let grid = (m as u32, (n as u32).div_ceil(256)).into();
+        let k: GeluFn = match kind {
+            Gelu::Tanh => kernels::gelu_tanh_bias_scalar_kernel,
+            Gelu::Exact => kernels::gelu_exact_bias_scalar_kernel,
         };
-        launch!(k, grid, 256u32, 0, stream; dev_addr(&x), dev_addr(&bias), m32, n32)
-    }
+        (grid, k)
+    };
+    k(
+        grid,
+        256u32.into(),
+        0,
+        stream,
+        dev_ptr(&x),
+        dev_ptr(&bias),
+        m as i32,
+        n as i32,
+    )
 }
 
 /// `out[t] = table[token_ids[t]]` (ids outside the vocabulary give zero rows).
@@ -103,9 +125,18 @@ pub fn embed_gather(
     check_len("embed_gather table", table.len(), vocab_size * h)?;
     check_len("embed_gather ids", token_ids.len(), t)?;
     check_len("embed_gather out", out.len(), t * h)?;
-    launch!(kernel!("embed_gather_bf16_kernel"), t as u32, 256u32, 0, stream;
-        dev_addr(&table), dev_addr(&token_ids), dev_addr(&out),
-        t as i32, h as i32, vocab_size as i32)
+    kernels::embed_gather_bf16_kernel(
+        t as u32,
+        256u32,
+        0,
+        stream,
+        dev_ptr(&table),
+        dev_ptr(&token_ids),
+        dev_ptr(&out),
+        t as i32,
+        h as i32,
+        vocab_size as i32,
+    )
 }
 
 /// `prefix_embeds[vis_positions[i]] = vis_embeds[i]`.
@@ -135,8 +166,17 @@ pub fn scatter_vision_embeds(
         vis_positions.len(),
         n_vis,
     )?;
-    launch!(kernel!("scatter_vision_embeds_kernel"), n_vis as u32, 256u32, 0, stream;
-        dev_addr(&prefix_embeds), dev_addr(&vis_embeds), vis_positions.addr(), n_vis as i32, h as i32)
+    kernels::scatter_vision_embeds_kernel(
+        n_vis as u32,
+        256u32,
+        0,
+        stream,
+        dev_ptr(&prefix_embeds),
+        dev_ptr(&vis_embeds),
+        vis_positions.ptr(),
+        n_vis as i32,
+        h as i32,
+    )
 }
 
 /// For each branch, RMSNorm (fp32 out) of row `end_indices[b]` of `residual (+ delta)`.
@@ -162,9 +202,20 @@ pub fn gather_final_norm(
     check_len("gather_final_norm norm_w", norm_w.len(), h)?;
     check_len("gather_final_norm end_indices", end_indices.len(), b)?;
     check_len("gather_final_norm out", out.len(), b * h)?;
-    launch!(kernel!("gather_final_norm_f32_kernel"), b as u32, 256u32, 0, stream;
-        dev_addr(&residual), opt_addr(&delta), dev_addr(&norm_w), end_indices.addr(),
-        dev_addr(&out), b as i32, h as i32, eps)
+    kernels::gather_final_norm_f32_kernel(
+        b as u32,
+        256u32,
+        0,
+        stream,
+        dev_ptr(&residual),
+        opt_ptr(&delta),
+        dev_ptr(&norm_w),
+        end_indices.ptr(),
+        dev_ptr(&out),
+        b as i32,
+        h as i32,
+        eps,
+    )
 }
 
 /// `logits[b, s] = h[b] . slot_w[s]` in fp32.
@@ -183,9 +234,18 @@ pub fn slot_readout(
     check_len("slot_readout h", h_f32.len(), b * h)?;
     check_len("slot_readout slot_w", slot_w.len(), n_slots * h)?;
     check_len("slot_readout logits", logits.len(), b * n_slots)?;
-    launch!(kernel!("slot_readout_f32_kernel"), (n_slots as u32, (b as u32).div_ceil(4)), 128u32, 0, stream;
-        dev_addr(&h_f32), dev_addr(&slot_w), dev_addr(&logits),
-        b as i32, n_slots as i32, h as i32)
+    kernels::slot_readout_f32_kernel(
+        (n_slots as u32, (b as u32).div_ceil(4)),
+        128u32,
+        0,
+        stream,
+        dev_ptr(&h_f32),
+        dev_ptr(&slot_w),
+        dev_ptr(&logits),
+        b as i32,
+        n_slots as i32,
+        h as i32,
+    )
 }
 
 /// Rounds the first `n` fp32 values to bf16.
@@ -200,6 +260,13 @@ pub fn f32_to_bf16(
     }
     check_len("f32_to_bf16 src", src.len(), n)?;
     check_len("f32_to_bf16 dst", dst.len(), n)?;
-    launch!(kernel!("f32_to_bf16_kernel"), n.div_ceil(256) as u32, 256u32, 0, stream;
-        dev_addr(&src), dev_addr(&dst), n as i64)
+    kernels::f32_to_bf16_kernel(
+        n.div_ceil(256) as u32,
+        256u32,
+        0,
+        stream,
+        dev_ptr(&src),
+        dev_ptr(&dst),
+        n as i64,
+    )
 }

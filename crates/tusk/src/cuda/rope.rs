@@ -1,7 +1,7 @@
 //! Host launchers for crates/tusk-kernels/src/rope.rs.
 
-use super::launch::{kernel, launch};
-use super::{CudaSlice, CudaView, CudaViewMut, RowIndices, Stream, bf16, check_len, dev_addr};
+use super::launch::kernels;
+use super::{CudaSlice, CudaView, CudaViewMut, RowIndices, Stream, bf16, check_len, dev_ptr};
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -80,11 +80,32 @@ pub fn attn_qkv_prep(
     check_len("attn_qkv_prep k_out", k_out.len(), t * kvh * hd)?;
     check_len("attn_qkv_prep v_out", v_out.len(), t * kvh * hd)?;
     let freq = inv_freq(stream, s.rotary_dim / 2, s.rotary_dim, s.rope_theta)?;
-    launch!(kernel!("attn_qkv_prep_kernel"), (t as u32, (qh + kvh) as u32), hd as u32, 0, stream;
-        dev_addr(&qkv_raw), dev_addr(&q_norm_w), dev_addr(&k_norm_w), dev_addr(&freq),
-        dev_addr(&pos_t), dev_addr(&pos_h), dev_addr(&pos_w), dev_addr(&q_out),
-        dev_addr(&gate_out), dev_addr(&k_out), dev_addr(&v_out), t as i32, qh as i32, kvh as i32,
-        hd as i32, s.rotary_dim as i32, s.sec1, s.sec2, s.eps, s.kv_head_major as i32)
+    kernels::attn_qkv_prep_kernel(
+        (t as u32, (qh + kvh) as u32),
+        hd as u32,
+        0,
+        stream,
+        dev_ptr(&qkv_raw),
+        dev_ptr(&q_norm_w),
+        dev_ptr(&k_norm_w),
+        dev_ptr(&freq),
+        dev_ptr(&pos_t),
+        dev_ptr(&pos_h),
+        dev_ptr(&pos_w),
+        dev_ptr(&q_out),
+        dev_ptr(&gate_out),
+        dev_ptr(&k_out),
+        dev_ptr(&v_out),
+        t as i32,
+        qh as i32,
+        kvh as i32,
+        hd as i32,
+        s.rotary_dim as i32,
+        s.sec1,
+        s.sec2,
+        s.eps,
+        s.kv_head_major as i32,
+    )
 }
 
 /// `hidden[p, d] += sum_k weights[p, k] * pos_embed[indices[p, k], d]` (bilinear position
@@ -109,9 +130,18 @@ pub fn vision_pos_embed_add(
     )?;
     check_len("vision_pos_embed_add indices", indices.len(), 4 * n)?;
     check_len("vision_pos_embed_add weights", weights.len(), 4 * n)?;
-    launch!(kernel!("vision_pos_embed_add_kernel"), n as u32, 256u32, 0, stream;
-        dev_addr(&hidden), dev_addr(&pos_embed), indices.addr(), dev_addr(&weights),
-        n as i32, h as i32)
+    kernels::vision_pos_embed_add_kernel(
+        n as u32,
+        256u32,
+        0,
+        stream,
+        dev_ptr(&hidden),
+        dev_ptr(&pos_embed),
+        indices.ptr(),
+        dev_ptr(&weights),
+        n as i32,
+        h as i32,
+    )
 }
 
 /// Splits vision QKV rows and applies 2D axial RoPE at the given `(row, col)` patch positions.
@@ -141,7 +171,19 @@ pub fn vision_qkv_rope(
     }
     let freq = inv_freq(stream, head_dim / 4, head_dim / 2, rope_theta)?;
     let threads = (head_dim as u32 + 31) & !31;
-    launch!(kernel!("vision_qkv_rope_kernel"), (n as u32, num_heads as u32), threads, 0, stream;
-        dev_addr(&qkv), dev_addr(&pos_hw), dev_addr(&freq), dev_addr(&q_out), dev_addr(&k_out),
-        dev_addr(&v_out), n as i32, num_heads as i32, head_dim as i32)
+    kernels::vision_qkv_rope_kernel(
+        (n as u32, num_heads as u32),
+        threads,
+        0,
+        stream,
+        dev_ptr(&qkv),
+        dev_ptr(&pos_hw),
+        dev_ptr(&freq),
+        dev_ptr(&q_out),
+        dev_ptr(&k_out),
+        dev_ptr(&v_out),
+        n as i32,
+        num_heads as i32,
+        head_dim as i32,
+    )
 }

@@ -2,10 +2,9 @@
 //! configurations, the per-GPU selection tables, per-device tuning overrides
 //! (`tusk tune-gemm`), and the launchers.
 
-use super::launch::{Kernel, launch};
-use super::{CudaView, CudaViewMut, Stream, bf16, check_len, dev_addr};
+use super::launch::{Dim3, kernels};
+use super::{CudaView, CudaViewMut, DevPtr, Stream, bf16, check_len, dev_ptr};
 use anyhow::{Result, bail};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 /// A tile configuration: CTA BM x BN, warp WM x WN, pipeline stages, stage width in bytes of K.
@@ -63,33 +62,77 @@ const CONFIGS: [Config; 18] = [
 ];
 const NUM_CONFIGS: usize = CONFIGS.len();
 
-const KERNEL_NAMES: [[&str; NUM_CONFIGS]; 2] = {
-    macro_rules! names {
-        ($p:literal) => {
-            [
-                concat!($p, "0"),
-                concat!($p, "1"),
-                concat!($p, "2"),
-                concat!($p, "3"),
-                concat!($p, "4"),
-                concat!($p, "5"),
-                concat!($p, "6"),
-                concat!($p, "7"),
-                concat!($p, "8"),
-                concat!($p, "9"),
-                concat!($p, "10"),
-                concat!($p, "11"),
-                concat!($p, "12"),
-                concat!($p, "13"),
-                concat!($p, "14"),
-                concat!($p, "15"),
-                concat!($p, "16"),
-                concat!($p, "17"),
-            ]
-        };
+type GemmLauncher = fn(
+    Dim3,
+    Dim3,
+    usize,
+    &Stream,
+    DevPtr,
+    DevPtr,
+    DevPtr,
+    DevPtr,
+    DevPtr,
+    i32,
+    i32,
+    i32,
+) -> Result<()>;
+
+const INT8_LAUNCHERS: [GemmLauncher; NUM_CONFIGS] = [
+    kernels::gemm_w8a8_i8_c0,
+    kernels::gemm_w8a8_i8_c1,
+    kernels::gemm_w8a8_i8_c2,
+    kernels::gemm_w8a8_i8_c3,
+    kernels::gemm_w8a8_i8_c4,
+    kernels::gemm_w8a8_i8_c5,
+    kernels::gemm_w8a8_i8_c6,
+    kernels::gemm_w8a8_i8_c7,
+    kernels::gemm_w8a8_i8_c8,
+    kernels::gemm_w8a8_i8_c9,
+    kernels::gemm_w8a8_i8_c10,
+    kernels::gemm_w8a8_i8_c11,
+    kernels::gemm_w8a8_i8_c12,
+    kernels::gemm_w8a8_i8_c13,
+    kernels::gemm_w8a8_i8_c14,
+    kernels::gemm_w8a8_i8_c15,
+    kernels::gemm_w8a8_i8_c16,
+    kernels::gemm_w8a8_i8_c17,
+];
+
+#[cfg(tusk_has_fp8_kernels)]
+const FP8_LAUNCHERS: [GemmLauncher; NUM_CONFIGS] = [
+    kernels::gemm_w8a8_f8_c0,
+    kernels::gemm_w8a8_f8_c1,
+    kernels::gemm_w8a8_f8_c2,
+    kernels::gemm_w8a8_f8_c3,
+    kernels::gemm_w8a8_f8_c4,
+    kernels::gemm_w8a8_f8_c5,
+    kernels::gemm_w8a8_f8_c6,
+    kernels::gemm_w8a8_f8_c7,
+    kernels::gemm_w8a8_f8_c8,
+    kernels::gemm_w8a8_f8_c9,
+    kernels::gemm_w8a8_f8_c10,
+    kernels::gemm_w8a8_f8_c11,
+    kernels::gemm_w8a8_f8_c12,
+    kernels::gemm_w8a8_f8_c13,
+    kernels::gemm_w8a8_f8_c14,
+    kernels::gemm_w8a8_f8_c15,
+    kernels::gemm_w8a8_f8_c16,
+    kernels::gemm_w8a8_f8_c17,
+];
+
+fn launcher(fp8: bool, config: usize) -> Result<GemmLauncher> {
+    if !fp8 {
+        return Ok(INT8_LAUNCHERS[config]);
     }
-    [names!("gemm_w8a8_i8_c"), names!("gemm_w8a8_f8_c")]
-};
+    #[cfg(tusk_has_fp8_kernels)]
+    {
+        Ok(FP8_LAUNCHERS[config])
+    }
+    #[cfg(not(tusk_has_fp8_kernels))]
+    {
+        bail!("W8A8 FP8 kernels were not compiled into this build (no sm_89+ target)")
+    }
+}
 
 // Measured selection (`sweep_w8a8_configs`, weights streamed from DRAM, on an RTX 3060 for sm_86
 // and an L40S for sm_89+): per elephant-1 shape and M bucket, the fastest configuration, or
@@ -163,23 +206,6 @@ fn choose_config(sm: i32, fp8: bool, m: i32, n: i32, k: i32) -> i32 {
     }
 }
 
-/// The kernel for (fp8, config), looked up and opted in to its dynamic shared memory once.
-fn config_kernel(fp8: bool, config: usize) -> Result<&'static Kernel> {
-    static KERNELS: [[OnceLock<Result<Kernel, String>>; NUM_CONFIGS]; 2] =
-        [const { [const { OnceLock::new() }; NUM_CONFIGS] }; 2];
-    KERNELS[fp8 as usize][config]
-        .get_or_init(|| {
-            let k =
-                Kernel::lookup(KERNEL_NAMES[fp8 as usize][config]).map_err(|e| e.to_string())?;
-            // A driver call costing tens of microseconds: once per variant, not per launch.
-            k.set_max_dynamic_smem(CONFIGS[config].smem() as usize)
-                .map_err(|e| e.to_string())?;
-            Ok(k)
-        })
-        .as_ref()
-        .map_err(|e| anyhow::Error::msg(e.clone()))
-}
-
 /// Launches one configuration. `Ok(false)` if the shape does not fit it.
 fn launch_config(
     fp8: bool,
@@ -205,11 +231,21 @@ fn launch_config(
     if m == 0 {
         return Ok(true);
     }
-    let kernel = config_kernel(fp8, config)?;
-    let grid = ((m as u32).div_ceil(cfg.bm), n as u32 / cfg.bn);
-    launch!(Ok::<&Kernel, anyhow::Error>(kernel), grid, cfg.threads(), cfg.smem() as usize, stream;
-        dev_addr(&x), dev_addr(&sx), dev_addr(&w), dev_addr(&sw), dev_addr(&y),
-        m as i32, n as i32, k as i32)?;
+    let grid: Dim3 = ((m as u32).div_ceil(cfg.bm), n as u32 / cfg.bn).into();
+    launcher(fp8, config)?(
+        grid,
+        cfg.threads().into(),
+        cfg.smem() as usize,
+        stream,
+        dev_ptr(&x),
+        dev_ptr(&sx),
+        dev_ptr(&w),
+        dev_ptr(&sw),
+        dev_ptr(&y),
+        m as i32,
+        n as i32,
+        k as i32,
+    )?;
     Ok(true)
 }
 

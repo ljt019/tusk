@@ -1,8 +1,8 @@
 //! Host launchers for crates/tusk-kernels/src/attention.rs.
 
-use super::launch::{kernel, launch};
+use super::launch::kernels;
 use super::{
-    CudaView, CudaViewMut, PrefixLens, PtrTable, SeqLens, Stream, bf16, check_len, dev_addr,
+    CudaView, CudaViewMut, PrefixLens, PtrTable, SeqLens, Stream, bf16, check_len, dev_ptr,
 };
 use anyhow::{Result, bail};
 
@@ -54,15 +54,36 @@ pub fn attn_prefill_d256(
     );
     if num_q_heads == num_kv_heads * 4 {
         let bq = ATTN_PREFILL_WARPS * 4;
-        launch!(kernel!("attn_prefill_d256_gqa4_tc_kernel"), ((t as u32).div_ceil(bq), kvh as u32),
-            ATTN_PREFILL_WARPS * 32, 0, stream;
-            dev_addr(&q), dev_addr(&gate), dev_addr(&k_cache), dev_addr(&v_cache), dev_addr(&out),
-            t32, qh, c)
+        kernels::attn_prefill_d256_gqa4_tc_kernel(
+            ((t as u32).div_ceil(bq), kvh as u32),
+            ATTN_PREFILL_WARPS * 32,
+            0,
+            stream,
+            dev_ptr(&q),
+            dev_ptr(&gate),
+            dev_ptr(&k_cache),
+            dev_ptr(&v_cache),
+            dev_ptr(&out),
+            t32,
+            qh,
+            c,
+        )
     } else {
-        launch!(kernel!("attn_prefill_d256_gen_kernel"),
-            ((t as u32).div_ceil(ATTN_WARPS_GEN), qh as u32), ATTN_WARPS_GEN * 32, 0, stream;
-            dev_addr(&q), dev_addr(&gate), dev_addr(&k_cache), dev_addr(&v_cache), dev_addr(&out),
-            t32, qh, kvh, c)
+        kernels::attn_prefill_d256_gen_kernel(
+            ((t as u32).div_ceil(ATTN_WARPS_GEN), qh as u32),
+            ATTN_WARPS_GEN * 32,
+            0,
+            stream,
+            dev_ptr(&q),
+            dev_ptr(&gate),
+            dev_ptr(&k_cache),
+            dev_ptr(&v_cache),
+            dev_ptr(&out),
+            t32,
+            qh,
+            kvh,
+            c,
+        )
     }
 }
 
@@ -125,16 +146,51 @@ pub fn attn_suffix_splitkv_d256(
     );
     if num_q_heads == num_kv_heads * 4 {
         let bq = ATTN_SUFFIX_WARPS * 4;
-        launch!(kernel!("attn_suffix_splitkv_d256_gqa4_tc_kernel"),
-            ((max_branch_len as u32).div_ceil(bq), (num_branches * num_kv_heads) as u32), ATTN_SUFFIX_WARPS * 32, 0, stream;
-            dev_addr(&i.q), dev_addr(&i.gate), dev_addr(&i.k), dev_addr(&i.v), cu_seqlens.addr(),
-            prefix_lens.addr(), prefix_k_ptrs.addr(), prefix_v_ptrs.addr(), dev_addr(&out), nb, qh, kvh, c)
+        kernels::attn_suffix_splitkv_d256_gqa4_tc_kernel(
+            (
+                (max_branch_len as u32).div_ceil(bq),
+                (num_branches * num_kv_heads) as u32,
+            ),
+            ATTN_SUFFIX_WARPS * 32,
+            0,
+            stream,
+            dev_ptr(&i.q),
+            dev_ptr(&i.gate),
+            dev_ptr(&i.k),
+            dev_ptr(&i.v),
+            cu_seqlens.ptr(),
+            prefix_lens.ptr(),
+            prefix_k_ptrs.ptr(),
+            prefix_v_ptrs.ptr(),
+            dev_ptr(&out),
+            nb,
+            qh,
+            kvh,
+            c,
+        )
     } else {
-        launch!(kernel!("attn_suffix_splitkv_d256_gen_kernel"),
-            ((max_branch_len as u32).div_ceil(ATTN_WARPS_GEN), (num_branches * num_q_heads) as u32),
-            ATTN_WARPS_GEN * 32, 0, stream;
-            dev_addr(&i.q), dev_addr(&i.gate), dev_addr(&i.k), dev_addr(&i.v), cu_seqlens.addr(),
-            prefix_lens.addr(), prefix_k_ptrs.addr(), prefix_v_ptrs.addr(), dev_addr(&out), nb, qh, kvh, c)
+        kernels::attn_suffix_splitkv_d256_gen_kernel(
+            (
+                (max_branch_len as u32).div_ceil(ATTN_WARPS_GEN),
+                (num_branches * num_q_heads) as u32,
+            ),
+            ATTN_WARPS_GEN * 32,
+            0,
+            stream,
+            dev_ptr(&i.q),
+            dev_ptr(&i.gate),
+            dev_ptr(&i.k),
+            dev_ptr(&i.v),
+            cu_seqlens.ptr(),
+            prefix_lens.ptr(),
+            prefix_k_ptrs.ptr(),
+            prefix_v_ptrs.ptr(),
+            dev_ptr(&out),
+            nb,
+            qh,
+            kvh,
+            c,
+        )
     }
 }
 
@@ -158,8 +214,20 @@ pub fn vision_attn_varlen_d72(
     check_len("vision_attn k", k.len(), need)?;
     check_len("vision_attn v", v.len(), need)?;
     check_len("vision_attn out", out.len(), need)?;
-    launch!(kernel!("vision_attn_varlen_d72_tc_kernel"),
-        ((max_seg_len as u32).div_ceil(VIS_BQ), (num_segs * num_heads) as u32), VIS_WARPS * 32, 0, stream;
-        dev_addr(&q), dev_addr(&k), dev_addr(&v), cu_seqlens.addr(), dev_addr(&out),
-        num_segs as i32, num_heads as i32)
+    kernels::vision_attn_varlen_d72_tc_kernel(
+        (
+            (max_seg_len as u32).div_ceil(VIS_BQ),
+            (num_segs * num_heads) as u32,
+        ),
+        VIS_WARPS * 32,
+        0,
+        stream,
+        dev_ptr(&q),
+        dev_ptr(&k),
+        dev_ptr(&v),
+        cu_seqlens.ptr(),
+        dev_ptr(&out),
+        num_segs as i32,
+        num_heads as i32,
+    )
 }

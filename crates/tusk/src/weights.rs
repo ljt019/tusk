@@ -1,12 +1,13 @@
 use crate::config::{LayerType, ModelConfig};
-use crate::cuda::{self, CudaSlice, GpuInfo, Stream};
+use crate::cuda::{self, CudaSlice, CudaViewMut, GpuInfo, Stream};
 use anyhow::{Context, Result, bail};
 use half::bf16;
-use memmap2::Mmap;
 use rayon::prelude::*;
-use safetensors::SafeTensors;
+use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 use tracing::info;
@@ -128,84 +129,104 @@ pub struct VisionWeights {
     pub merger_fc2_b: CudaSlice<bf16>,  // [4096] bf16
 }
 
-/// A bf16 tensor left in the checkpoint's memory map (shared with the other mmap'd tensors).
-pub struct MmapTensor {
-    mmaps: Arc<Vec<Mmap>>,
+/// A bf16 tensor left on disk and read on demand via positional `pread` (`read_exact_at`).
+pub struct FileTensor {
+    files: Arc<Vec<File>>,
     shard: usize,
-    range: std::ops::Range<usize>,
+    offset: u64,
+    elems: usize,
 }
 
-impl MmapTensor {
-    pub fn bytes(&self) -> &[u8] {
-        &self.mmaps[self.shard][self.range.clone()]
-    }
-    /// The tensor's elements (alignment was checked when it was created).
-    pub fn bf16(&self) -> &[bf16] {
-        bytemuck::cast_slice(self.bytes())
+impl FileTensor {
+    /// Reads `dst.len()` bf16 elements starting at `elem_off`.
+    pub fn read_bf16_at(&self, elem_off: usize, dst: &mut [bf16]) -> Result<()> {
+        let Some(end) = elem_off.checked_add(dst.len()) else {
+            bail!("tensor read offset overflow: {elem_off} + {}", dst.len());
+        };
+        if end > self.elems {
+            bail!(
+                "tensor read out of range: {elem_off}..{end} exceeds {} elements",
+                self.elems
+            );
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let byte_off = self.offset + (elem_off * size_of::<bf16>()) as u64;
+        self.files[self.shard]
+            .read_exact_at(bytemuck::cast_slice_mut(dst), byte_off)
+            .context("reading bf16 tensor bytes from checkpoint")
     }
 }
 
-/// CPU-mmap'd embedding table or GPU-resident embedding table.
+/// CPU-resident (file-backed) embedding table or GPU-resident embedding table.
 pub enum EmbedStorage {
     Gpu(CudaSlice<bf16>),
-    /// `embed_tokens.weight` (`[vocab_size, hidden_size]` bf16) left in the memory map.
-    CpuMmap {
-        table: MmapTensor,
+    /// `embed_tokens.weight` (`[vocab_size, hidden_size]` bf16) read on demand via `pread`.
+    Cpu {
+        table: FileTensor,
         vocab_size: usize,
         hidden_size: usize,
     },
 }
 
-/// Host mmap slice of full `lm_head.weight` (`[vocab_size, hidden_size]` bf16), used ONLY when `?debug=1`.
-pub struct CpuLmHeadMmap {
-    table: MmapTensor,
+/// File-backed view of full `lm_head.weight` (`[vocab_size, hidden_size]` bf16), used ONLY when `?debug=1`.
+pub struct CpuLmHead {
+    table: FileTensor,
     pub vocab_size: usize,
     pub hidden_size: usize,
 }
 
-impl CpuLmHeadMmap {
+impl CpuLmHead {
     /// Computes exact `allowed_token_mass = exp(logsumexp(slot_logits) - logsumexp(all_vocab_logits))`
     /// on CPU in parallel using Rayon — zero GPU VRAM cost!
-    pub fn compute_allowed_mass(&self, h_f32: &[f32], slot_logits: &[f64]) -> f64 {
+    pub fn compute_allowed_mass(&self, h_f32: &[f32], slot_logits: &[f64]) -> Result<f64> {
+        const CHUNK_ROWS: usize = 256;
         let h = self.hidden_size;
         let v = self.vocab_size;
-        let table = self.table.bf16();
+        let num_chunks = v.div_ceil(CHUNK_ROWS);
 
-        // Compute logsumexp over all V vocab rows in parallel chunks
-        let (max_v, sum_exp_v) = (0..v)
+        // Compute logsumexp over all V vocab rows in parallel chunks via thread-safe `pread`.
+        let (max_v, sum_exp_v, _) = (0..num_chunks)
             .into_par_iter()
-            .fold(
-                || (f64::NEG_INFINITY, 0.0f64),
-                |(mut mx, mut se), row| {
-                    let w_row = &table[row * h..(row + 1) * h];
-                    let mut dot = 0.0f32;
-                    for i in 0..h {
-                        dot += h_f32[i] * w_row[i].to_f32();
+            .try_fold(
+                || (f64::NEG_INFINITY, 0.0f64, vec![bf16::ZERO; CHUNK_ROWS * h]),
+                |(mut mx, mut se, mut buf), ci| -> Result<_> {
+                    let row0 = ci * CHUNK_ROWS;
+                    let rows = (v - row0).min(CHUNK_ROWS);
+                    let chunk = &mut buf[..rows * h];
+                    self.table.read_bf16_at(row0 * h, chunk)?;
+                    for r in 0..rows {
+                        let w_row = &chunk[r * h..(r + 1) * h];
+                        let mut dot = 0.0f32;
+                        for i in 0..h {
+                            dot += h_f32[i] * w_row[i].to_f32();
+                        }
+                        let d = dot as f64;
+                        if d > mx {
+                            se = se * (mx - d).exp() + 1.0;
+                            mx = d;
+                        } else {
+                            se += (d - mx).exp();
+                        }
                     }
-                    let d = dot as f64;
-                    if d > mx {
-                        se = se * (mx - d).exp() + 1.0;
-                        mx = d;
-                    } else {
-                        se += (d - mx).exp();
-                    }
-                    (mx, se)
+                    Ok((mx, se, buf))
                 },
             )
-            .reduce(
-                || (f64::NEG_INFINITY, 0.0f64),
-                |(m1, s1), (m2, s2)| {
-                    if m1 == f64::NEG_INFINITY {
-                        (m2, s2)
+            .try_reduce(
+                || (f64::NEG_INFINITY, 0.0f64, Vec::new()),
+                |(m1, s1, _), (m2, s2, _)| {
+                    Ok(if m1 == f64::NEG_INFINITY {
+                        (m2, s2, Vec::new())
                     } else if m2 == f64::NEG_INFINITY {
-                        (m1, s1)
+                        (m1, s1, Vec::new())
                     } else if m1 >= m2 {
-                        (m1, s1 + s2 * (m2 - m1).exp())
+                        (m1, s1 + s2 * (m2 - m1).exp(), Vec::new())
                     } else {
-                        (m2, s2 + s1 * (m1 - m2).exp())
-                    }
+                        (m2, s2 + s1 * (m1 - m2).exp(), Vec::new())
+                    })
                 },
-            );
+            )?;
         let lse_all = max_v + sum_exp_v.ln();
 
         let slot_max = slot_logits
@@ -218,7 +239,7 @@ impl CpuLmHeadMmap {
                 .map(|&z| (z - slot_max).exp())
                 .sum::<f64>()
                 .ln();
-        (lse_slot - lse_all).exp().clamp(0.0, 1.0)
+        Ok((lse_slot - lse_all).exp().clamp(0.0, 1.0))
     }
 }
 
@@ -229,16 +250,43 @@ pub struct ModelWeights {
     pub final_norm_w: CudaSlice<bf16>,
     /// `[n_slots (256), hidden_size (4096)]` in fp32 (4 MiB!)
     pub slot_w_f32: CudaSlice<f32>,
-    pub cpu_lm_head: CpuLmHeadMmap,
+    pub cpu_lm_head: CpuLmHead,
     pub vision: Option<VisionWeights>,
     pub resident_vram_bytes: usize,
     pub num_quantized_layers: usize,
 }
 
+const MAX_HEADER_BYTES: u64 = 100 * 1024 * 1024;
+const UPLOAD_CHUNK_ELEMS: usize = 16 * 1024 * 1024; // 32 MiB of bf16
+
+#[derive(Deserialize)]
+struct TensorHeader {
+    dtype: String,
+    shape: Vec<usize>,
+    data_offsets: (u64, u64),
+}
+
+fn dtype_byte_size(dtype: &str) -> Result<usize> {
+    match dtype {
+        "BOOL" | "U8" | "I8" | "F8_E5M2" | "F8_E4M3" => Ok(1),
+        "I16" | "U16" | "F16" | "BF16" => Ok(2),
+        "I32" | "U32" | "F32" => Ok(4),
+        "I64" | "U64" | "F64" => Ok(8),
+        other => bail!("unsupported safetensors dtype {other:?}"),
+    }
+}
+
+struct TensorLoc {
+    shard: usize,
+    offset: u64,
+    len: usize,
+    shape: Vec<usize>,
+}
+
 struct SafetensorsStore {
-    mmaps: Arc<Vec<Mmap>>,
-    /// tensor_name -> (shard_idx, byte_start, byte_len, shape)
-    index: HashMap<String, (usize, usize, usize, Vec<usize>)>,
+    files: Arc<Vec<File>>,
+    index: HashMap<String, TensorLoc>,
+    host_buf: RefCell<Vec<bf16>>,
 }
 
 impl SafetensorsStore {
@@ -268,69 +316,158 @@ impl SafetensorsStore {
             );
         };
 
-        let mut mmaps = Vec::with_capacity(shard_paths.len());
+        let mut files = Vec::with_capacity(shard_paths.len());
         let mut index = HashMap::new();
 
         for (shard_idx, path) in shard_paths.iter().enumerate() {
             let f =
                 File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-            // SAFETY: the checkpoint is treated as immutable while tusk runs; modifying the file
-            // underneath a mapping is the one hazard memory maps cannot rule out.
-            let mmap = unsafe { Mmap::map(&f)? };
-            // Parse safetensors header to record exact raw byte slices into the mmap
-            let header_len = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
-            let data_base = 8 + header_len;
-            let st = SafeTensors::deserialize(&mmap)?;
-            for (name, view) in st.tensors() {
-                let raw_ptr = view.data().as_ptr() as usize;
-                let base_ptr = mmap.as_ptr() as usize;
-                let offset = raw_ptr - base_ptr;
-                debug_assert!(offset >= data_base);
-                index.insert(
-                    name,
-                    (shard_idx, offset, view.data().len(), view.shape().to_vec()),
+            let file_len = f.metadata()?.len();
+            if file_len < 8 {
+                bail!(
+                    "safetensors shard {} is truncated (<8 bytes)",
+                    path.display()
                 );
             }
-            mmaps.push(mmap);
+            let mut len_bytes = [0u8; 8];
+            f.read_exact_at(&mut len_bytes, 0)?;
+            let header_len = u64::from_le_bytes(len_bytes);
+            if header_len > MAX_HEADER_BYTES || 8u64.saturating_add(header_len) > file_len {
+                bail!(
+                    "safetensors shard {} has invalid header length {header_len}",
+                    path.display()
+                );
+            }
+            let data_base = 8 + header_len;
+            let mut header_buf = vec![0u8; header_len as usize];
+            f.read_exact_at(&mut header_buf, 8)?;
+            let entries: HashMap<String, serde_json::Value> =
+                serde_json::from_slice(&header_buf)
+                    .with_context(|| format!("invalid safetensors header in {}", path.display()))?;
+            for (name, val) in entries {
+                if name == "__metadata__" {
+                    continue;
+                }
+                let h: TensorHeader = serde_json::from_value(val).with_context(|| {
+                    format!("invalid tensor entry {name:?} in {}", path.display())
+                })?;
+                let (start, end) = h.data_offsets;
+                if start > end || data_base.saturating_add(end) > file_len {
+                    bail!(
+                        "tensor {name:?} offsets {start}..{end} out of bounds in {}",
+                        path.display()
+                    );
+                }
+                let byte_len = usize::try_from(end - start)
+                    .with_context(|| format!("tensor {name:?} byte length overflow"))?;
+                let expected = h
+                    .shape
+                    .iter()
+                    .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                    .and_then(|n| n.checked_mul(dtype_byte_size(&h.dtype).ok()?))
+                    .with_context(|| format!("tensor {name:?} shape/dtype overflow"))?;
+                if byte_len != expected {
+                    bail!(
+                        "tensor {name:?} byte length {byte_len} != expected {expected} ({:?} {})",
+                        h.shape,
+                        h.dtype
+                    );
+                }
+                index.insert(
+                    name,
+                    TensorLoc {
+                        shard: shard_idx,
+                        offset: data_base + start,
+                        len: byte_len,
+                        shape: h.shape,
+                    },
+                );
+            }
+            files.push(f);
         }
 
         Ok(Self {
-            mmaps: Arc::new(mmaps),
+            files: Arc::new(files),
             index,
+            host_buf: RefCell::new(Vec::new()),
         })
     }
 
-    /// A bf16 tensor kept in the memory map, with its shape.
-    fn mmap_tensor(&self, name: &str) -> Result<(MmapTensor, Vec<usize>)> {
-        let (shard, off, len, shape) = self
-            .index
+    fn tensor_loc(&self, name: &str) -> Result<&TensorLoc> {
+        self.index
             .get(name)
-            .with_context(|| format!("missing tensor {name:?} in checkpoint"))?;
-        let t = MmapTensor {
-            mmaps: self.mmaps.clone(),
-            shard: *shard,
-            range: *off..*off + *len,
-        };
-        bytemuck::try_cast_slice::<u8, bf16>(t.bytes())
-            .map_err(|e| anyhow::anyhow!("tensor {name:?} is not a bf16 array: {e}"))?;
-        Ok((t, shape.clone()))
+            .with_context(|| format!("missing tensor {name:?} in checkpoint"))
     }
 
-    fn tensor_bytes(&self, name: &str) -> Result<(&[u8], &[usize])> {
-        let (shard, off, len, shape) = self
-            .index
-            .get(name)
-            .with_context(|| format!("missing tensor {name:?} in checkpoint"))?;
-        Ok((&self.mmaps[*shard][*off..*off + *len], shape.as_slice()))
+    /// A bf16 tensor left on disk, with its shape.
+    fn file_tensor(&self, name: &str) -> Result<(FileTensor, Vec<usize>)> {
+        let loc = self.tensor_loc(name)?;
+        if !loc.len.is_multiple_of(size_of::<bf16>()) {
+            bail!(
+                "tensor {name:?} byte length {} is not bf16-aligned",
+                loc.len
+            );
+        }
+        let t = FileTensor {
+            files: self.files.clone(),
+            shard: loc.shard,
+            offset: loc.offset,
+            elems: loc.len / size_of::<bf16>(),
+        };
+        Ok((t, loc.shape.clone()))
     }
 
     fn has(&self, name: &str) -> bool {
         self.index.contains_key(name)
     }
 
+    /// Streams a bf16 tensor from disk into `dst[elem_off..]` in aligned chunks, completing before
+    /// returning so the reusable host staging buffer is safe to overwrite.
+    fn stream_bf16_into(
+        &self,
+        loc: &TensorLoc,
+        stream: &Stream,
+        mut dst: CudaViewMut<'_, bf16>,
+        elem_off: usize,
+    ) -> Result<()> {
+        if !loc.len.is_multiple_of(size_of::<bf16>()) {
+            bail!("bf16 tensor byte length {} is not a multiple of 2", loc.len);
+        }
+        let total_elems = loc.len / size_of::<bf16>();
+        let mut buf = self.host_buf.borrow_mut();
+        let file = &self.files[loc.shard];
+        let mut done = 0usize;
+        while done < total_elems {
+            let chunk = (total_elems - done).min(UPLOAD_CHUNK_ELEMS);
+            if buf.len() < chunk {
+                buf.resize(chunk, bf16::ZERO);
+            }
+            let slice = &mut buf[..chunk];
+            let byte_off = loc.offset + (done * size_of::<bf16>()) as u64;
+            file.read_exact_at(bytemuck::cast_slice_mut(slice), byte_off)
+                .context("reading bf16 tensor chunk from checkpoint")?;
+            cuda::write(
+                stream,
+                slice,
+                dst.slice_mut(elem_off + done..elem_off + done + chunk),
+            )?;
+            stream.synchronize()?;
+            done += chunk;
+        }
+        Ok(())
+    }
+
     fn upload_bf16(&self, name: &str, stream: &Stream) -> Result<CudaSlice<bf16>> {
-        let (bytes, _) = self.tensor_bytes(name)?;
-        cuda::upload_bytes(stream, bytes)
+        let loc = self.tensor_loc(name)?;
+        if !loc.len.is_multiple_of(size_of::<bf16>()) {
+            bail!(
+                "tensor {name:?} byte length {} is not bf16-aligned",
+                loc.len
+            );
+        }
+        let mut buf = cuda::alloc::<bf16>(stream, loc.len / size_of::<bf16>())?;
+        self.stream_bf16_into(loc, stream, buf.as_view_mut(), 0)?;
+        Ok(buf)
     }
 
     fn upload_linear(
@@ -342,33 +479,36 @@ impl SafetensorsStore {
     ) -> Result<LinearWeight> {
         let mut total_out = 0usize;
         let mut in_dim = 0usize;
-        let mut slices: Vec<&[u8]> = Vec::with_capacity(names.len());
+        let mut locs: Vec<&TensorLoc> = Vec::with_capacity(names.len());
 
         for &name in names {
-            let (bytes, shape) = self.tensor_bytes(name)?;
-            if shape.len() != 2 {
-                bail!("expected 2D linear tensor for {name:?}, got {shape:?}");
+            let loc = self.tensor_loc(name)?;
+            if loc.shape.len() != 2 {
+                bail!(
+                    "expected 2D linear tensor for {name:?}, got {:?}",
+                    loc.shape
+                );
             }
             if in_dim == 0 {
-                in_dim = shape[1];
-            } else if in_dim != shape[1] {
+                in_dim = loc.shape[1];
+            } else if in_dim != loc.shape[1] {
                 bail!(
                     "mismatched in_features concatenating {names:?}: {} vs {}",
                     in_dim,
-                    shape[1]
+                    loc.shape[1]
                 );
             }
-            total_out += shape[0];
-            slices.push(bytes);
+            total_out += loc.shape[0];
+            locs.push(loc);
         }
 
         let elems = total_out * in_dim;
         let upload = |dst: &mut CudaSlice<bf16>| -> Result<()> {
-            let mut off = 0usize;
-            for s in &slices {
-                cuda::write_bytes(stream, s, dst.as_view_mut(), off)
+            let mut elem_off = 0usize;
+            for loc in &locs {
+                self.stream_bf16_into(loc, stream, dst.as_view_mut(), elem_off)
                     .context("upload bf16 linear")?;
-                off += s.len();
+                elem_off += loc.len / size_of::<bf16>();
             }
             Ok(())
         };
@@ -376,7 +516,6 @@ impl SafetensorsStore {
         if quant == QuantMode::Bf16 {
             let mut dst = cuda::alloc::<bf16>(stream, elems)?;
             upload(&mut dst)?;
-            stream.synchronize()?;
             return Ok(LinearWeight {
                 data: LinearData::Bf16(dst),
                 out_features: total_out,
@@ -477,7 +616,7 @@ impl ModelWeights {
                 .index
                 .iter()
                 .filter(|(name, _)| name.starts_with(&layer_prefix))
-                .map(|(_, (_, _, len, _))| len)
+                .map(|(_, loc)| loc.len)
                 .sum();
             let headroom = 1usize << 30; // activations, caches and workspaces
             if layer_bytes + headroom > gpu.free_bytes {
@@ -497,8 +636,8 @@ impl ModelWeights {
         // 1. embed_tokens
         let embed_key = format!("{lm_prefix}.embed_tokens.weight");
         let embed_tokens = if cpu_embed {
-            let (table, shape) = store.mmap_tensor(&embed_key)?;
-            EmbedStorage::CpuMmap {
+            let (table, shape) = store.file_tensor(&embed_key)?;
+            EmbedStorage::Cpu {
                 table,
                 vocab_size: shape[0],
                 hidden_size: shape[1],
@@ -509,28 +648,28 @@ impl ModelWeights {
             EmbedStorage::Gpu(buf)
         };
 
-        // 2. lm_head -> extract ONLY the 256 slot rows in fp32 (4 MiB!), keep full lm_head mmap'd on CPU
+        // 2. lm_head -> extract ONLY the 256 slot rows in fp32 (4 MiB!), keep full lm_head on disk
         let lm_head_key = if store.has("lm_head.weight") {
             "lm_head.weight".to_string()
         } else {
             embed_key.clone()
         };
-        let (lm_table, lm_shape) = store.mmap_tensor(&lm_head_key)?;
+        let (lm_table, lm_shape) = store.file_tensor(&lm_head_key)?;
         let (vocab_size, hidden_size) = (lm_shape[0], lm_shape[1]);
-        let lm_bf16 = lm_table.bf16();
+        let mut row_buf = vec![bf16::ZERO; hidden_size];
         let mut slot_host_f32 = vec![0.0f32; slot_ids.len() * hidden_size];
         for (si, &tid) in slot_ids.iter().enumerate() {
             let tid = tid as usize;
-            let src = &lm_bf16[tid * hidden_size..(tid + 1) * hidden_size];
+            lm_table.read_bf16_at(tid * hidden_size, &mut row_buf)?;
             let dst = &mut slot_host_f32[si * hidden_size..(si + 1) * hidden_size];
             for j in 0..hidden_size {
-                dst[j] = src[j].to_f32();
+                dst[j] = row_buf[j].to_f32();
             }
         }
         let slot_w_f32 = cuda::upload(stream, &slot_host_f32)?;
         resident += slot_w_f32.num_bytes();
 
-        let cpu_lm_head = CpuLmHeadMmap {
+        let cpu_lm_head = CpuLmHead {
             table: lm_table,
             vocab_size,
             hidden_size,

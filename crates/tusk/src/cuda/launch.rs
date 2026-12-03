@@ -1,13 +1,15 @@
 //! Loading and launching tusk's Rust GPU kernels (crates/tusk-kernels).
 //!
-//! build.rs compiles that crate to PTX with cuda-oxide and packs a cubin per target arch, plus
-//! PTX for newer GPUs, into one fatbin. It is embedded here, loaded once as a module into the
-//! process's context (cudarc), and kernels are looked up by their (unmangled) Rust names and
-//! launched with `cuLaunchKernel` on tusk's own streams.
+//! build.rs compiles that crate to PTX with cuda-oxide, packs a cubin per target arch (plus PTX
+//! for newer GPUs) into one fatbin, and generates typed host launch wrappers in [`kernels`] from
+//! the compiled PTX entry signatures.
 
-use cudarc::driver::{CudaFunction, CudaModule, CudaStream, DriverError, result, sys};
+use super::{DevPtr, Stream};
+use cudarc::driver::{CudaFunction, CudaModule, DriverError, result, sys};
 use cudarc::nvrtc::Ptx;
+use parking_lot::Mutex;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 static FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tusk_kernels.fatbin"));
@@ -21,30 +23,56 @@ fn module() -> anyhow::Result<&'static Arc<CudaModule>> {
     Ok(MODULE.get_or_init(|| m))
 }
 
-/// A kernel in the embedded module.
-#[derive(Clone)]
-pub struct Kernel {
+/// A kernel in the embedded module, with cached dynamic shared-memory opt-in.
+pub(crate) struct Kernel {
     f: CudaFunction,
-    pub name: &'static str,
+    name: &'static str,
+    max_smem: AtomicUsize,
+    smem_lock: Mutex<()>,
 }
 
 impl Kernel {
-    pub fn lookup(name: &'static str) -> anyhow::Result<Self> {
+    fn lookup(name: &'static str) -> anyhow::Result<Self> {
         let f = module()?
             .load_function(name)
             .map_err(|e| anyhow::anyhow!("kernel {name} not found in the embedded module: {e}"))?;
-        Ok(Kernel { f, name })
+        Ok(Kernel {
+            f,
+            name,
+            max_smem: AtomicUsize::new(0),
+            smem_lock: Mutex::new(()),
+        })
     }
 
-    /// Opts this kernel in to `bytes` of dynamic shared memory (beyond the 48 KiB default).
-    pub fn set_max_dynamic_smem(&self, bytes: usize) -> anyhow::Result<()> {
-        super::context()?;
+    pub(crate) fn cached(
+        slot: &'static OnceLock<Kernel>,
+        name: &'static str,
+    ) -> anyhow::Result<&'static Kernel> {
+        if let Some(k) = slot.get() {
+            return Ok(k);
+        }
+        let k = Kernel::lookup(name)?;
+        Ok(slot.get_or_init(|| k))
+    }
+
+    /// Opts this kernel in to at least `bytes` of dynamic shared memory (once per new high-water
+    /// mark, never in the steady-state hot path).
+    fn ensure_dynamic_smem(&self, bytes: usize) -> anyhow::Result<()> {
+        if bytes == 0 || bytes <= self.max_smem.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.smem_lock.lock();
+        if bytes <= self.max_smem.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         self.f
             .set_attribute(
                 sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 bytes as i32,
             )
-            .map_err(|e| anyhow::anyhow!("{}: dynamic shared memory opt-in: {e}", self.name))
+            .map_err(|e| anyhow::anyhow!("{}: dynamic shared memory opt-in: {e}", self.name))?;
+        self.max_smem.store(bytes, Ordering::Release);
+        Ok(())
     }
 
     /// Launches with `args` pointing at each kernel argument in order. This is cudarc's raw
@@ -55,15 +83,16 @@ impl Kernel {
     /// `args` must match the kernel's parameter list exactly (count, types, sizes), the launch
     /// shape must be what the kernel expects, and every pointer argument must be valid for the
     /// accesses the kernel makes.
-    pub unsafe fn launch(
+    pub(crate) unsafe fn launch(
         &self,
         grid: impl Into<Dim3>,
         block: impl Into<Dim3>,
         smem: usize,
-        stream: &impl AsCuStream,
+        stream: &Stream,
         args: &mut [*mut c_void],
     ) -> anyhow::Result<()> {
         super::context()?;
+        self.ensure_dynamic_smem(smem)?;
         let (g, b) = (grid.into(), block.into());
         // SAFETY: per this function's contract.
         unsafe {
@@ -72,26 +101,11 @@ impl Kernel {
                 (g.x, g.y, g.z),
                 (b.x, b.y, b.z),
                 smem as u32,
-                stream.cu(),
+                stream.cu_stream(),
                 args,
             )
         }
         .map_err(|e: DriverError| anyhow::anyhow!("launching {}: {e}", self.name))
-    }
-}
-
-/// Anything that names a CUDA stream.
-pub trait AsCuStream {
-    fn cu(&self) -> sys::CUstream;
-}
-impl AsCuStream for CudaStream {
-    fn cu(&self) -> sys::CUstream {
-        self.cu_stream()
-    }
-}
-impl AsCuStream for Arc<CudaStream> {
-    fn cu(&self) -> sys::CUstream {
-        self.cu_stream()
     }
 }
 
@@ -145,39 +159,12 @@ impl From<(i32, i32, i32)> for Dim3 {
     }
 }
 
-/// The named kernel, looked up once per call site. Evaluates to `anyhow::Result<&'static Kernel>`.
-macro_rules! kernel {
-    ($name:literal) => {{
-        static K: std::sync::OnceLock<$crate::cuda::launch::Kernel> = std::sync::OnceLock::new();
-        match K.get() {
-            Some(k) => Ok(k),
-            None => $crate::cuda::launch::Kernel::lookup($name).map(|k| K.get_or_init(|| k)),
-        }
-    }};
-}
-pub(crate) use kernel;
+/// Typed host launchers generated by `build.rs` from the compiled PTX entry points.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) mod kernels {
+    use super::{DevPtr, Dim3, Kernel, Stream};
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
 
-/// Launches a kernel: `launch!(kernel, grid, block, smem, stream; arg, ...)` with `kernel` an
-/// `anyhow::Result<&Kernel>` or `anyhow::Result<Kernel>` (usually `kernel!("name")`), evaluating
-/// to `anyhow::Result<()>`. Each argument is copied into a temporary that lives until the launch
-/// returns and passed by address, so its Rust type must be exactly the kernel parameter's type
-/// (`i32` for `int`, `f32`, `u64` device addresses for pointers, e.g. `dev_addr(&view)`).
-macro_rules! launch {
-    ($k:expr, $grid:expr, $block:expr, $smem:expr, $stream:expr; $($arg:expr),* $(,)?) => {
-        match $k {
-            // SAFETY: the caller of `launch!` passes exactly the kernel's parameters.
-            Ok(k) => unsafe {
-                $crate::cuda::launch::Kernel::launch(
-                    std::borrow::Borrow::borrow(&k),
-                    $grid,
-                    $block,
-                    $smem as usize,
-                    $stream,
-                    &mut [$(&mut { $arg } as *mut _ as *mut std::ffi::c_void),*],
-                )
-            },
-            Err(e) => Err(e),
-        }
-    };
+    include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
 }
-pub(crate) use launch;

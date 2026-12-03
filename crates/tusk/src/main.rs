@@ -59,7 +59,7 @@ struct CommonEngineArgs {
     #[arg(long, value_enum, env = "TUSK_QUANT", default_value_t = QuantArg::Int8)]
     quant: QuantArg,
 
-    /// Force embed_tokens to stay CPU-mmap'd (saves ~1.9 GiB VRAM, automatic on <=14 GiB free)
+    /// Force embed_tokens to stay CPU-resident (saves ~1.9 GiB VRAM, automatic on <=14 GiB free)
     #[arg(long, conflicts_with = "gpu_embed")]
     cpu_embed: bool,
 
