@@ -4,13 +4,17 @@ Inference engine built for a single model: **`baselabs/elephant-1`**.
 
 ## Supported hardware
 
-| GPU | Quantization | Resident VRAM |
+| GPU | Quantization | Weight VRAM |
 |---|---|---|
 | RTX 3060 (12 GB) | INT8 | 7.31 GiB |
-| RTX 6000 Ada (48 GB) | INT8 or FP8 | ~9.21 GiB |
-| RTX PRO 6000 Blackwell (96 GB) | INT8 or FP8 | TBD |
+| RTX 6000 Ada (48 GB) | INT8 or FP8 | 9.21 GiB |
+| RTX PRO 6000 Blackwell (96 GB) | INT8 or FP8 | 9.21 GiB |
 
 No other platforms are supported yet. Strix Halo support is planned.
+
+### VRAM budgeting
+
+Tusk pre-allocates a fixed VRAM budget at startup via `--gpu-memory-utilization` / `TUSK_GPU_MEMORY_UTILIZATION` (default `0.90` of total GPU VRAM). Weights and scratch buffers come out of that budget first, and the entire remainder becomes the prefix cache. Lower it to co-locate multiple models on one GPU (e.g. `0.45` each), or on tighter deployments pair it with `--max-branch-tokens` (e.g. `--gpu-memory-utilization 0.70 --max-branch-tokens 1728`, or `--no-vision`).
 
 ### GEMM tuning
 
@@ -34,15 +38,7 @@ The default build is a fatbin for `sm_86`, `sm_89`, and `sm_120`. For a faster s
 TUSK_CUDA_ARCHS=86 cargo build --release
 ```
 
-The GPU kernels are written in Rust too. They live in `crates/tusk-kernels` and are compiled to PTX by [cuda-oxide](https://github.com/NVIDIA/cuda-rust); `crates/tusk/build.rs` runs `cargo oxide build`, turns the PTX into a cubin per arch with `ptxas`, and embeds the fatbin. The kernels need Rust 1.99.1 with `rustc-dev` and `llvm-tools` (pinned in `crates/tusk-kernels/rust-toolchain.toml`; the server crate itself builds on any recent stable) and `cargo-oxide`; `nix develop` provides all of it. Without Nix:
-
-```bash
-cargo install --locked --git https://github.com/NVIDIA/cuda-rust.git \
-  --rev 32b93c104dc6e6445a9884f8e16f4862f2da951f cargo-oxide
-export RUSTC_BOOTSTRAP=1 CUDA_HOME=/usr/local/cuda   # toolkit with ptxas, fatbinary, libdevice
-```
-
-The first build also compiles cuda-oxide's codegen backend (a few minutes, cached in `~/.cargo/cuda-oxide`).
+The GPU kernels live in `crates/tusk-kernels` and are compiled to PTX by [cuda-oxide](https://github.com/NVIDIA/cuda-rust); `crates/tusk/build.rs` runs `cargo oxide build`, turns the PTX into a cubin per arch with `ptxas`, and embeds the fatbin. The kernels need Rust 1.99.1 with `rustc-dev` and `llvm-tools` (pinned in `crates/tusk-kernels/rust-toolchain.toml`; the server crate itself builds on any recent stable) and `cargo-oxide`; `nix develop` provides all of it.
 
 ### Image and video inputs
 
@@ -53,7 +49,7 @@ Media goes in the request's `media` list and is referenced from the state as `<i
 {"type": "video", "frames": ["data:image/jpeg;base64,...", {"url": "https://..."}], "fps": 2.0}
 ```
 
-A video is a list of pre-extracted frames, 2 to 768 of them, all the same size. Each frame is a `data:` URI, a URL or a path, or an object with `data`, `url` or `path`. `fps` sets the timestamps the model sees and defaults to 1.0. Frames and images are processed exactly as transformers' Qwen3-VL processors do: the same resize and pixel values, the same per-frame token budget, and the same `<t seconds>` timestamps.
+A video is a list of pre-extracted frames, 2 to 768 of them, all the same size. Each frame is a `data:` URI, a URL or a path, or an object with `data`, `url` or `path`. `fps` sets the timestamps the model sees and defaults to 1.0.
 
 Limits, which apply to every image and every video frame:
 
@@ -98,7 +94,7 @@ services:
     environment:
       - TUSK_MODEL=baselabs/elephant-1
       - TUSK_QUANT=int8
-      - TUSK_PREFIX_CACHE_MB=8192
+      - TUSK_GPU_MEMORY_UTILIZATION=0.90
       # - TUSK_ALLOW_REMOTE_MEDIA=true  # accept http(s) image URLs (see "Image and video inputs")
       - RUST_LOG=info
     deploy:

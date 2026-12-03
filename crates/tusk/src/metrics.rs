@@ -21,6 +21,10 @@ const BUCKETS: [f64; 13] = [
 /// Paths reported as themselves; anything else is `*`, so scanners cannot grow label cardinality.
 const KNOWN_PATHS: [&str; 5] = ["/", "/health", "/metrics", "/v1/models", "/v1/systemone"];
 
+/// Standard HTTP methods reported as themselves; anything else is `OTHER`, so client-controlled
+/// extension methods cannot grow label cardinality.
+const KNOWN_METHODS: [&str; 7] = ["GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE", "PATCH"];
+
 #[derive(Default)]
 struct Histogram {
     counts: [u64; BUCKETS.len()],
@@ -32,7 +36,7 @@ pub struct Metrics {
     start_time: f64,
     in_flight: AtomicI64,
     /// (path, method, status) -> count
-    requests: Mutex<BTreeMap<(&'static str, String, u16), u64>>,
+    requests: Mutex<BTreeMap<(&'static str, &'static str, u16), u64>>,
     durations: Mutex<BTreeMap<&'static str, Histogram>>,
 }
 
@@ -48,11 +52,11 @@ impl Metrics {
         })
     }
 
-    fn observe(&self, path: &'static str, method: &str, status: u16, seconds: f64) {
+    fn observe(&self, path: &'static str, method: &'static str, status: u16, seconds: f64) {
         *self
             .requests
             .lock()
-            .entry((path, method.to_string(), status))
+            .entry((path, method, status))
             .or_default() += 1;
         let mut durations = self.durations.lock();
         let h = durations.entry(path).or_default();
@@ -74,6 +78,14 @@ fn normalize_path(path: &str) -> &'static str {
         .unwrap_or("*")
 }
 
+fn normalize_method(method: &str) -> &'static str {
+    KNOWN_METHODS
+        .iter()
+        .copied()
+        .find(|&m| m == method)
+        .unwrap_or("OTHER")
+}
+
 /// Decrements `in_flight` even if the request future is dropped (client disconnect).
 struct InFlight<'a>(&'a AtomicI64);
 
@@ -91,7 +103,7 @@ pub async fn track(State(metrics): State<Arc<Metrics>>, req: Request, next: Next
         .get::<MatchedPath>()
         .map_or_else(|| req.uri().path().to_string(), |p| p.as_str().to_string());
     let path = normalize_path(&raw_path);
-    let method = req.method().as_str().to_string();
+    let method = normalize_method(req.method().as_str());
     let _guard = (path != "/metrics").then(|| {
         metrics.in_flight.fetch_add(1, Ordering::Relaxed);
         InFlight(&metrics.in_flight)
@@ -100,7 +112,7 @@ pub async fn track(State(metrics): State<Arc<Metrics>>, req: Request, next: Next
     let resp = next.run(req).await;
     metrics.observe(
         path,
-        &method,
+        method,
         resp.status().as_u16(),
         t0.elapsed().as_secs_f64(),
     );
@@ -352,6 +364,14 @@ mod tests {
     fn test_unknown_paths_collapse() {
         assert_eq!(normalize_path("/v1/systemone"), "/v1/systemone");
         assert_eq!(normalize_path("/wp-admin.php"), "*");
+    }
+
+    #[test]
+    fn test_unknown_methods_collapse() {
+        assert_eq!(normalize_method("GET"), "GET");
+        assert_eq!(normalize_method("POST"), "POST");
+        assert_eq!(normalize_method("PROPFIND"), "OTHER");
+        assert_eq!(normalize_method("CUSTOM_EXT"), "OTHER");
     }
 
     #[test]
