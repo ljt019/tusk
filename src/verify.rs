@@ -1449,16 +1449,16 @@ mod gpu_tests {
         }
     }
 
-    /// W8A8 GEMM at elephant-1's MLP shape (K=4096, N=12288): runs all rows packed in one call, then
-    /// each branch alone, and returns per branch the max |packed - solo| over its outputs.
+    /// W8A8 GEMM with weight `[n, k]`: runs all rows packed in one call, then each branch alone, and
+    /// returns per branch the max |packed - solo| over its outputs.
     fn w8a8_packed_vs_solo(
         fp8: bool,
         stream: &CudaStream,
         cublas: &CublasContext,
         lens: &[usize],
+        n: usize,
+        k: usize,
     ) -> Vec<f32> {
-        let k = 4096usize;
-        let n = 12288usize;
         let total_t: usize = lens.iter().sum();
         let (seed_w, seed_x) = if fp8 { (301, 302) } else { (101, 102) };
         let w_bf16 = f32_to_bf16_vec(&det_vec(n * k, seed_w, 0.2));
@@ -1584,7 +1584,7 @@ mod gpu_tests {
         // 1) W8A8 GEMMs packed(228) vs solo(63, 88, 77) at real elephant-1 dims K=4096, N=12288.
         //    INT8 accumulates exactly in int32. FP8 accumulates in fp32, so it is only batch-invariant
         //    because every M shares one cuBLASLt algorithm per shape (cublaslt.cu: select_shared_fp8_algo).
-        for (bi, d) in w8a8_packed_vs_solo(false, &stream, &cublas, &lens)
+        for (bi, d) in w8a8_packed_vs_solo(false, &stream, &cublas, &lens, 12288, 4096)
             .iter()
             .enumerate()
         {
@@ -1595,7 +1595,7 @@ mod gpu_tests {
             assert_eq!(*d, 0.0, "INT8 GEMM must be bit-exact across M!");
         }
         if gpu.sm_code() >= 89 {
-            for (bi, d) in w8a8_packed_vs_solo(true, &stream, &cublas, &lens)
+            for (bi, d) in w8a8_packed_vs_solo(true, &stream, &cublas, &lens, 12288, 4096)
                 .iter()
                 .enumerate()
             {
@@ -1604,6 +1604,23 @@ mod gpu_tests {
                     lens[bi]
                 );
                 assert_eq!(*d, 0.0, "FP8 GEMM must be bit-exact across M!");
+            }
+            // Prefill-sized batches at the MLP down_proj shape (N=4096, K=12288). The packed M=4305 is
+            // split into 4096-row chunks on the FP8 scalar path, so this also crosses a chunk boundary.
+            let big = [2105usize, 1500, 700];
+            let big_total: usize = big.iter().sum();
+            for (bi, d) in w8a8_packed_vs_solo(true, &stream, &cublas, &big, 4096, 12288)
+                .iter()
+                .enumerate()
+            {
+                println!(
+                    "FP8 GEMM down_proj branch {bi} (M={} vs {big_total}): max_diff = {d:.6e}",
+                    big[bi]
+                );
+                assert_eq!(
+                    *d, 0.0,
+                    "FP8 GEMM must be bit-exact across M at prefill sizes!"
+                );
             }
         } else {
             println!(

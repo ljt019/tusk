@@ -234,12 +234,26 @@ static void log_algo(const char* what, int kind, int M_eff, int N, int K, const 
                  what, kind, M_eff, N, K, id, tile, splitk, red, fast_accum ? 1 : 0);
 }
 
+// Rows per call on the FP8 scalar->fp32 path: its fp32 accumulator is capped at MAX_ACC_SCRATCH_BYTES.
+static int fp8_scalar_max_rows(int N) {
+    int max_rows = static_cast<int>(MAX_ACC_SCRATCH_BYTES / (static_cast<size_t>(N) * sizeof(float)));
+    max_rows = (max_rows / 16) * 16;
+    return max_rows < 16 ? 16 : max_rows;
+}
+
+// Largest M a plan of this kind and N is ever built for; the shared algorithm is chosen there so every smaller
+// M is within what was validated (an algorithm picked at a small M can need more workspace than we have at a
+// large one). The outer-vector path is not chunked: it sees up to a full prefill (16,384 tokens by default).
+static int shared_algo_reference_m(int kind, int N) {
+    return kind == 3 ? fp8_scalar_max_rows(N) : 16384;
+}
+
 // Picks the algorithm for an FP8 plan. Batch invariance: one cuBLASLt algorithm per (kind, N, K), chosen at a
 // fixed reference M and reused for every M. Per-M heuristics pick different kernels (tile shape, split-K) for
 // different batch sizes, which changes each output element's summation order, so a token's result would
 // depend on what else was batched with it. FP8's coarse rounding then amplifies those last-bit differences.
 static bool select_shared_fp8_algo(TuskCublasCtx* ctx, int kind, int M_eff, int N, int K, CachedPlan& plan) {
-    constexpr int M_REF = 256;
+    const int M_REF = shared_algo_reference_m(kind, N);
     ShapeKey skey{kind, N, K};
     auto it = ctx->shared_algos.find(skey);
     if (it == ctx->shared_algos.end()) {
@@ -666,9 +680,7 @@ int tusk_gemm_fp8_w8a8(
 #endif
 
     // Scalar-1.0 -> FP32 fallback path (always enforces 64 MiB MAX_ACC_SCRATCH_BYTES cap!)
-    int max_rows = static_cast<int>(MAX_ACC_SCRATCH_BYTES / (static_cast<size_t>(N) * sizeof(float)));
-    max_rows = (max_rows / 16) * 16;
-    if (max_rows < 16) max_rows = 16;
+    int max_rows = fp8_scalar_max_rows(N);
 
     for (int m0 = 0; m0 < M; m0 += max_rows) {
         int mc = (M - m0 < max_rows) ? (M - m0) : max_rows;
