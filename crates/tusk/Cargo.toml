@@ -14,7 +14,7 @@ rocm = ["dep:rocm-rs"]
 [dependencies]
 anyhow = "1"
 axum = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 blake3 = "1"
 # CUDA driver, cuBLAS and cuBLASLt bindings. Loaded at run time (dlopen), so the build needs no
 # CUDA libraries; `nvrtc` only enables module loading from embedded images (NVRTC is never called).
