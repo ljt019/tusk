@@ -1,8 +1,8 @@
 mod cache;
 mod config;
-mod gpu;
 mod engine;
 mod gemm_tune;
+mod gpu;
 mod media;
 mod metrics;
 mod prompt;

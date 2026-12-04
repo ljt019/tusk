@@ -862,15 +862,7 @@ impl BlasContext {
         }
         let inner = self.inner.borrow();
         let acc = inner.acc_i32.as_ref().unwrap().slice(..m * n);
-        gpu::quant::dequant_i32_to_bf16(
-            acc,
-            sx.slice(..m),
-            sw,
-            y.slice_mut(..m * n),
-            m,
-            n,
-            stream,
-        )
+        gpu::quant::dequant_i32_to_bf16(acc, sx.slice(..m), sw, y.slice_mut(..m * n), m, n, stream)
     }
 
     fn fp8_scalar_chunk(
@@ -904,15 +896,7 @@ impl BlasContext {
         let inner = self.inner.borrow();
         let acc = inner.acc_f32.as_ref().unwrap().slice(..m * n);
         // The scalar path consumes the original per-row scales directly.
-        gpu::quant::dequant_f32_to_bf16(
-            acc,
-            sx.slice(..m),
-            sw,
-            y.slice_mut(..m * n),
-            m,
-            n,
-            stream,
-        )
+        gpu::quant::dequant_f32_to_bf16(acc, sx.slice(..m), sw, y.slice_mut(..m * n), m, n, stream)
     }
 
     /// The cuBLASLt outer-vector-scaled FP8 path. `false` when this shape should use the scalar

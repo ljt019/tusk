@@ -1,7 +1,7 @@
 //! Host launchers for crates/tusk-kernels/src/quant.rs.
 
 use super::launch::{Dim3, kernels};
-use super::{DeviceView, DeviceViewMut, DevPtr, Stream, bf16, check_len, dev_ptr};
+use super::{DevPtr, DeviceView, DeviceViewMut, Stream, bf16, check_len, dev_ptr};
 use anyhow::{Result, bail};
 
 /// Maximum Hadamard block size along K (largest power-of-two factor of K up to this limit).

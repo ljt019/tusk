@@ -2,7 +2,9 @@
 
 use super::launch::{Dim3, kernels};
 use super::norm::QuantOut;
-use super::{DeviceView, DeviceViewMut, DevPtr, RowIndices, Stream, bf16, check_len, dev_ptr, opt_ptr};
+use super::{
+    DevPtr, DeviceView, DeviceViewMut, RowIndices, Stream, bf16, check_len, dev_ptr, opt_ptr,
+};
 use crate::weights::QuantMode;
 use anyhow::{Result, bail};
 

@@ -15,22 +15,70 @@ macro_rules! for_16 {
     ($idx:ident => $body:block) => {{
         #[allow(non_upper_case_globals)]
         {
-            { const $idx: usize = 0; $body }
-            { const $idx: usize = 1; $body }
-            { const $idx: usize = 2; $body }
-            { const $idx: usize = 3; $body }
-            { const $idx: usize = 4; $body }
-            { const $idx: usize = 5; $body }
-            { const $idx: usize = 6; $body }
-            { const $idx: usize = 7; $body }
-            { const $idx: usize = 8; $body }
-            { const $idx: usize = 9; $body }
-            { const $idx: usize = 10; $body }
-            { const $idx: usize = 11; $body }
-            { const $idx: usize = 12; $body }
-            { const $idx: usize = 13; $body }
-            { const $idx: usize = 14; $body }
-            { const $idx: usize = 15; $body }
+            {
+                const $idx: usize = 0;
+                $body
+            }
+            {
+                const $idx: usize = 1;
+                $body
+            }
+            {
+                const $idx: usize = 2;
+                $body
+            }
+            {
+                const $idx: usize = 3;
+                $body
+            }
+            {
+                const $idx: usize = 4;
+                $body
+            }
+            {
+                const $idx: usize = 5;
+                $body
+            }
+            {
+                const $idx: usize = 6;
+                $body
+            }
+            {
+                const $idx: usize = 7;
+                $body
+            }
+            {
+                const $idx: usize = 8;
+                $body
+            }
+            {
+                const $idx: usize = 9;
+                $body
+            }
+            {
+                const $idx: usize = 10;
+                $body
+            }
+            {
+                const $idx: usize = 11;
+                $body
+            }
+            {
+                const $idx: usize = 12;
+                $body
+            }
+            {
+                const $idx: usize = 13;
+                $body
+            }
+            {
+                const $idx: usize = 14;
+                $body
+            }
+            {
+                const $idx: usize = 15;
+                $body
+            }
         }
     }};
 }
@@ -48,7 +96,9 @@ unsafe fn ld16_bf(p: *const u16) -> [u16; 16] {
     unsafe {
         let a = ld4(p);
         let b = ld4(p.add(8));
-        core::mem::transmute::<[u32; 8], [u16; 16]>([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+        core::mem::transmute::<[u32; 8], [u16; 16]>([
+            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],
+        ])
     }
 }
 
@@ -89,7 +139,8 @@ unsafe fn load_vt_tile_d256(s_vt: *mut u16, v_src: *const u16, row_stride: usize
         while idx < total_vec {
             let row = idx >> 5;
             let col8 = (idx & 31) << 3;
-            let v: [u16; 8] = core::mem::transmute(ld4(v_src.add(row as usize * row_stride + col8 as usize)));
+            let v: [u16; 8] =
+                core::mem::transmute(ld4(v_src.add(row as usize * row_stride + col8 as usize)));
             for c in 0..8usize {
                 *s_vt.add(((col8 as usize) + c) * VT_STRIDE as usize + row as usize) = v[c];
             }

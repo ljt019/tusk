@@ -2,7 +2,7 @@
 
 use super::launch::kernels;
 use super::{
-    DeviceView, DeviceViewMut, DevPtr, PtrTable, SeqLens, Stream, TokToBranch, bf16, check_len,
+    DevPtr, DeviceView, DeviceViewMut, PtrTable, SeqLens, Stream, TokToBranch, bf16, check_len,
     dev_ptr, opt_ptr,
 };
 use anyhow::{Result, bail};

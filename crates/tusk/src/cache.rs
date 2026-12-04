@@ -1,7 +1,7 @@
 use crate::config::TextConfig;
 use crate::gpu::{
-    ByteSlab, DeviceBuf, DeviceView, DeviceViewMut, PackedPtrs, PrefixLens, PtrPacker, PtrSlot, Stream,
-    bf16,
+    ByteSlab, DeviceBuf, DeviceView, DeviceViewMut, PackedPtrs, PrefixLens, PtrPacker, PtrSlot,
+    Stream, bf16,
 };
 use anyhow::{Result, bail};
 use std::collections::HashSet;

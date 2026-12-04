@@ -313,10 +313,29 @@ const FP8_SM120: [[i32; 8]; NUM_SHAPES] = [
 #[cfg(feature = "cuda")]
 const FP8_DEFAULT: [i32; 8] = [15, 15, 10, 17, 14, 14, 14, 14];
 
-/// Default RDNA 3.5 (`gfx1151`) INT8 selection table (replaced with measured `tusk tune-gemm`
-/// entries after benchmarking on Strix Halo).
+/// Measured RDNA 3.5 (`gfx1151`) INT8 selection table (`tusk tune-gemm` on AMD Radeon 8060S /
+/// Strix Halo, ROCm 7.2.4, weights streamed from unified DRAM).
 #[cfg(feature = "rocm")]
-const INT8_GFX1151: [[i32; 8]; NUM_SHAPES] = [[11, 10, 0, 0, 2, 2, 2, 2]; NUM_SHAPES];
+const INT8_GFX1151: [[i32; 8]; NUM_SHAPES] = [
+    // elephant-1
+    [9, 12, 10, 10, 13, 13, 1, 1],
+    [9, 12, 10, 10, 13, 13, 1, 1],
+    [8, 9, 1, CUBLAS, 13, 13, 0, 1],
+    [9, 12, 10, 13, 13, 1, 1, 1],
+    [9, 9, 1, 9, 13, 13, 7, 7],
+    // joey-1
+    [9, 12, 10, 10, 13, 1, 1, 7],
+    [11, 12, 10, 10, 5, 1, 7, 7],
+    [12, 5, CUBLAS, 1, 13, 10, 7, 1],
+    [9, 12, 10, 13, 13, 1, 1, 7],
+    [10, 10, 1, 1, 1, 13, 7, 7],
+    // mammoth-1
+    [10, 10, 13, 13, 1, 1, 7, 7],
+    [9, 9, 9, 13, 1, 1, 7, 7],
+    [10, 9, 9, 9, 13, 1, 7, 7],
+    [9, 9, 13, 13, 1, 1, 7, 7],
+    [11, 9, 1, 9, 1, 2, 7, 7],
+];
 
 /// Per-device tuning (`tusk tune-gemm`) installs its measured choices here; UNSET falls back to
 /// the built-in tables. Indices: [fp8][shape][bucket].

@@ -11,7 +11,12 @@ use std::collections::HashMap;
 
 /// RoPE inverse frequencies on the device, one buffer per (length, rotary width, theta), uploaded
 /// on first use and kept for the life of the process.
-fn inv_freq(stream: &Stream, n: usize, denom: usize, theta: f64) -> Result<DeviceView<'static, f32>> {
+fn inv_freq(
+    stream: &Stream,
+    n: usize,
+    denom: usize,
+    theta: f64,
+) -> Result<DeviceView<'static, f32>> {
     static CACHE: Mutex<Option<HashMap<(usize, usize, u64), &'static DeviceBuf<f32>>>> =
         Mutex::new(None);
     let mut cache = CACHE.lock();

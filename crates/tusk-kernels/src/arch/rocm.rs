@@ -165,11 +165,7 @@ fn f32_to_e4m3_byte(x: f32) -> u8 {
     let round_bit = (mant_f >> 20) & 1;
     let rounded = mant_f + 0x0007_ffff + round_bit;
     let m3 = rounded >> 20;
-    let (e_out, m_out) = if m3 >= 8 {
-        (e + 1, 0u32)
-    } else {
-        (e, m3)
-    };
+    let (e_out, m_out) = if m3 >= 8 { (e + 1, 0u32) } else { (e, m3) };
     if e_out >= 15 && m_out >= 7 {
         sign | 0x7e
     } else {

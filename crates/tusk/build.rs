@@ -250,7 +250,11 @@ fn build_rocm_kernels() {
 
     let release_dir = target_dir.join("amdgcn-amd-amdhsa/release");
     let elf = release_dir.join("tusk_kernels.elf");
-    assert!(elf.exists(), "ROCm kernel build produced no {}", elf.display());
+    assert!(
+        elf.exists(),
+        "ROCm kernel build produced no {}",
+        elf.display()
+    );
     std::fs::copy(&elf, out_dir.join("tusk_kernels.hsaco")).unwrap();
 
     // Locate the emitted LLVM IR for tusk_kernels in deps/.
@@ -265,11 +269,7 @@ fn build_rocm_kernels() {
                     .is_some_and(|n| n.starts_with("tusk_kernels"))
         })
         .collect();
-    ll_files.sort_by_key(|p| {
-        std::fs::metadata(p)
-            .and_then(|m| m.modified())
-            .ok()
-    });
+    ll_files.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
     let ll = ll_files
         .pop()
         .unwrap_or_else(|| panic!("no tusk_kernels*.ll found in {}", deps_dir.display()));
@@ -415,11 +415,13 @@ fn parse_amdgpu_llvm_ir(ll: &Path) -> (BTreeMap<String, Vec<ParamTy>>, BTreeMap<
             let bytes = if rest.contains("zeroinitializer") {
                 [0u8; 4]
             } else {
-                let cstart = rest
-                    .find("c\"")
-                    .unwrap_or_else(|| panic!("unexpected __tusk_lds initializer for {kname}: {trimmed}"));
+                let cstart = rest.find("c\"").unwrap_or_else(|| {
+                    panic!("unexpected __tusk_lds initializer for {kname}: {trimmed}")
+                });
                 let after = &rest[cstart + 2..];
-                let cend = after.find('"').expect("unterminated c\"...\" in __tusk_lds");
+                let cend = after
+                    .find('"')
+                    .expect("unterminated c\"...\" in __tusk_lds");
                 parse_llvm_c_bytes(&after[..cend], kname)
             };
             lds.insert(kname.to_string(), u32::from_le_bytes(bytes));

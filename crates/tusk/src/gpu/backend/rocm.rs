@@ -597,11 +597,7 @@ pub fn memcpy_htod<T: Pod>(
     stream.synchronize()
 }
 
-pub fn memcpy_dtoh<T: Pod>(
-    stream: &Stream,
-    src: &DeviceView<'_, T>,
-    dst: &mut [T],
-) -> Result<()> {
+pub fn memcpy_dtoh<T: Pod>(stream: &Stream, src: &DeviceView<'_, T>, dst: &mut [T]) -> Result<()> {
     bind_context()?;
     let bytes = std::mem::size_of_val(dst);
     if bytes == 0 {
@@ -998,7 +994,10 @@ impl BlasContext {
                 }
             }
         }
-        self.inner.borrow_mut().bf16_solutions.insert((n, k), chosen);
+        self.inner
+            .borrow_mut()
+            .bf16_solutions
+            .insert((n, k), chosen);
         chosen
     }
 

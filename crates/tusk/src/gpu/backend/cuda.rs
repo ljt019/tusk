@@ -124,11 +124,7 @@ pub fn memcpy_htod<T: Pod>(
     Ok(())
 }
 
-pub fn memcpy_dtoh<T: Pod>(
-    stream: &Stream,
-    src: &DeviceView<'_, T>,
-    dst: &mut [T],
-) -> Result<()> {
+pub fn memcpy_dtoh<T: Pod>(stream: &Stream, src: &DeviceView<'_, T>, dst: &mut [T]) -> Result<()> {
     stream.memcpy_dtoh(&src.slice(..dst.len()), dst)?;
     Ok(())
 }

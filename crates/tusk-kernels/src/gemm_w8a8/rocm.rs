@@ -59,34 +59,84 @@ unsafe fn ld_smem16(p: *const u8) -> [u32; 4] {
 /// Compile-time unroll over small literal counts so LLVM SROA keeps `acc` and prefetch buffers in
 /// VGPRs with zero scratch stack traffic.
 macro_rules! for_lit {
-    ($v:ident in 0..1 => $body:block) => {{ #[allow(non_upper_case_globals)] { { const $v: usize = 0; $body } } }};
+    ($v:ident in 0..1 => $body:block) => {{
+        #[allow(non_upper_case_globals)]
+        {
+            {
+                const $v: usize = 0;
+                $body
+            }
+        }
+    }};
     ($v:ident in 0..2 => $body:block) => {{
         #[allow(non_upper_case_globals)]
         {
-            { const $v: usize = 0; $body }
-            { const $v: usize = 1; $body }
+            {
+                const $v: usize = 0;
+                $body
+            }
+            {
+                const $v: usize = 1;
+                $body
+            }
         }
     }};
     ($v:ident in 0..4 => $body:block) => {{
         #[allow(non_upper_case_globals)]
         {
-            { const $v: usize = 0; $body }
-            { const $v: usize = 1; $body }
-            { const $v: usize = 2; $body }
-            { const $v: usize = 3; $body }
+            {
+                const $v: usize = 0;
+                $body
+            }
+            {
+                const $v: usize = 1;
+                $body
+            }
+            {
+                const $v: usize = 2;
+                $body
+            }
+            {
+                const $v: usize = 3;
+                $body
+            }
         }
     }};
     ($v:ident in 0..8 => $body:block) => {{
         #[allow(non_upper_case_globals)]
         {
-            { const $v: usize = 0; $body }
-            { const $v: usize = 1; $body }
-            { const $v: usize = 2; $body }
-            { const $v: usize = 3; $body }
-            { const $v: usize = 4; $body }
-            { const $v: usize = 5; $body }
-            { const $v: usize = 6; $body }
-            { const $v: usize = 7; $body }
+            {
+                const $v: usize = 0;
+                $body
+            }
+            {
+                const $v: usize = 1;
+                $body
+            }
+            {
+                const $v: usize = 2;
+                $body
+            }
+            {
+                const $v: usize = 3;
+                $body
+            }
+            {
+                const $v: usize = 4;
+                $body
+            }
+            {
+                const $v: usize = 5;
+                $body
+            }
+            {
+                const $v: usize = 6;
+                $body
+            }
+            {
+                const $v: usize = 7;
+                $body
+            }
         }
     }};
 }

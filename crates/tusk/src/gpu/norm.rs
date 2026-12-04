@@ -1,7 +1,7 @@
 //! Host launchers for crates/tusk-kernels/src/norm.rs.
 
 use super::launch::kernels;
-use super::{DeviceView, DeviceViewMut, DevPtr, Stream, bf16, check_len, dev_ptr, opt_ptr};
+use super::{DevPtr, DeviceView, DeviceViewMut, Stream, bf16, check_len, dev_ptr, opt_ptr};
 use crate::weights::QuantMode;
 use anyhow::{Result, bail};
 
