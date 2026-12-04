@@ -34,11 +34,6 @@ use tracing::{info, warn};
 /// metadata bounded to ~9 MiB regardless of how many tiny branches arrive together).
 pub const MAX_MICROBATCH_BRANCHES: usize = 512;
 
-/// Maximum summed prefix tokens packed into a single ragged multi-prefix prefill pass.
-/// Above this token count GEMMs are already compute-bound on Ada/Ampere/Blackwell, so larger
-/// prefixes run solo via the untouched single-prefix path with zero added latency.
-pub const PREFILL_BATCH_TOKEN_CAP: usize = 2048;
-
 /// Outcome of [`ElephantEngine::prefill_cold_prefixes`].
 pub enum PrefillBatchOutcome {
     /// All requested prefixes were prefilled and committed to the prefix slab.
@@ -1000,10 +995,15 @@ impl ElephantEngine {
             fork_max_abs_diff: None,
         };
 
+        let prefill_cap = cuda::gemm_w8a8::prefill_batch_token_cap(
+            gpu.sm_code(),
+            weights.quant_mode == QuantMode::Fp8,
+        )
+        .min(scratch.cap_tokens);
         info!(
             "ElephantEngine ready in {:.2}s | sm_{} | quant={} | fp8_outer_vec={} | attn={} | \
              vram={:.2} GiB (weights={:.2}, scratch={:.2}, prefix_pool={:.2}, util={:.2}) | \
-             max_branch_tokens={}",
+             max_branch_tokens={} | prefill_batch_cap={}",
             t0.elapsed().as_secs_f64(),
             info.sm_code,
             info.quant_mode,
@@ -1015,6 +1015,7 @@ impl ElephantEngine {
             info.prefix_pool_bytes as f64 / gib,
             info.gpu_memory_utilization,
             ecfg.max_branch_tokens,
+            prefill_cap,
         );
 
         // Seal CUDA allocations BEFORE the fork self-check so startup itself verifies zero
@@ -1318,9 +1319,14 @@ impl ElephantEngine {
         self.prefix_cache.can_fit(key, prefix_len)
     }
 
-    /// Maximum total tokens packed into one ragged multi-prefix prefill pass.
+    /// Maximum total tokens packed into one ragged multi-prefix prefill pass (tuned per GPU via
+    /// `tusk tune-gemm`, falling back to built-in per-SM defaults, clamped to scratch capacity).
     pub fn prefill_batch_token_cap(&self) -> usize {
-        PREFILL_BATCH_TOKEN_CAP.min(self.scratch.cap_tokens)
+        cuda::gemm_w8a8::prefill_batch_token_cap(
+            self.gpu.sm_code(),
+            self.weights.quant_mode == QuantMode::Fp8,
+        )
+        .min(self.scratch.cap_tokens)
     }
 
     /// Maximum number of distinct prefixes packed into one ragged prefill pass.

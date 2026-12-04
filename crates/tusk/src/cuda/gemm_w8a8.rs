@@ -5,7 +5,7 @@
 use super::launch::{Dim3, kernels};
 use super::{CudaView, CudaViewMut, DevPtr, Stream, bf16, check_len, dev_ptr};
 use anyhow::{Result, bail};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 /// A tile configuration: CTA BM x BN, warp WM x WN, pipeline stages, stage width in bytes of K.
 #[derive(Clone, Copy)]
@@ -275,6 +275,8 @@ const FP8_DEFAULT: [i32; 8] = [15, 15, 10, 17, 14, 14, 14, 14];
 const UNSET: i32 = -2;
 static TUNED: [[[AtomicI32; 8]; NUM_SHAPES]; 2] =
     [const { [const { [const { AtomicI32::new(UNSET) }; 8] }; NUM_SHAPES] }; 2];
+/// Per-device tuned ragged prefill token cap (`0` = unset, fall back to built-in SM default).
+static TUNED_PREFILL_CAP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
 fn choose_config(sm: i32, fp8: bool, m: i32, n: i32, k: i32) -> i32 {
     let mut bucket = 0;
@@ -421,4 +423,36 @@ pub fn set_tuned(fp8: bool, shape: usize, bucket: usize, config: Option<usize>) 
 pub fn choose(sm: i32, fp8: bool, m: i32, n: i32, k: i32) -> Option<usize> {
     let c = choose_config(sm, fp8, m, n, k);
     (c != CUBLAS).then_some(c as usize)
+}
+
+/// Built-in default ragged multi-prefix prefill token cap per SM generation when no tuned cap is
+/// installed. Chosen near the GEMM compute-bound knee so short cold prefixes pack together while
+/// longer prefixes run solo without added queue latency.
+pub const fn default_prefill_batch_token_cap(sm: i32) -> usize {
+    if sm >= 120 {
+        4096
+    } else if sm >= 89 {
+        2048
+    } else {
+        1024
+    }
+}
+
+/// Installs a per-device tuned ragged prefill token cap for INT8 (`fp8 = false`) or FP8 (`true`).
+pub fn set_tuned_prefill_cap(fp8: bool, cap: usize) -> Result<()> {
+    if cap == 0 {
+        bail!("W8A8 tuning: prefill token cap must be > 0");
+    }
+    TUNED_PREFILL_CAP[fp8 as usize].store(cap, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Active ragged multi-prefix prefill token cap (tuned value if installed, else SM default).
+pub fn prefill_batch_token_cap(sm: i32, fp8: bool) -> usize {
+    let tuned = TUNED_PREFILL_CAP[fp8 as usize].load(Ordering::Relaxed);
+    if tuned > 0 {
+        tuned
+    } else {
+        default_prefill_batch_token_cap(sm)
+    }
 }
