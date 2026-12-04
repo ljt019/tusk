@@ -3,12 +3,10 @@
 //! prefix and for ragged multi-branch suffixes, and the exact fp32 gated-delta recurrence.
 
 use crate::common::*;
-use core::ptr::addr_of_mut;
-use cuda_device::{SharedArray, kernel};
 
+gpu_kernel! {
 /// out_a[t, v] = x[t] . wa[v], out_b[t, v] = x[t] . wb[v] with a fixed-order fp32 reduction.
 /// Grid (T, V), block 128 (4 warps).
-#[kernel]
 pub unsafe fn gdn_ab_proj_bf16_kernel(
     x: *const u16,
     wa: *const u16,
@@ -19,15 +17,13 @@ pub unsafe fn gdn_ab_proj_bf16_kernel(
     v: i32,
     h: i32,
 ) {
-    static mut SA: SharedArray<f32, 4> = SharedArray::UNINIT;
-    static mut SB: SharedArray<f32, 4> = SharedArray::UNINIT;
-
     let t = bid_x();
     let vh = bid_y();
     if t >= t_count || vh >= v {
         return;
     }
     unsafe {
+        shared_mem!(gdn_ab_proj_bf16_kernel; sa: [f32; 4], sb: [f32; 4]);
         let x_row = x.add(t as usize * h as usize);
         let wa_row = wa.add(vh as usize * h as usize);
         let wb_row = wb.add(vh as usize * h as usize);
@@ -67,8 +63,6 @@ pub unsafe fn gdn_ab_proj_bf16_kernel(
         acc_a = warp_sum(acc_a);
         acc_b = warp_sum(acc_b);
 
-        let sa = addr_of_mut!(SA) as *mut f32;
-        let sb = addr_of_mut!(SB) as *mut f32;
         if lane == 0 {
             *sa.add(wid) = acc_a;
             *sb.add(wid) = acc_b;
@@ -81,6 +75,7 @@ pub unsafe fn gdn_ab_proj_bf16_kernel(
             *out_b.add(o) = to_bf((*sb + *sb.add(1)) + (*sb.add(2) + *sb.add(3)));
         }
     }
+}
 }
 
 /// Writes one conv output channel `c` of token `t` to its q/k/v destination.
@@ -106,9 +101,9 @@ unsafe fn store_qkv(
     }
 }
 
+gpu_kernel! {
 /// Causal depthwise conv1d (kernel 4) + SiLU + QKV split of a prefix; z passes through.
 /// Grid (T, channel tiles), block 256. Optionally saves the last 3 inputs as the conv state.
-#[kernel]
 pub unsafe fn gdn_conv1d_prefix_kernel(
     qkvz: *const u16,
     conv_w: *const u16,
@@ -165,11 +160,12 @@ pub unsafe fn gdn_conv1d_prefix_kernel(
         }
     }
 }
+}
 
+gpu_kernel! {
 /// Ragged multi-prefix causal depthwise conv1d (kernel 4) + SiLU + QKV split; z passes through.
 /// Grid (total_t, channel tiles), block 256. Each prefix `b` starts fresh (zero history before
 /// `cu_seqlens[b]`) and writes its last 3 raw inputs to `conv_state_ptrs[b]` (`[conv_dim, 3]`).
-#[kernel]
 pub unsafe fn gdn_conv1d_prefix_ragged_kernel(
     qkvz: *const u16,
     conv_w: *const u16,
@@ -238,10 +234,11 @@ pub unsafe fn gdn_conv1d_prefix_ragged_kernel(
         }
     }
 }
+}
 
+gpu_kernel! {
 /// Ragged multi-branch suffix conv1d + SiLU + split; history before a branch's first token comes
 /// from its prefix's saved conv state (`prefix_conv_ptrs[b]`, `[conv_dim, 3]`, or null = zeros).
-#[kernel]
 pub unsafe fn gdn_conv1d_suffix_ragged_kernel(
     qkvz: *const u16,
     conv_w: *const u16,
@@ -296,15 +293,16 @@ pub unsafe fn gdn_conv1d_suffix_ragged_kernel(
         }
     }
 }
+}
 
 const GDN_K_DIM: usize = 128;
 const GDN_V_TILE: usize = 32;
 
+gpu_kernel! {
 /// Exact fp32 gated-delta recurrence, state kept transposed in registers.
 /// head_k_dim = head_v_dim = 128; grid (branches * v_heads, 4 value tiles of 32), block 128:
 /// lane = value column within the tile, warp = 32-row chunk of k. Cross-warp sums are always
 /// `(w0 + w1) + (w2 + w3)`, so results do not depend on batching.
-#[kernel]
 pub unsafe fn gdn_recurrence_kernel(
     q: *const u16,
     k: *const u16,
@@ -322,13 +320,6 @@ pub unsafe fn gdn_recurrence_kernel(
     num_k_heads: i32,
     num_v_heads: i32,
 ) {
-    static mut S_Q: SharedArray<f32, 128> = SharedArray::UNINIT;
-    static mut S_K: SharedArray<f32, 128> = SharedArray::UNINIT;
-    static mut S_QNORM: SharedArray<f32, 4> = SharedArray::UNINIT;
-    static mut S_KNORM: SharedArray<f32, 4> = SharedArray::UNINIT;
-    static mut S_RED: SharedArray<f32, 128> = SharedArray::UNINIT; // [4 warps][32 cols]
-    static mut S_DELTA: SharedArray<f32, 32> = SharedArray::UNINIT;
-
     let bh = bid_x();
     let v_tile = bid_y();
     let b = bh / num_v_heads;
@@ -337,12 +328,14 @@ pub unsafe fn gdn_recurrence_kernel(
         return;
     }
     unsafe {
-        let s_q = addr_of_mut!(S_Q) as *mut f32;
-        let s_k = addr_of_mut!(S_K) as *mut f32;
-        let s_qnorm = addr_of_mut!(S_QNORM) as *mut f32;
-        let s_knorm = addr_of_mut!(S_KNORM) as *mut f32;
-        let s_red = addr_of_mut!(S_RED) as *mut f32;
-        let s_delta = addr_of_mut!(S_DELTA) as *mut f32;
+        shared_mem!(gdn_recurrence_kernel;
+            s_q: [f32; 128],
+            s_k: [f32; 128],
+            s_qnorm: [f32; 4],
+            s_knorm: [f32; 4],
+            s_red: [f32; 128],
+            s_delta: [f32; 32],
+        );
 
         let kh = vh / (num_v_heads / num_k_heads);
         let tid = tid() as usize;
@@ -359,8 +352,8 @@ pub unsafe fn gdn_recurrence_kernel(
         };
         if !init_ptr.is_null() {
             let head_base = init_ptr.add(vh as usize * GDN_K_DIM * GDN_K_DIM + v_col);
-            #[unroll]
             for r in 0..32 {
+                unroll!();
                 s[r] = *head_base.add((k_base + r) * GDN_K_DIM);
             }
         }
@@ -402,8 +395,8 @@ pub unsafe fn gdn_recurrence_kernel(
 
             // Phase 2: decay the state and form this warp's part of kv_mem[v_col].
             let mut kv_part = 0.0f32;
-            #[unroll]
             for r in 0..32 {
+                unroll!();
                 s[r] *= decay;
                 kv_part += s[r] * (*s_k.add(k_base + r) * k_inv);
             }
@@ -424,8 +417,8 @@ pub unsafe fn gdn_recurrence_kernel(
             // Phase 4: rank-1 update and this warp's part of o_t[v_col].
             let d_val = *s_delta.add(lane);
             let mut o_part = 0.0f32;
-            #[unroll]
             for r in 0..32 {
+                unroll!();
                 let kn = *s_k.add(k_base + r) * k_inv;
                 let qn = *s_q.add(k_base + r) * q_scale;
                 s[r] += kn * d_val;
@@ -447,8 +440,8 @@ pub unsafe fn gdn_recurrence_kernel(
             let dst = *final_state_ptrs.add(b as usize);
             if !dst.is_null() {
                 let dst_base = dst.add(vh as usize * GDN_K_DIM * GDN_K_DIM + v_col);
-                #[unroll]
                 for r in 0..32 {
+                    unroll!();
                     *dst_base.add((k_base + r) * GDN_K_DIM) = s[r];
                 }
             }
@@ -456,10 +449,11 @@ pub unsafe fn gdn_recurrence_kernel(
             let dst_base = final_state_out.add(
                 (b as usize * num_v_heads as usize + vh as usize) * GDN_K_DIM * GDN_K_DIM + v_col,
             );
-            #[unroll]
             for r in 0..32 {
+                unroll!();
                 *dst_base.add((k_base + r) * GDN_K_DIM) = s[r];
             }
         }
     }
+}
 }

@@ -4,20 +4,33 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "tusk's GPU kernels, written in Rust and compiled to PTX by cuda-oxide"
+description = "tusk's GPU kernels, written in Rust and compiled to CUDA PTX (cuda-oxide) or ROCm AMDGCN HSACO (rustc)"
 
-# Built on its own by tusk's build.rs (`cargo oxide build`), never as part of tusk's workspace:
-# it needs the pinned toolchain and codegen backend that cuda-oxide provides.
+# Built on its own by tusk's build.rs, never as part of tusk's host workspace.
 [workspace]
 
+[lib]
+name = "tusk_kernels"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[[bin]]
+name = "tusk-kernels"
+path = "src/main.rs"
+
 [dependencies]
-cuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "32b93c104dc6e6445a9884f8e16f4862f2da951f" }
-# Only for `libm::erff`, which cuda-oxide lowers to libdevice `__nv_erff`.
+cuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "32b93c104dc6e6445a9884f8e16f4862f2da951f", optional = true }
+# Shared math (erff, expf, log1pf, sincosf on no_std amdgcn; erff -> __nv_erff on cuda-oxide).
 libm = "=0.2.16"
 
 [profile.release]
+opt-level = 3
+lto = true
 debug = false
 
 [features]
-# FP8 conversions and tensor-core MMAs (sm_89+); build.rs enables it for the sm_89 PTX.
+default = ["cuda"]
+cuda = ["dep:cuda-device"]
+rocm = []
+# FP8 conversions and tensor-core MMAs (CUDA sm_89+); build.rs enables it for the sm_89 PTX.
 fp8 = []

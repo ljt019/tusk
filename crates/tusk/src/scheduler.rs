@@ -34,7 +34,7 @@ pub struct WorkerStats {
 
 fn worker_stats(engine: &ElephantEngine) -> WorkerStats {
     let (gpu_free_bytes, gpu_total_bytes) =
-        crate::cuda::mem_info_raw().unwrap_or((0, engine.gpu.total_bytes));
+        crate::gpu::mem_info_raw().unwrap_or((0, engine.gpu.total_bytes));
     WorkerStats {
         cache: engine.cache_stats(),
         gpu_free_bytes,
@@ -71,7 +71,7 @@ impl BatchScheduler {
             .spawn(move || {
                 // The current CUDA device is per-thread and defaults to 0; select the engine's.
                 let device_id = engine.gpu.device_id;
-                if let Err(e) = crate::cuda::context() {
+                if let Err(e) = crate::gpu::context() {
                     error!("GPU worker could not select device {device_id}: {e:#}");
                     return;
                 }

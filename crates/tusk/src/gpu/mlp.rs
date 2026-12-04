@@ -2,15 +2,15 @@
 
 use super::launch::{Dim3, kernels};
 use super::norm::QuantOut;
-use super::{CudaView, CudaViewMut, DevPtr, RowIndices, Stream, bf16, check_len, dev_ptr, opt_ptr};
+use super::{DeviceView, DeviceViewMut, DevPtr, RowIndices, Stream, bf16, check_len, dev_ptr, opt_ptr};
 use crate::weights::QuantMode;
 use anyhow::{Result, bail};
 
 /// `silu(gate) * up` of `gate_up` rows `[gate | up]` (each `inter` wide), to bf16 `out` and/or
 /// a fused per-row quantization (rows `[m, m_pad)` zeroed).
 pub fn swiglu_quant(
-    gate_up: CudaView<bf16>,
-    out: Option<CudaViewMut<bf16>>,
+    gate_up: DeviceView<bf16>,
+    out: Option<DeviceViewMut<bf16>>,
     quant: Option<QuantOut>,
     m: usize,
     m_pad: usize,
@@ -70,8 +70,8 @@ pub enum Gelu {
 /// `x[m, n] = gelu(x[m, n] + bias[n])` in place.
 pub fn gelu_bias(
     kind: Gelu,
-    x: CudaViewMut<bf16>,
-    bias: CudaView<bf16>,
+    x: DeviceViewMut<bf16>,
+    bias: DeviceView<bf16>,
     m: usize,
     n: usize,
     stream: &Stream,
@@ -111,9 +111,9 @@ pub fn gelu_bias(
 
 /// `out[t] = table[token_ids[t]]` (ids outside the vocabulary give zero rows).
 pub fn embed_gather(
-    table: CudaView<bf16>,
-    token_ids: CudaView<u32>,
-    out: CudaViewMut<bf16>,
+    table: DeviceView<bf16>,
+    token_ids: DeviceView<u32>,
+    out: DeviceViewMut<bf16>,
     t: usize,
     h: usize,
     vocab_size: usize,
@@ -141,8 +141,8 @@ pub fn embed_gather(
 
 /// `prefix_embeds[vis_positions[i]] = vis_embeds[i]`.
 pub fn scatter_vision_embeds(
-    prefix_embeds: CudaViewMut<bf16>,
-    vis_embeds: CudaView<bf16>,
+    prefix_embeds: DeviceViewMut<bf16>,
+    vis_embeds: DeviceView<bf16>,
     vis_positions: &RowIndices,
     n_vis: usize,
     h: usize,
@@ -181,11 +181,11 @@ pub fn scatter_vision_embeds(
 
 /// For each branch, RMSNorm (fp32 out) of row `end_indices[b]` of `residual (+ delta)`.
 pub fn gather_final_norm(
-    residual: CudaView<bf16>,
-    delta: Option<CudaView<bf16>>,
-    norm_w: CudaView<bf16>,
+    residual: DeviceView<bf16>,
+    delta: Option<DeviceView<bf16>>,
+    norm_w: DeviceView<bf16>,
     end_indices: &RowIndices,
-    out: CudaViewMut<f32>,
+    out: DeviceViewMut<f32>,
     b: usize,
     h: usize,
     eps: f32,
@@ -220,9 +220,9 @@ pub fn gather_final_norm(
 
 /// `logits[b, s] = h[b] . slot_w[s]` in fp32.
 pub fn slot_readout(
-    h_f32: CudaView<f32>,
-    slot_w: CudaView<f32>,
-    logits: CudaViewMut<f32>,
+    h_f32: DeviceView<f32>,
+    slot_w: DeviceView<f32>,
+    logits: DeviceViewMut<f32>,
     b: usize,
     n_slots: usize,
     h: usize,
@@ -250,8 +250,8 @@ pub fn slot_readout(
 
 /// Rounds the first `n` fp32 values to bf16.
 pub fn f32_to_bf16(
-    src: CudaView<f32>,
-    dst: CudaViewMut<bf16>,
+    src: DeviceView<f32>,
+    dst: DeviceViewMut<bf16>,
     n: usize,
     stream: &Stream,
 ) -> Result<()> {

@@ -1,7 +1,7 @@
 //! Host launchers for crates/tusk-kernels/src/norm.rs.
 
 use super::launch::kernels;
-use super::{CudaView, CudaViewMut, DevPtr, Stream, bf16, check_len, dev_ptr, opt_ptr};
+use super::{DeviceView, DeviceViewMut, DevPtr, Stream, bf16, check_len, dev_ptr, opt_ptr};
 use crate::weights::QuantMode;
 use anyhow::{Result, bail};
 
@@ -9,8 +9,8 @@ use anyhow::{Result, bail};
 /// `scales` `[m_pad]`; rows `[m, m_pad)` are zeroed.
 pub struct QuantOut<'a> {
     pub mode: QuantMode,
-    pub q: CudaViewMut<'a, u8>,
-    pub scales: CudaViewMut<'a, f32>,
+    pub q: DeviceViewMut<'a, u8>,
+    pub scales: DeviceViewMut<'a, f32>,
 }
 
 fn quant_parts(
@@ -35,10 +35,10 @@ fn quant_parts(
 /// Zero-centered RMSNorm (`x * rsqrt(mean(x^2) + eps) * (1 + w)`) of `residual` rows, after an
 /// optional fused `residual += delta`, writing bf16 `out` and/or a quantized copy.
 pub fn rmsnorm_zc_fused(
-    residual: CudaViewMut<bf16>,
-    delta: Option<CudaView<bf16>>,
-    weight: CudaView<bf16>,
-    out: Option<CudaViewMut<bf16>>,
+    residual: DeviceViewMut<bf16>,
+    delta: Option<DeviceView<bf16>>,
+    weight: DeviceView<bf16>,
+    out: Option<DeviceViewMut<bf16>>,
     quant: Option<QuantOut>,
     m: usize,
     m_pad: usize,
@@ -83,10 +83,10 @@ pub fn rmsnorm_zc_fused(
 
 /// Gated RMSNorm (`w * norm(x) * silu(z)`, per value head) with an optional fused quantization.
 pub fn rmsnorm_gated_quant(
-    x: CudaView<bf16>,
-    z: CudaView<bf16>,
-    weight: CudaView<bf16>,
-    out: Option<CudaViewMut<bf16>>,
+    x: DeviceView<bf16>,
+    z: DeviceView<bf16>,
+    weight: DeviceView<bf16>,
+    out: Option<DeviceViewMut<bf16>>,
     quant: Option<QuantOut>,
     m: usize,
     m_pad: usize,
@@ -134,10 +134,10 @@ pub fn rmsnorm_gated_quant(
 
 /// LayerNorm with weight and bias over rows of `h`.
 pub fn layernorm(
-    x: CudaView<bf16>,
-    weight: CudaView<bf16>,
-    bias: CudaView<bf16>,
-    out: CudaViewMut<bf16>,
+    x: DeviceView<bf16>,
+    weight: DeviceView<bf16>,
+    bias: DeviceView<bf16>,
+    out: DeviceViewMut<bf16>,
     m: usize,
     h: usize,
     eps: f32,
@@ -167,8 +167,8 @@ pub fn layernorm(
 
 /// `dst[i] += src[i]` for the first `n` elements.
 pub fn add_inplace(
-    dst: CudaViewMut<bf16>,
-    src: CudaView<bf16>,
+    dst: DeviceViewMut<bf16>,
+    src: DeviceView<bf16>,
     n: usize,
     stream: &Stream,
 ) -> Result<()> {
@@ -191,8 +191,8 @@ pub fn add_inplace(
 
 /// `x[m, n] += bias[n]`.
 pub fn add_bias(
-    x: CudaViewMut<bf16>,
-    bias: CudaView<bf16>,
+    x: DeviceViewMut<bf16>,
+    bias: DeviceView<bf16>,
     m: usize,
     n: usize,
     stream: &Stream,

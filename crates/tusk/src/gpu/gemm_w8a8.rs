@@ -3,7 +3,7 @@
 //! (`tusk tune-gemm`), and the launchers.
 
 use super::launch::{Dim3, kernels};
-use super::{CudaView, CudaViewMut, DevPtr, Stream, bf16, check_len, dev_ptr};
+use super::{DevPtr, DeviceView, DeviceViewMut, Stream, bf16, check_len, dev_ptr};
 use anyhow::{Result, bail};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
@@ -39,7 +39,9 @@ const fn c(bm: u32, bn: u32, wm: u32, wn: u32, stages: u32, bks: u32) -> Config 
 }
 
 /// Candidate configurations, indexed by config id (the kernels are `gemm_w8a8_{i8,f8}_c{id}`;
-/// keep in step with `gemm_configs!` in kernels/src/gemm_w8a8.rs). All give bit-identical results.
+/// keep in step with `gemm_configs!` in `crates/tusk-kernels/src/gemm_w8a8/{cuda,rocm}.rs`).
+/// All give bit-identical results.
+#[cfg(feature = "cuda")]
 const CONFIGS: [Config; 18] = [
     c(64, 128, 64, 32, 4, 64),
     c(128, 128, 64, 32, 4, 64),
@@ -60,6 +62,23 @@ const CONFIGS: [Config; 18] = [
     c(256, 64, 64, 32, 4, 64),
     c(128, 64, 64, 32, 4, 128),
 ];
+#[cfg(feature = "rocm")]
+const CONFIGS: [Config; 14] = [
+    c(64, 128, 32, 64, 2, 64),
+    c(128, 128, 64, 32, 2, 64),
+    c(128, 128, 32, 64, 2, 64),
+    c(128, 256, 64, 64, 2, 64),
+    c(128, 128, 64, 64, 2, 64),
+    c(64, 64, 32, 32, 2, 64),
+    c(32, 64, 16, 32, 2, 64),
+    c(64, 256, 32, 64, 2, 64),
+    c(32, 128, 16, 64, 2, 64),
+    c(64, 128, 32, 64, 2, 128),
+    c(32, 64, 16, 32, 2, 128),
+    c(16, 128, 16, 32, 2, 128),
+    c(16, 64, 16, 16, 2, 128),
+    c(128, 64, 64, 32, 2, 64),
+];
 const NUM_CONFIGS: usize = CONFIGS.len();
 
 type GemmLauncher = fn(
@@ -77,6 +96,7 @@ type GemmLauncher = fn(
     i32,
 ) -> Result<()>;
 
+#[cfg(feature = "cuda")]
 const INT8_LAUNCHERS: [GemmLauncher; NUM_CONFIGS] = [
     kernels::gemm_w8a8_i8_c0,
     kernels::gemm_w8a8_i8_c1,
@@ -96,6 +116,23 @@ const INT8_LAUNCHERS: [GemmLauncher; NUM_CONFIGS] = [
     kernels::gemm_w8a8_i8_c15,
     kernels::gemm_w8a8_i8_c16,
     kernels::gemm_w8a8_i8_c17,
+];
+#[cfg(feature = "rocm")]
+const INT8_LAUNCHERS: [GemmLauncher; NUM_CONFIGS] = [
+    kernels::gemm_w8a8_i8_c0,
+    kernels::gemm_w8a8_i8_c1,
+    kernels::gemm_w8a8_i8_c2,
+    kernels::gemm_w8a8_i8_c3,
+    kernels::gemm_w8a8_i8_c4,
+    kernels::gemm_w8a8_i8_c5,
+    kernels::gemm_w8a8_i8_c6,
+    kernels::gemm_w8a8_i8_c7,
+    kernels::gemm_w8a8_i8_c8,
+    kernels::gemm_w8a8_i8_c9,
+    kernels::gemm_w8a8_i8_c10,
+    kernels::gemm_w8a8_i8_c11,
+    kernels::gemm_w8a8_i8_c12,
+    kernels::gemm_w8a8_i8_c13,
 ];
 
 #[cfg(tusk_has_fp8_kernels)]
@@ -168,6 +205,7 @@ const SHAPES: [(i32, i32); NUM_SHAPES] = [
 const BUCKET_MAX: [i32; 7] = [32, 90, 181, 401, 802, 1468, 2936];
 /// The M each bucket was measured at (what tuning measures too).
 const BUCKET_M: [i32; 8] = [16, 63, 128, 256, 629, 1024, 2105, 4096];
+#[cfg(feature = "cuda")]
 const INT8_SM86: [[i32; 8]; NUM_SHAPES] = [
     // elephant-1
     [15, 10, CUBLAS, 0, CUBLAS, CUBLAS, 2, 2],
@@ -188,6 +226,7 @@ const INT8_SM86: [[i32; 8]; NUM_SHAPES] = [
     [15, 13, CUBLAS, CUBLAS, 2, 3, CUBLAS, CUBLAS],
     [11, 10, 17, 14, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
 ];
+#[cfg(feature = "cuda")]
 const INT8_SM89: [[i32; 8]; NUM_SHAPES] = [
     // elephant-1
     [15, 15, 12, CUBLAS, CUBLAS, CUBLAS, 2, 2],
@@ -208,6 +247,7 @@ const INT8_SM89: [[i32; 8]; NUM_SHAPES] = [
     [15, 15, 12, 17, 14, 2, 2, 2],
     [11, 15, CUBLAS, 14, 17, 17, 14, CUBLAS],
 ];
+#[cfg(feature = "cuda")]
 const FP8_SM89: [[i32; 8]; NUM_SHAPES] = [
     // elephant-1
     [15, 15, 12, 13, 2, 2, 2, 2],
@@ -228,6 +268,7 @@ const FP8_SM89: [[i32; 8]; NUM_SHAPES] = [
     [15, 15, 12, 17, 2, 2, 2, 2],
     [11, 15, 17, 14, 13, 17, 14, 2],
 ];
+#[cfg(feature = "cuda")]
 const INT8_SM120: [[i32; 8]; NUM_SHAPES] = [
     // elephant-1
     [13, 13, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
@@ -248,6 +289,7 @@ const INT8_SM120: [[i32; 8]; NUM_SHAPES] = [
     [15, 12, 17, 14, 14, 14, 1, 1],
     [15, 11, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
 ];
+#[cfg(feature = "cuda")]
 const FP8_SM120: [[i32; 8]; NUM_SHAPES] = [
     // elephant-1
     [13, 13, 14, 10, 14, 9, 0, 9],
@@ -268,17 +310,23 @@ const FP8_SM120: [[i32; 8]; NUM_SHAPES] = [
     [15, 12, 17, 14, 9, 9, 0, 9],
     [15, 12, 10, 13, 0, 3, 3, 14],
 ];
+#[cfg(feature = "cuda")]
 const FP8_DEFAULT: [i32; 8] = [15, 15, 10, 17, 14, 14, 14, 14];
+
+/// Default RDNA 3.5 (`gfx1151`) INT8 selection table (replaced with measured `tusk tune-gemm`
+/// entries after benchmarking on Strix Halo).
+#[cfg(feature = "rocm")]
+const INT8_GFX1151: [[i32; 8]; NUM_SHAPES] = [[11, 10, 0, 0, 2, 2, 2, 2]; NUM_SHAPES];
 
 /// Per-device tuning (`tusk tune-gemm`) installs its measured choices here; UNSET falls back to
 /// the built-in tables. Indices: [fp8][shape][bucket].
 const UNSET: i32 = -2;
 static TUNED: [[[AtomicI32; 8]; NUM_SHAPES]; 2] =
     [const { [const { [const { AtomicI32::new(UNSET) }; 8] }; NUM_SHAPES] }; 2];
-/// Per-device tuned ragged prefill token cap (`0` = unset, fall back to built-in SM default).
+/// Per-device tuned ragged prefill token cap (`0` = unset, fall back to built-in arch default).
 static TUNED_PREFILL_CAP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
-fn choose_config(sm: i32, fp8: bool, m: i32, n: i32, k: i32) -> i32 {
+fn choose_config(arch_code: i32, fp8: bool, m: i32, n: i32, k: i32) -> i32 {
     let mut bucket = 0;
     while bucket < 7 && m > BUCKET_MAX[bucket] {
         bucket += 1;
@@ -290,18 +338,29 @@ fn choose_config(sm: i32, fp8: bool, m: i32, n: i32, k: i32) -> i32 {
             return t;
         }
     }
-    if fp8 {
+    #[cfg(feature = "rocm")]
+    {
+        let _ = (arch_code, fp8);
         return match shape {
-            None => FP8_DEFAULT[bucket],
-            Some(s) if sm >= 120 => FP8_SM120[s][bucket],
-            Some(s) => FP8_SM89[s][bucket],
+            None => CUBLAS,
+            Some(s) => INT8_GFX1151[s][bucket],
         };
     }
-    match shape {
-        None => CUBLAS,
-        Some(s) if sm >= 120 => INT8_SM120[s][bucket],
-        Some(s) if sm >= 89 => INT8_SM89[s][bucket],
-        Some(s) => INT8_SM86[s][bucket],
+    #[cfg(feature = "cuda")]
+    {
+        if fp8 {
+            return match shape {
+                None => FP8_DEFAULT[bucket],
+                Some(s) if arch_code >= 120 => FP8_SM120[s][bucket],
+                Some(s) => FP8_SM89[s][bucket],
+            };
+        }
+        match shape {
+            None => CUBLAS,
+            Some(s) if arch_code >= 120 => INT8_SM120[s][bucket],
+            Some(s) if arch_code >= 89 => INT8_SM89[s][bucket],
+            Some(s) => INT8_SM86[s][bucket],
+        }
     }
 }
 
@@ -309,9 +368,9 @@ fn choose_config(sm: i32, fp8: bool, m: i32, n: i32, k: i32) -> i32 {
 fn launch_config(
     fp8: bool,
     config: usize,
-    (x, sx): (CudaView<u8>, CudaView<f32>),
-    (w, sw): (CudaView<u8>, CudaView<f32>),
-    y: CudaViewMut<bf16>,
+    (x, sx): (DeviceView<u8>, DeviceView<f32>),
+    (w, sw): (DeviceView<u8>, DeviceView<f32>),
+    y: DeviceViewMut<bf16>,
     (m, n, k): (usize, usize, usize),
     stream: &Stream,
 ) -> Result<bool> {
@@ -348,21 +407,21 @@ fn launch_config(
     Ok(true)
 }
 
-/// Runs the fused GEMM with the configuration the selection picks. `Ok(false)` when cuBLASLt
-/// should run the call instead (shape not covered, or INT8 where cuBLASLt measured faster).
+/// Runs the fused GEMM with the configuration the selection picks. `Ok(false)` when BLAS
+/// should run the call instead (shape not covered, or INT8 where BLAS measured faster).
 pub(crate) fn gemm_w8a8_fused(
-    sm: i32,
+    arch_code: i32,
     fp8: bool,
-    x: (CudaView<u8>, CudaView<f32>),
-    w: (CudaView<u8>, CudaView<f32>),
-    y: CudaViewMut<bf16>,
+    x: (DeviceView<u8>, DeviceView<f32>),
+    w: (DeviceView<u8>, DeviceView<f32>),
+    y: DeviceViewMut<bf16>,
     (m, n, k): (usize, usize, usize),
     stream: &Stream,
 ) -> Result<bool> {
     if m == 0 {
         return Ok(true);
     }
-    match choose(sm, fp8, m as i32, n as i32, k as i32) {
+    match choose(arch_code, fp8, m as i32, n as i32, k as i32) {
         None => Ok(false),
         Some(config) => launch_config(fp8, config, x, w, y, (m, n, k), stream),
     }
@@ -373,11 +432,11 @@ pub(crate) fn gemm_w8a8_fused(
 pub fn gemm_w8a8_config(
     fp8: bool,
     config: usize,
-    x: CudaView<u8>,
-    sx: CudaView<f32>,
-    w: CudaView<u8>,
-    sw: CudaView<f32>,
-    y: CudaViewMut<bf16>,
+    x: DeviceView<u8>,
+    sx: DeviceView<f32>,
+    w: DeviceView<u8>,
+    sw: DeviceView<f32>,
+    y: DeviceViewMut<bf16>,
     m: usize,
     n: usize,
     k: usize,
@@ -425,16 +484,24 @@ pub fn choose(sm: i32, fp8: bool, m: i32, n: i32, k: i32) -> Option<usize> {
     (c != CUBLAS).then_some(c as usize)
 }
 
-/// Built-in default ragged multi-prefix prefill token cap per SM generation when no tuned cap is
+/// Built-in default ragged multi-prefix prefill token cap per GPU architecture when no tuned cap is
 /// installed. Chosen near the GEMM compute-bound knee so short cold prefixes pack together while
 /// longer prefixes run solo without added queue latency.
-pub const fn default_prefill_batch_token_cap(sm: i32) -> usize {
-    if sm >= 120 {
-        4096
-    } else if sm >= 89 {
-        2048
-    } else {
+pub const fn default_prefill_batch_token_cap(arch_code: i32) -> usize {
+    #[cfg(feature = "rocm")]
+    {
+        let _ = arch_code;
         1024
+    }
+    #[cfg(feature = "cuda")]
+    {
+        if arch_code >= 120 {
+            4096
+        } else if arch_code >= 89 {
+            2048
+        } else {
+            1024
+        }
     }
 }
 

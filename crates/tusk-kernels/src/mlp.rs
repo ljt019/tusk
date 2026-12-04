@@ -3,13 +3,11 @@
 
 use crate::common::*;
 use crate::norm::{store_q1, zero_pad_row};
-use core::ptr::addr_of_mut;
-use cuda_device::{SharedArray, kernel};
 
+gpu_kernel! {
 /// y = silu(gate) * up from concatenated `gate_up` [M, 2 * inter], with optional per-token
 /// quantization and zeroed padding rows [M, M_pad). Grid M_pad; block 512 when
 /// inter % 8 == 0 and inter <= 12288 (single register-resident pass), else 256.
-#[kernel]
 pub unsafe fn swiglu_quant_kernel(
     gate_up: *const u16,
     out_bf16: *mut u16,
@@ -20,7 +18,6 @@ pub unsafe fn swiglu_quant_kernel(
     inter: i32,
     quant_mode: i32,
 ) {
-    static mut SMEM: SharedArray<f32, 32> = SharedArray::UNINIT;
     let row = bid_x();
     if row >= m_pad {
         return;
@@ -32,7 +29,7 @@ pub unsafe fn swiglu_quant_kernel(
             }
             return;
         }
-        let smem = addr_of_mut!(SMEM) as *mut f32;
+        shared_mem!(swiglu_quant_kernel; smem: [f32; 32]);
         let g_row = gate_up.add(row as usize * (2 * inter) as usize);
         let u_row = g_row.add(inter as usize);
         let roff = row as usize * inter as usize;
@@ -47,16 +44,16 @@ pub unsafe fn swiglu_quant_kernel(
             let mut y_reg = [[0.0f32; 8]; 5];
             let mut amax = 0.0f32;
             let mut s = 0;
-            #[unroll]
             while s < 5 {
+                unroll!();
                 let idx = tid() + s * 512;
                 if idx < vec {
                     let gv = ld4(g_row.add(8 * idx as usize));
                     let uv = ld4(u_row.add(8 * idx as usize));
                     let mut ov = [0u32; 4];
                     let mut p = 0;
-                    #[unroll]
                     while p < 4 {
+                        unroll!();
                         let y2 = pack_bf2(
                             silu(lo_bf(gv[p])) * lo_bf(uv[p]),
                             silu(hi_bf(gv[p])) * hi_bf(uv[p]),
@@ -94,8 +91,8 @@ pub unsafe fn swiglu_quant_kernel(
             }
             let q_row = out_q.add(roff);
             let mut s = 0;
-            #[unroll]
             while s < 5 {
+                unroll!();
                 let idx = tid() + s * 512;
                 if idx < vec {
                     st2(
@@ -153,17 +150,18 @@ pub unsafe fn swiglu_quant_kernel(
         }
     }
 }
+}
 
 #[inline(always)]
 fn gelu_tanh(v: f32) -> f32 {
     const K_SQRT_2_OVER_PI: f32 = 0.797_884_560_802_865_4;
-    0.5 * v * (1.0 + (K_SQRT_2_OVER_PI * (v + 0.044715 * v * v * v)).tanh())
+    0.5 * v * (1.0 + tanhf(K_SQRT_2_OVER_PI * (v + 0.044715 * v * v * v)))
 }
 
 #[inline(always)]
 fn gelu_exact(v: f32) -> f32 {
     const INV_SQRT2: f32 = 0.707_106_781_186_547_5;
-    0.5 * v * (1.0 + libm::erff(v * INV_SQRT2))
+    0.5 * v * (1.0 + erff(v * INV_SQRT2))
 }
 
 #[inline(always)]
@@ -221,24 +219,28 @@ unsafe fn gelu_bias_scalar(exact: bool, x: *mut u16, bias: *const u16, m: i32, n
     }
 }
 
+gpu_kernel! {
 /// Vision GELU (tanh approximation) + optional bias, 8 columns per thread.
 /// Grid (M, ceil(N/8/256)), block 256.
-#[kernel]
 pub unsafe fn gelu_tanh_bias_vec8_kernel(x: *mut u16, bias: *const u16, m: i32, n: i32) {
     unsafe { gelu_bias_vec8(false, x, bias, m, n) }
 }
-#[kernel]
+}
+gpu_kernel! {
 pub unsafe fn gelu_exact_bias_vec8_kernel(x: *mut u16, bias: *const u16, m: i32, n: i32) {
     unsafe { gelu_bias_vec8(true, x, bias, m, n) }
 }
+}
+gpu_kernel! {
 /// Scalar variants. Grid (M, ceil(N/256)), block 256.
-#[kernel]
 pub unsafe fn gelu_tanh_bias_scalar_kernel(x: *mut u16, bias: *const u16, m: i32, n: i32) {
     unsafe { gelu_bias_scalar(false, x, bias, m, n) }
 }
-#[kernel]
+}
+gpu_kernel! {
 pub unsafe fn gelu_exact_bias_scalar_kernel(x: *mut u16, bias: *const u16, m: i32, n: i32) {
     unsafe { gelu_bias_scalar(true, x, bias, m, n) }
+}
 }
 
 /// Copies `n` bf16 values (16 bytes at a time when n % 8 == 0), block-strided.
@@ -262,8 +264,8 @@ unsafe fn copy_row(dst: *mut u16, src: *const u16, n: i32) {
     }
 }
 
+gpu_kernel! {
 /// out[t] = table[token_ids[t]] (zeros for out-of-vocab ids). Grid T, block 256.
-#[kernel]
 pub unsafe fn embed_gather_bf16_kernel(
     table: *const u16,
     token_ids: *const u32,
@@ -291,9 +293,10 @@ pub unsafe fn embed_gather_bf16_kernel(
         copy_row(dst, table.add(id as usize * h as usize), h);
     }
 }
+}
 
+gpu_kernel! {
 /// prefix_embeds[vis_positions[i]] = vis_embeds[i]. Grid N_vis, block 256.
-#[kernel]
 pub unsafe fn scatter_vision_embeds_kernel(
     prefix_embeds: *mut u16,
     vis_embeds: *const u16,
@@ -314,10 +317,11 @@ pub unsafe fn scatter_vision_embeds_kernel(
         );
     }
 }
+}
 
+gpu_kernel! {
 /// Gathers readout rows `end_indices[b]` (optional residual add, then the final zero-centered
 /// RMSNorm) into fp32 [B, H]. Grid B, block 256.
-#[kernel]
 pub unsafe fn gather_final_norm_f32_kernel(
     residual: *const u16,
     delta: *const u16,
@@ -328,13 +332,12 @@ pub unsafe fn gather_final_norm_f32_kernel(
     h: i32,
     eps: f32,
 ) {
-    static mut SMEM: SharedArray<f32, 32> = SharedArray::UNINIT;
     let b = bid_x();
     if b >= b_count {
         return;
     }
     unsafe {
-        let smem = addr_of_mut!(SMEM) as *mut f32;
+        shared_mem!(gather_final_norm_f32_kernel; smem: [f32; 32]);
         let pos = *end_indices.add(b as usize);
         let r_row = residual.add(pos as usize * h as usize);
         let d_row = if delta.is_null() {
@@ -368,6 +371,7 @@ pub unsafe fn gather_final_norm_f32_kernel(
         }
     }
 }
+}
 
 const READOUT_BTILE: i32 = 4;
 
@@ -375,10 +379,10 @@ const READOUT_BTILE: i32 = 4;
 #[derive(Clone, Copy)]
 struct F4([f32; 4]);
 
+gpu_kernel! {
 /// Batch-invariant fp32 slot readout, logits[b, s] = dot(h[b], slot_w[s]), reading each slot_w
 /// row once for up to 4 branches with a fixed per-branch reduction order.
 /// Grid (N_slots, ceil(B / 4)), block 128.
-#[kernel]
 pub unsafe fn slot_readout_f32_kernel(
     h: *const f32,
     slot_w: *const f32,
@@ -387,14 +391,13 @@ pub unsafe fn slot_readout_f32_kernel(
     n_slots: i32,
     hdim: i32,
 ) {
-    static mut SMEM: SharedArray<f32, 16> = SharedArray::UNINIT;
     let s = bid_x();
     let b0 = bid_y() * READOUT_BTILE;
     if s >= n_slots || b0 >= b_count {
         return;
     }
     unsafe {
-        let smem = addr_of_mut!(SMEM) as *mut f32;
+        shared_mem!(slot_readout_f32_kernel; smem: [f32; 16]);
         let nb = READOUT_BTILE.min(b_count - b0);
         let w_row = slot_w.add(s as usize * hdim as usize);
         let mut acc = [0.0f32; 4];
@@ -405,8 +408,8 @@ pub unsafe fn slot_readout_f32_kernel(
             while i < vec {
                 let wv = (*(w_row.add(4 * i as usize) as *const F4)).0;
                 let mut k = 0;
-                #[unroll]
                 while k < 4 {
+                    unroll!();
                     if (k as i32) < nb {
                         let hv = (*(h.add((b0 as usize + k) * hdim as usize + 4 * i as usize)
                             as *const F4))
@@ -422,8 +425,8 @@ pub unsafe fn slot_readout_f32_kernel(
             while i < hdim {
                 let wv = *w_row.add(i as usize);
                 let mut k = 0;
-                #[unroll]
                 while k < 4 {
+                    unroll!();
                     if (k as i32) < nb {
                         acc[k] += *h.add((b0 as usize + k) * hdim as usize + i as usize) * wv;
                     }
@@ -436,8 +439,8 @@ pub unsafe fn slot_readout_f32_kernel(
         let wid = tid() >> 5;
         let lane = tid() & 31;
         let mut k = 0;
-        #[unroll]
         while k < 4 {
+            unroll!();
             if (k as i32) < nb {
                 let v = warp_sum(acc[k]);
                 if lane == 0 {
@@ -456,12 +459,14 @@ pub unsafe fn slot_readout_f32_kernel(
         }
     }
 }
+}
 
+gpu_kernel! {
 /// dst[i] = bf16(src[i]). Block 256.
-#[kernel]
 pub unsafe fn f32_to_bf16_kernel(src: *const f32, dst: *mut u16, n: i64) {
     let i = bid_x() as i64 * ntid() as i64 + tid() as i64;
     if i < n {
         unsafe { *dst.add(i as usize) = to_bf(*src.add(i as usize)) };
     }
+}
 }

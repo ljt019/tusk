@@ -2,7 +2,7 @@
 
 use super::launch::kernels;
 use super::{
-    CudaView, CudaViewMut, PrefixLens, PtrTable, SeqLens, Stream, bf16, check_len, dev_ptr,
+    DeviceView, DeviceViewMut, PrefixLens, PtrTable, SeqLens, Stream, bf16, check_len, dev_ptr,
 };
 use anyhow::{Result, bail};
 
@@ -26,11 +26,11 @@ fn check_heads(num_q_heads: usize, num_kv_heads: usize) -> Result<()> {
 /// block-bidirectional or causal. q/gate/out are `[T, q_heads, 256]`; K/V caches are head-major
 /// `[kv_heads, T, 256]`.
 pub fn attn_prefill_d256(
-    q: CudaView<bf16>,
-    gate: CudaView<bf16>,
-    k_cache: CudaView<bf16>,
-    v_cache: CudaView<bf16>,
-    out: CudaViewMut<bf16>,
+    q: DeviceView<bf16>,
+    gate: DeviceView<bf16>,
+    k_cache: DeviceView<bf16>,
+    v_cache: DeviceView<bf16>,
+    out: DeviceViewMut<bf16>,
     t: usize,
     num_q_heads: usize,
     num_kv_heads: usize,
@@ -107,12 +107,12 @@ pub fn attn_prefill_d256(
 /// has contiguous q/gate/out rows `[cu_seqlens[b]..cu_seqlens[b+1]]` and its own head-major K/V
 /// cache `[kv_heads, P_b, 256]` at `k_ptrs[b]`/`v_ptrs[b]`.
 pub fn attn_prefill_d256_ragged(
-    q: CudaView<bf16>,
-    gate: CudaView<bf16>,
+    q: DeviceView<bf16>,
+    gate: DeviceView<bf16>,
     cu_seqlens: &SeqLens,
     k_ptrs: PtrTable<bf16>,
     v_ptrs: PtrTable<bf16>,
-    out: CudaViewMut<bf16>,
+    out: DeviceViewMut<bf16>,
     num_q_heads: usize,
     num_kv_heads: usize,
     causal: bool,
@@ -215,10 +215,10 @@ pub fn attn_prefill_d256_ragged(
 /// Inputs of [`attn_suffix_splitkv_d256`]: the suffix tokens' q/gate `[T, q_heads, 256]` and
 /// k/v `[T, kv_heads, 256]`, branches packed back to back.
 pub struct SuffixIn<'a> {
-    pub q: CudaView<'a, bf16>,
-    pub gate: CudaView<'a, bf16>,
-    pub k: CudaView<'a, bf16>,
-    pub v: CudaView<'a, bf16>,
+    pub q: DeviceView<'a, bf16>,
+    pub gate: DeviceView<'a, bf16>,
+    pub k: DeviceView<'a, bf16>,
+    pub v: DeviceView<'a, bf16>,
 }
 
 /// Gated attention of each ragged suffix branch over its cached prefix plus itself.
@@ -228,7 +228,7 @@ pub fn attn_suffix_splitkv_d256(
     prefix_lens: &PrefixLens,
     prefix_k_ptrs: PtrTable<bf16>,
     prefix_v_ptrs: PtrTable<bf16>,
-    out: CudaViewMut<bf16>,
+    out: DeviceViewMut<bf16>,
     num_q_heads: usize,
     num_kv_heads: usize,
     causal: bool,
@@ -345,11 +345,11 @@ pub fn attn_suffix_splitkv_d256(
 /// Bidirectional attention within each vision segment (head dim 64 or 72);
 /// q/k/v/out `[N, heads, head_dim]`.
 pub fn vision_attn_varlen(
-    q: CudaView<bf16>,
-    k: CudaView<bf16>,
-    v: CudaView<bf16>,
+    q: DeviceView<bf16>,
+    k: DeviceView<bf16>,
+    v: DeviceView<bf16>,
     cu_seqlens: &SeqLens,
-    out: CudaViewMut<bf16>,
+    out: DeviceViewMut<bf16>,
     num_heads: usize,
     head_dim: usize,
     stream: &Stream,

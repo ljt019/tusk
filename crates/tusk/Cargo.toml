@@ -2,9 +2,14 @@
 name = "tusk"
 version = "0.3.0"
 edition = "2024"
-description = "Dedicated Rust + CUDA inference engine for baselabs/elephant-1 decision model"
+description = "Dedicated Rust GPU inference engine for baselabs decision models (CUDA & ROCm)"
 license = "MIT"
 build = "build.rs"
+
+[features]
+default = ["cuda"]
+cuda = ["dep:cudarc"]
+rocm = ["dep:rocm-rs"]
 
 [dependencies]
 anyhow = "1"
@@ -13,7 +18,10 @@ base64 = "0.22"
 blake3 = "1"
 # CUDA driver, cuBLAS and cuBLASLt bindings. Loaded at run time (dlopen), so the build needs no
 # CUDA libraries; `nvrtc` only enables module loading from embedded images (NVRTC is never called).
-cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cublas", "cublaslt", "f16", "dynamic-loading", "cuda-12090"] }
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cublas", "cublaslt", "f16", "dynamic-loading", "cuda-12090"], optional = true }
+# ROCm HIP and rocBLAS bindings (pre-generated bindings used with SKIP_BINDGEN=1; `macros` is
+# required by rocm-rs 0.5.2's `rocarray` module).
+rocm-rs = { version = "0.5.2", default-features = false, features = ["macros"], optional = true }
 clap = { version = "4", features = ["derive", "env"] }
 bytemuck = "1"
 half = { version = "2", features = ["bytemuck"] }

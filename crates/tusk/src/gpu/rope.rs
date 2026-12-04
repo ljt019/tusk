@@ -2,7 +2,7 @@
 
 use super::launch::kernels;
 use super::{
-    CudaSlice, CudaView, CudaViewMut, PtrTable, RowIndices, SeqLens, Stream, TokToBranch, bf16,
+    DeviceBuf, DeviceView, DeviceViewMut, PtrTable, RowIndices, SeqLens, Stream, TokToBranch, bf16,
     check_len, dev_ptr,
 };
 use anyhow::{Result, bail};
@@ -11,8 +11,8 @@ use std::collections::HashMap;
 
 /// RoPE inverse frequencies on the device, one buffer per (length, rotary width, theta), uploaded
 /// on first use and kept for the life of the process.
-fn inv_freq(stream: &Stream, n: usize, denom: usize, theta: f64) -> Result<CudaView<'static, f32>> {
-    static CACHE: Mutex<Option<HashMap<(usize, usize, u64), &'static CudaSlice<f32>>>> =
+fn inv_freq(stream: &Stream, n: usize, denom: usize, theta: f64) -> Result<DeviceView<'static, f32>> {
+    static CACHE: Mutex<Option<HashMap<(usize, usize, u64), &'static DeviceBuf<f32>>>> =
         Mutex::new(None);
     let mut cache = CACHE.lock();
     let map = cache.get_or_insert_with(HashMap::new);
@@ -23,7 +23,7 @@ fn inv_freq(stream: &Stream, n: usize, denom: usize, theta: f64) -> Result<CudaV
     let host: Vec<f32> = (0..n)
         .map(|j| (1.0 / theta.powf((2.0 * j as f64) / denom as f64)) as f32)
         .collect();
-    let buf: &'static CudaSlice<f32> = Box::leak(Box::new(super::upload(stream, &host)?));
+    let buf: &'static DeviceBuf<f32> = Box::leak(Box::new(super::upload(stream, &host)?));
     map.insert(key, buf);
     Ok(buf.as_view())
 }
@@ -63,14 +63,14 @@ pub struct QkvPrepShape {
 /// 3D M-RoPE. `qkv_raw` rows are `[q_heads * (q, gate) | kv_heads * k | kv_heads * v]`.
 pub fn attn_qkv_prep(
     s: &QkvPrepShape,
-    qkv_raw: CudaView<bf16>,
-    q_norm_w: CudaView<bf16>,
-    k_norm_w: CudaView<bf16>,
-    (pos_t, pos_h, pos_w): (CudaView<i32>, CudaView<i32>, CudaView<i32>),
-    q_out: CudaViewMut<bf16>,
-    gate_out: CudaViewMut<bf16>,
-    k_out: CudaViewMut<bf16>,
-    v_out: CudaViewMut<bf16>,
+    qkv_raw: DeviceView<bf16>,
+    q_norm_w: DeviceView<bf16>,
+    k_norm_w: DeviceView<bf16>,
+    (pos_t, pos_h, pos_w): (DeviceView<i32>, DeviceView<i32>, DeviceView<i32>),
+    q_out: DeviceViewMut<bf16>,
+    gate_out: DeviceViewMut<bf16>,
+    k_out: DeviceViewMut<bf16>,
+    v_out: DeviceViewMut<bf16>,
     stream: &Stream,
 ) -> Result<()> {
     if s.t == 0 {
@@ -130,14 +130,14 @@ pub fn attn_qkv_prep(
 /// and scatters head-major K/V `[kv_heads, P_b, D]` into per-prefix buffers `k_ptrs[b]`/`v_ptrs[b]`.
 pub fn attn_qkv_prep_ragged(
     s: &QkvPrepShape,
-    qkv_raw: CudaView<bf16>,
-    q_norm_w: CudaView<bf16>,
-    k_norm_w: CudaView<bf16>,
-    (pos_t, pos_h, pos_w): (CudaView<i32>, CudaView<i32>, CudaView<i32>),
+    qkv_raw: DeviceView<bf16>,
+    q_norm_w: DeviceView<bf16>,
+    k_norm_w: DeviceView<bf16>,
+    (pos_t, pos_h, pos_w): (DeviceView<i32>, DeviceView<i32>, DeviceView<i32>),
     cu_seqlens: &SeqLens,
     token_to_branch: &TokToBranch,
-    q_out: CudaViewMut<bf16>,
-    gate_out: CudaViewMut<bf16>,
+    q_out: DeviceViewMut<bf16>,
+    gate_out: DeviceViewMut<bf16>,
     k_ptrs: PtrTable<bf16>,
     v_ptrs: PtrTable<bf16>,
     stream: &Stream,
@@ -225,10 +225,10 @@ pub fn attn_qkv_prep_ragged(
 /// `hidden[p, d] += sum_k weights[p, k] * pos_embed[indices[p, k], d]` (bilinear position
 /// embedding of the vision tower).
 pub fn vision_pos_embed_add(
-    hidden: CudaViewMut<bf16>,
-    pos_embed: CudaView<bf16>,
+    hidden: DeviceViewMut<bf16>,
+    pos_embed: DeviceView<bf16>,
     indices: &RowIndices,
-    weights: CudaView<f32>,
+    weights: DeviceView<f32>,
     n: usize,
     h: usize,
     stream: &Stream,
@@ -260,11 +260,11 @@ pub fn vision_pos_embed_add(
 
 /// Splits vision QKV rows and applies 2D axial RoPE at the given `(row, col)` patch positions.
 pub fn vision_qkv_rope(
-    qkv: CudaView<bf16>,
-    pos_hw: CudaView<i32>,
-    q_out: CudaViewMut<bf16>,
-    k_out: CudaViewMut<bf16>,
-    v_out: CudaViewMut<bf16>,
+    qkv: DeviceView<bf16>,
+    pos_hw: DeviceView<i32>,
+    q_out: DeviceViewMut<bf16>,
+    k_out: DeviceViewMut<bf16>,
+    v_out: DeviceViewMut<bf16>,
     n: usize,
     num_heads: usize,
     head_dim: usize,

@@ -1,5 +1,5 @@
 {
-  description = "tusk — dedicated Rust + CUDA inference engine for baselabs/elephant-1";
+  description = "tusk — dedicated Rust GPU inference engine (CUDA & ROCm) for baselabs models";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -18,8 +18,10 @@
       };
       cuda = pkgs.cudaPackages;
       cudaLib = "${cuda.cuda_cudart}/lib:${cuda.libcublas.lib}/lib";
+      rocm = pkgs.rocmPackages;
+      rocmLib = "${rocm.clr}/lib:${rocm.rocblas}/lib";
       # cuda-oxide's codegen backend links against rustc itself, so the toolchain is pinned to the
-      # version it was built for and needs rustc-dev; llvm-tools provides the llc it emits PTX with.
+      # version it was built for and needs rustc-dev; llvm-tools provides llc / rust-lld.
       rustToolchain = pkgs.rust-bin.stable."1.99.1".default.override {
         extensions = [ "rust-src" "rustc-dev" "llvm-tools" "clippy" "rustfmt" ];
       };
@@ -40,7 +42,8 @@
       };
     in
     {
-      devShells.${system}.default = pkgs.mkShell {
+      devShells.${system} = {
+        default = pkgs.mkShell {
         name = "tusk-cuda-dev";
 
         nativeBuildInputs = [
@@ -74,6 +77,39 @@
           export LD_LIBRARY_PATH="/run/opengl-driver/lib:${cudaLib}:${pkgs.stdenv.cc.cc.lib}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           echo "tusk devShell ready | ptxas: $(ptxas --version | tail -n1) | rustc: $(rustc --version)"
         '';
+        };
+
+        rocm = pkgs.mkShell {
+        name = "tusk-rocm-dev";
+
+        nativeBuildInputs = [
+          pkgs.pkg-config
+          pkgs.git
+          rustToolchain
+          rocm.rocminfo
+        ];
+
+        buildInputs = [
+          rocm.clr
+          rocm.rocblas
+          pkgs.openssl
+          pkgs.zstd
+          pkgs.zlib
+        ];
+
+        # Use rocm-rs's pre-generated bindings; tusk's build.rs links amdhip64 + rocblas directly.
+        SKIP_BINDGEN = "1";
+        ROCM_PATH = "${rocm.clr}";
+        ROCM_LIB_DIRS = rocmLib;
+        # Required by crates/tusk-kernels (`-Z build-std=core` for amdgcn-amd-amdhsa).
+        RUSTC_BOOTSTRAP = "1";
+        TUSK_ROCM_ARCH = "gfx1151";
+
+        shellHook = ''
+          export LD_LIBRARY_PATH="${rocmLib}:${pkgs.stdenv.cc.cc.lib}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          echo "tusk ROCm devShell ready | arch: $TUSK_ROCM_ARCH | rustc: $(rustc --version)"
+        '';
+        };
       };
     };
 }

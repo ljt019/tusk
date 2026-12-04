@@ -12,8 +12,8 @@
 //! compute capability and driver version, and stamped with the tusk version; the engine applies
 //! a matching table at startup and otherwise uses the built-in one.
 
-use crate::cuda::gemm_w8a8 as w8a8;
-use crate::cuda::{self, CublasContext, CudaView, CudaViewMut, GpuInfo, Stream, bf16};
+use crate::gpu::gemm_w8a8 as w8a8;
+use crate::gpu::{self, BlasContext, DeviceView, DeviceViewMut, GpuInfo, Stream, bf16};
 use crate::weights::QuantMode;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -55,10 +55,10 @@ pub struct DeviceId {
 }
 
 pub fn device_id(gpu: &GpuInfo) -> Result<DeviceId> {
-    let (name, driver) = cuda::device_identity().context("device identity")?;
+    let (name, driver) = gpu::device_identity().context("device identity")?;
     Ok(DeviceId {
         name,
-        sm: gpu.sm_code(),
+        sm: gpu.arch_code(),
         driver,
     })
 }
@@ -219,9 +219,9 @@ fn rand_bf16(len: usize, seed: u64, scale: f32) -> Vec<bf16> {
 /// `progress` receives one line per measured case.
 pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
     let id = device_id(gpu)?;
-    let stream = cuda::new_stream()?;
-    let cublas = CublasContext::new(gpu.device_id)?;
-    cublas.set_force_cublaslt(true);
+    let stream = gpu::new_stream()?;
+    let cublas = BlasContext::new(gpu.device_id)?;
+    cublas.set_force_blas(true);
     let n_cfg = w8a8::num_configs();
     let modes: &[bool] = if gpu.supports_native_fp8() {
         &[false, true]
@@ -251,9 +251,9 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
     for &fp8 in modes {
         let mode = if fp8 { QuantMode::Fp8 } else { QuantMode::Int8 };
         for &(n, k) in &shapes {
-            let w = cuda::upload(&stream, &rand_bf16(n * k, 1, 0.05))?;
-            let mut wq = cuda::alloc::<u8>(&stream, n * k)?;
-            let mut sw = cuda::alloc::<f32>(&stream, n)?;
+            let w = gpu::upload(&stream, &rand_bf16(n * k, 1, 0.05))?;
+            let mut wq = gpu::alloc::<u8>(&stream, n * k)?;
+            let mut sw = gpu::alloc::<f32>(&stream, n)?;
             quantize(
                 fp8,
                 false,
@@ -268,10 +268,10 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
             drop(w);
             // Rotate through enough weight copies to exceed L2, so every timed GEMM streams its
             // weights from DRAM as in a forward pass (each layer has different weights).
-            let copies: Vec<cuda::CudaSlice<u8>> = (0..((256usize << 20) / (n * k)).max(2))
+            let copies: Vec<gpu::DeviceBuf<u8>> = (0..((256usize << 20) / (n * k)).max(2))
                 .map(|_| {
-                    let mut c = cuda::alloc::<u8>(&stream, n * k)?;
-                    cuda::copy(&stream, wq.as_view(), c.as_view_mut())
+                    let mut c = gpu::alloc::<u8>(&stream, n * k)?;
+                    gpu::copy(&stream, wq.as_view(), c.as_view_mut())
                         .context("copy tuning weights")?;
                     Ok(c)
                 })
@@ -286,10 +286,10 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
             let mut row = Vec::with_capacity(ms.len());
             let mut row_us = Vec::with_capacity(ms.len());
             for &m in &ms {
-                let x = cuda::upload(&stream, &rand_bf16(m * k, 2, 1.0))?;
-                let mut xq = cuda::alloc::<u8>(&stream, m * k)?;
-                let mut sx = cuda::alloc::<f32>(&stream, m)?;
-                let mut y = cuda::alloc::<bf16>(&stream, m * n)?;
+                let x = gpu::upload(&stream, &rand_bf16(m * k, 2, 1.0))?;
+                let mut xq = gpu::alloc::<u8>(&stream, m * k)?;
+                let mut sx = gpu::alloc::<f32>(&stream, m)?;
+                let mut y = gpu::alloc::<bf16>(&stream, m * n)?;
                 quantize(
                     fp8,
                     true,
@@ -305,7 +305,7 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
                 let mut reference: Option<Vec<bf16>> = None;
                 let mut best = (f64::INFINITY, -1i32);
                 for cfg in 0..n_cfg {
-                    let run = |wp: CudaView<u8>, y: CudaViewMut<bf16>| {
+                    let run = |wp: DeviceView<u8>, y: DeviceViewMut<bf16>| {
                         w8a8::gemm_w8a8_config(
                             fp8,
                             cfg,
@@ -323,7 +323,7 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
                     if !run(wq.as_view(), y.as_view_mut())? {
                         continue; // shape does not fit this configuration
                     }
-                    let out = cuda::download(&stream, y.as_view(), m * n)?;
+                    let out = gpu::download(&stream, y.as_view(), m * n)?;
                     match &reference {
                         None => reference = Some(out),
                         Some(r) if *r != out => bail!(
@@ -340,7 +340,7 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
                 let (choice, win_us) = if fp8 {
                     (best.1, best.0)
                 } else {
-                    let run_lt = |wp: CudaView<u8>, y: CudaViewMut<bf16>| {
+                    let run_lt = |wp: DeviceView<u8>, y: DeviceViewMut<bf16>| {
                         cublas.gemm_w8a8(
                             mode,
                             (xq.as_view(), sx.as_view()),
@@ -355,7 +355,7 @@ pub fn tune(gpu: &GpuInfo, progress: &mut dyn FnMut(&str)) -> Result<TuneFile> {
                     };
                     run_lt(wq.as_view(), y.as_view_mut())
                         .with_context(|| format!("cuBLASLt INT8 GEMM (M={m} N={n} K={k})"))?;
-                    if reference.as_ref() != Some(&cuda::download(&stream, y.as_view(), m * n)?) {
+                    if reference.as_ref() != Some(&gpu::download(&stream, y.as_view(), m * n)?) {
                         bail!(
                             "cuBLASLt INT8 is not bit-identical to the fused kernel (M={m} N={n} K={k}); refusing to tune"
                         );
@@ -426,18 +426,18 @@ fn quantize(
     fp8: bool,
     activations: bool,
     stream: &Stream,
-    x: CudaView<bf16>,
-    q: CudaViewMut<u8>,
-    scales: CudaViewMut<f32>,
+    x: DeviceView<bf16>,
+    q: DeviceViewMut<u8>,
+    scales: DeviceViewMut<f32>,
     rows: usize,
     k: usize,
 ) -> Result<()> {
     if fp8 && activations {
-        cuda::quant::quantize_tokens_fp8(x, q, scales, rows, rows, k, stream)
+        gpu::quant::quantize_tokens_fp8(x, q, scales, rows, rows, k, stream)
     } else if fp8 {
-        cuda::quant::quantize_rows_fp8(x, q, scales, rows, k, stream)
+        gpu::quant::quantize_rows_fp8(x, q, scales, rows, k, stream)
     } else {
-        cuda::quant::hadamard_quantize_rows_int8(x, q, scales, rows, rows, k, stream)
+        gpu::quant::hadamard_quantize_rows_int8(x, q, scales, rows, rows, k, stream)
     }
 }
 

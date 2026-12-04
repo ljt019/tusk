@@ -81,7 +81,7 @@ async fn health(State(st): State<AppState>) -> Response {
         "engine": "tusk",
         "model": st.model_name,
         "prompt_version": PROMPT_VERSION,
-        "gpu_arch": format!("sm_{}", info.sm_code),
+        "gpu_arch": info.gpu_arch,
         "quant_mode": info.quant_mode,
         "fp8_outer_vec": info.fp8_outer_vec,
         "cpu_embed": info.cpu_embed,
