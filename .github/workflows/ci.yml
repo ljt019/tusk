@@ -20,7 +20,7 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt
@@ -37,7 +37,7 @@ jobs:
       # Keep in step with crates/tusk-kernels/Cargo.toml.
       CUDA_RUST_REV: 32b93c104dc6e6445a9884f8e16f4862f2da951f
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # ptxas, fatbinary and libdevice come with cuda-nvcc. The CUDA driver, cuBLAS and cuBLASLt
       # are loaded at run time (cudarc), so nothing else is needed to build.
