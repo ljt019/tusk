@@ -1,7 +1,8 @@
 use crate::cache::{CacheStats, PrefixState};
 
 use crate::engine::{
-    ElephantEngine, EngineInfo, MAX_MICROBATCH_BRANCHES, PreparedRequest, SuffixBranch,
+    ElephantEngine, EngineInfo, MAX_MICROBATCH_BRANCHES, PrefillBatchOutcome, PreparedRequest,
+    SuffixBranch,
 };
 use crate::schema::{SystemOneRequest, SystemOneResponse};
 use anyhow::{Result, anyhow};
@@ -11,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 enum WorkerMsg {
     Decide {
@@ -150,6 +151,7 @@ impl BatchScheduler {
 }
 
 type Reply = oneshot::Sender<Result<(SystemOneResponse, Value)>>;
+type Sharers = Vec<(PreparedRequest, Reply)>;
 
 /// A prepared request whose prefix state is resident on the GPU.
 struct Resolved {
@@ -183,47 +185,148 @@ fn run_coalesced_batch(
         }
     }
 
-    // 2. Prefill unique prefixes into a group until the next one would not fit in free VRAM,
-    //    then run that group's suffixes and reply, releasing its prefix states before
-    //    continuing. Prefix states held by a running group cannot be evicted, so without this
-    //    a batch of long, distinct prefixes exhausts VRAM even when each request fits alone.
+    // 2. Pin all cache hits immediately so subsequent cold reservations cannot evict them, and
+    //    collect remaining unique cache misses in arrival order.
     let mut group: Vec<Resolved> = Vec::new();
+    let mut cold_keys: Vec<[u8; 32]> = Vec::new();
     for key in key_order {
-        let sharers = by_key.remove(&key).expect("key recorded above");
-        let prefix_len = sharers[0].0.prefix_ids.len();
-        if !group.is_empty() && !engine.prefix_fits(&key, prefix_len) {
-            run_group(engine, std::mem::take(&mut group), max_batch_suffix_tokens);
-        }
-
-        let mut resolved = engine.get_or_prefill_prefix(&sharers[0].0);
-        if resolved.is_err() && !group.is_empty() {
-            // The estimate was optimistic: finish the current group to free its prefixes, retry.
-            run_group(engine, std::mem::take(&mut group), max_batch_suffix_tokens);
-            resolved = engine.get_or_prefill_prefix(&sharers[0].0);
-        }
-        match resolved {
-            Ok((prefix, hit)) => {
-                for (i, (prep, reply)) in sharers.into_iter().enumerate() {
-                    group.push(Resolved {
-                        prep,
-                        reply,
-                        prefix: prefix.clone(),
-                        // Later sharers reuse the state prefilled for the first one.
-                        cache_hit: hit || i > 0,
-                    });
-                }
+        if let Some(prefix) = engine.try_get_cached_prefix(&key) {
+            let sharers = by_key.remove(&key).expect("key recorded above");
+            for (prep, reply) in sharers {
+                group.push(Resolved {
+                    prep,
+                    reply,
+                    prefix: prefix.clone(),
+                    cache_hit: true,
+                });
             }
-            Err(e) => {
-                error!("prefix prefill failed: {e:#}");
-                let msg = format!("{e:#}");
-                for (_, reply) in sharers {
-                    let _ = reply.send(Err(anyhow!("{msg}")));
-                }
-            }
+        } else {
+            cold_keys.push(key);
         }
     }
+
+    // 3. Prefill cold prefixes: pack consecutive short cold prefixes (sum <= prefill_cap) into a
+    //    single ragged forward pass, while long prefixes (> prefill_cap) run solo via the
+    //    untouched single-prefix path with zero added latency. Flush `group` whenever slab space
+    //    is needed to avoid exhausting VRAM on held pins.
+    let prefill_cap = engine.prefill_batch_token_cap();
+    let max_prefill_batch = if engine.fork_sequential() {
+        1
+    } else {
+        engine.max_prefill_batch_size()
+    };
+
+    let mut cursor = 0usize;
+    while cursor < cold_keys.len() {
+        let mut end = cursor;
+        let mut tok_sum = 0usize;
+        while end < cold_keys.len() {
+            let p_len = by_key[&cold_keys[end]][0].0.prefix_ids.len();
+            if end > cursor
+                && (p_len == 0
+                    || tok_sum == 0
+                    || tok_sum + p_len > prefill_cap
+                    || end - cursor >= max_prefill_batch)
+            {
+                break;
+            }
+            tok_sum += p_len;
+            end += 1;
+            if p_len == 0 || tok_sum >= prefill_cap {
+                break;
+            }
+        }
+
+        if end - cursor == 1 {
+            let key = cold_keys[cursor];
+            let sharers = by_key.remove(&key).expect("key recorded above");
+            prefill_solo_key(engine, key, sharers, &mut group, max_batch_suffix_tokens);
+        } else {
+            let chunk: Vec<([u8; 32], Sharers)> = cold_keys[cursor..end]
+                .iter()
+                .map(|&k| (k, by_key.remove(&k).expect("key recorded above")))
+                .collect();
+            let preps: Vec<&PreparedRequest> = chunk.iter().map(|(_, s)| &s[0].0).collect();
+
+            let mut outcome = engine.prefill_cold_prefixes(&preps);
+            if matches!(outcome, Ok(PrefillBatchOutcome::NeedSpace)) && !group.is_empty() {
+                run_group(engine, std::mem::take(&mut group), max_batch_suffix_tokens);
+                outcome = engine.prefill_cold_prefixes(&preps);
+            }
+
+            match outcome {
+                Ok(PrefillBatchOutcome::Ready(prefixes)) => {
+                    for ((_, sharers), prefix) in chunk.into_iter().zip(prefixes) {
+                        for (i, (prep, reply)) in sharers.into_iter().enumerate() {
+                            group.push(Resolved {
+                                prep,
+                                reply,
+                                prefix: prefix.clone(),
+                                cache_hit: i > 0,
+                            });
+                        }
+                    }
+                }
+                Ok(PrefillBatchOutcome::NeedSpace) => {
+                    // Combined batch spans exceeded slab even when empty; fall back solo.
+                    for (key, sharers) in chunk {
+                        prefill_solo_key(engine, key, sharers, &mut group, max_batch_suffix_tokens);
+                    }
+                }
+                Err(e) => {
+                    // Isolate errors per prefix so one bad request cannot fail its batch neighbors.
+                    warn!("ragged prefix batch failed ({e:#}); retrying prefixes individually");
+                    for (key, sharers) in chunk {
+                        prefill_solo_key(engine, key, sharers, &mut group, max_batch_suffix_tokens);
+                    }
+                }
+            }
+        }
+        cursor = end;
+    }
+
     if !group.is_empty() {
         run_group(engine, group, max_batch_suffix_tokens);
+    }
+}
+
+fn prefill_solo_key(
+    engine: &mut ElephantEngine,
+    key: [u8; 32],
+    sharers: Vec<(PreparedRequest, Reply)>,
+    group: &mut Vec<Resolved>,
+    max_batch_suffix_tokens: usize,
+) {
+    let prefix_len = sharers[0].0.prefix_ids.len();
+    if !group.is_empty() && !engine.prefix_fits(&key, prefix_len) {
+        run_group(engine, std::mem::take(group), max_batch_suffix_tokens);
+    }
+
+    let mut resolved = engine.prefill_cold_prefix(&sharers[0].0);
+    if resolved.is_err() && !group.is_empty() {
+        // The estimate was optimistic: finish the current group to free its prefixes, retry.
+        run_group(engine, std::mem::take(group), max_batch_suffix_tokens);
+        resolved = engine.prefill_cold_prefix(&sharers[0].0);
+    }
+    match resolved {
+        Ok(prefix) => {
+            for (i, (prep, reply)) in sharers.into_iter().enumerate() {
+                group.push(Resolved {
+                    prep,
+                    reply,
+                    prefix: prefix.clone(),
+                    // Later sharers reuse the state prefilled for the first one.
+                    cache_hit: i > 0,
+                });
+            }
+        }
+        Err(e) => {
+            error!("prefix prefill failed: {e:#}");
+            let msg = format!("{e:#}");
+            for (_, reply) in sharers {
+                let _ = reply.send(Err(anyhow!("{msg}")));
+            }
+        }
     }
 }
 

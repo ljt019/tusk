@@ -42,13 +42,13 @@ pub unsafe fn swiglu_quant_kernel(
             out_bf16.add(roff)
         };
 
-        if (inter & 7) == 0 && inter <= 12288 && ntid() == 512 {
+        if (inter & 7) == 0 && inter <= 20480 && ntid() == 512 {
             let vec = inter >> 3;
-            let mut y_reg = [[0.0f32; 8]; 3];
+            let mut y_reg = [[0.0f32; 8]; 5];
             let mut amax = 0.0f32;
             let mut s = 0;
             #[unroll]
-            while s < 3 {
+            while s < 5 {
                 let idx = tid() + s * 512;
                 if idx < vec {
                     let gv = ld4(g_row.add(8 * idx as usize));
@@ -95,7 +95,7 @@ pub unsafe fn swiglu_quant_kernel(
             let q_row = out_q.add(roff);
             let mut s = 0;
             #[unroll]
-            while s < 3 {
+            while s < 5 {
                 let idx = tid() + s * 512;
                 if idx < vec {
                     st2(
@@ -108,7 +108,7 @@ pub unsafe fn swiglu_quant_kernel(
             return;
         }
 
-        // Generic fallback for inter > 12288 or inter % 8 != 0.
+        // Generic fallback for inter > 20480 or inter % 8 != 0.
         if quant_mode == QUANT_BF16 {
             let mut i = tid();
             while i < inter {

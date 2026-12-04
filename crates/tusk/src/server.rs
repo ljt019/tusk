@@ -113,8 +113,8 @@ async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
     let mut items = vec![ModelMetadata {
         name: st.model_name.clone(),
         description: format!(
-            "tusk elephant-1 decision model ({}, {}, {})",
-            info.model_type, info.quant_mode, info.attention
+            "tusk {} decision model ({}, {}, {})",
+            st.model_name, info.model_type, info.quant_mode, info.attention
         ),
         release_date: "2026-10-21".to_string(),
     }];

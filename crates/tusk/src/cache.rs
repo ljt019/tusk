@@ -1,6 +1,10 @@
 use crate::config::TextConfig;
-use crate::cuda::{ByteSlab, CudaView, CudaViewMut, Stream, bf16};
+use crate::cuda::{
+    ByteSlab, CudaSlice, CudaView, CudaViewMut, PackedPtrs, PrefixLens, PtrPacker, PtrSlot, Stream,
+    bf16,
+};
 use anyhow::{Result, bail};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 
@@ -544,7 +548,15 @@ impl PrefixPool {
         state: &PrefixState,
         gdn_layer: usize,
     ) -> Result<CudaView<'_, f32>> {
-        let off = self.layout.rec_byte_off(state.unit_off, gdn_layer);
+        self.gdn_recurrent_view_at(state.unit_off, gdn_layer)
+    }
+
+    pub fn gdn_recurrent_view_at(
+        &self,
+        unit_off: usize,
+        gdn_layer: usize,
+    ) -> Result<CudaView<'_, f32>> {
+        let off = self.layout.rec_byte_off(unit_off, gdn_layer);
         self.slab.view::<f32>(off, self.layout.rec_elems)
     }
 
@@ -553,7 +565,15 @@ impl PrefixPool {
         state: &PrefixState,
         gdn_layer: usize,
     ) -> Result<CudaView<'_, bf16>> {
-        let off = self.layout.conv_byte_off(state.unit_off, gdn_layer);
+        self.gdn_conv_view_at(state.unit_off, gdn_layer)
+    }
+
+    pub fn gdn_conv_view_at(
+        &self,
+        unit_off: usize,
+        gdn_layer: usize,
+    ) -> Result<CudaView<'_, bf16>> {
+        let off = self.layout.conv_byte_off(unit_off, gdn_layer);
         self.slab.view::<bf16>(off, self.layout.conv_elems)
     }
 
@@ -628,6 +648,95 @@ impl PrefixPool {
     pub fn slab_mut_f32(&mut self) -> Result<CudaViewMut<'_, f32>> {
         self.slab.as_mut::<f32>()
     }
+
+    /// Validates that `reservations` `(unit_off, units, p_len)` refer to pairwise disjoint active
+    /// `Reserved` spans in this slab and packs all per-layer `(k, v, rec, conv)` device pointers
+    /// into `dst` in one H2D transfer. Taking `&mut self` guarantees exclusive access to the slab
+    /// while the returned [`PackedPtrs`] is alive.
+    pub fn pack_reserved_ptrs<'pool, 'tbl>(
+        &'pool mut self,
+        reservations: &[(usize, usize, usize)],
+        prefix_lens: &PrefixLens<'_>,
+        stream: &Stream,
+        dst: &'tbl mut CudaSlice<u64>,
+    ) -> Result<(PackedPtrs<'pool, 'tbl>, PrefillPtrSlots)> {
+        let mut seen = HashSet::with_capacity(reservations.len());
+        for &(unit_off, units, p_len) in reservations {
+            if !seen.insert(unit_off) {
+                bail!("duplicate reserved span unit_off {unit_off}");
+            }
+            let expected_units = self.layout.units_for(p_len);
+            if units != expected_units {
+                bail!(
+                    "reserved span units {units} != layout units {expected_units} for p_len={p_len}"
+                );
+            }
+            let is_reserved = self.alloc.spans.iter().any(|s| {
+                s.unit_off == unit_off && s.units == units && matches!(s.kind, SpanKind::Reserved)
+            });
+            if !is_reserved {
+                bail!("span ({unit_off}, {units}) is not an active reservation");
+            }
+        }
+        let n_full = self.layout.n_full;
+        let n_gdn = self.layout.n_gdn;
+        let n_tables = 2 * n_full + 2 * n_gdn;
+        let mut packer = PtrPacker::with_capacity(n_tables * reservations.len());
+        let k_slots: Vec<_> = (0..n_full)
+            .map(|fl| {
+                let views: Vec<_> = reservations
+                    .iter()
+                    .map(|&(off, _, p_len)| self.full_k_view_at(off, p_len, fl))
+                    .collect::<Result<_>>()?;
+                packer.push_scaled(views, prefix_lens, self.layout.kv_elems_per_tok)
+            })
+            .collect::<Result<_>>()?;
+        let v_slots: Vec<_> = (0..n_full)
+            .map(|fl| {
+                let views: Vec<_> = reservations
+                    .iter()
+                    .map(|&(off, _, p_len)| self.full_v_view_at(off, p_len, fl))
+                    .collect::<Result<_>>()?;
+                packer.push_scaled(views, prefix_lens, self.layout.kv_elems_per_tok)
+            })
+            .collect::<Result<_>>()?;
+        let rec_slots: Vec<_> = (0..n_gdn)
+            .map(|gl| {
+                let views: Vec<_> = reservations
+                    .iter()
+                    .map(|&(off, _, _)| self.gdn_recurrent_view_at(off, gl))
+                    .collect::<Result<_>>()?;
+                packer.push_fixed(views, self.layout.rec_elems)
+            })
+            .collect::<Result<_>>()?;
+        let conv_slots: Vec<_> = (0..n_gdn)
+            .map(|gl| {
+                let views: Vec<_> = reservations
+                    .iter()
+                    .map(|&(off, _, _)| self.gdn_conv_view_at(off, gl))
+                    .collect::<Result<_>>()?;
+                packer.push_fixed(views, self.layout.conv_elems)
+            })
+            .collect::<Result<_>>()?;
+        let packed = packer.write_into(stream, dst)?;
+        Ok((
+            packed,
+            PrefillPtrSlots {
+                k_slots,
+                v_slots,
+                rec_slots,
+                conv_slots,
+            },
+        ))
+    }
+}
+
+/// Per-layer pointer slots returned by [`PrefixPool::pack_reserved_ptrs`].
+pub struct PrefillPtrSlots {
+    pub k_slots: Vec<PtrSlot<bf16>>,
+    pub v_slots: Vec<PtrSlot<bf16>>,
+    pub rec_slots: Vec<PtrSlot<f32>>,
+    pub conv_slots: Vec<PtrSlot<bf16>>,
 }
 
 #[cfg(test)]

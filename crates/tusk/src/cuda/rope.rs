@@ -1,7 +1,10 @@
 //! Host launchers for crates/tusk-kernels/src/rope.rs.
 
 use super::launch::kernels;
-use super::{CudaSlice, CudaView, CudaViewMut, RowIndices, Stream, bf16, check_len, dev_ptr};
+use super::{
+    CudaSlice, CudaView, CudaViewMut, PtrTable, RowIndices, SeqLens, Stream, TokToBranch, bf16,
+    check_len, dev_ptr,
+};
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -120,6 +123,102 @@ pub fn attn_qkv_prep(
         s.sec2,
         s.eps,
         s.kv_head_major as i32,
+    )
+}
+
+/// Ragged multi-prefix QKV preparation: writes contiguous `q_out`/`gate_out` `[total_t, q_heads, D]`
+/// and scatters head-major K/V `[kv_heads, P_b, D]` into per-prefix buffers `k_ptrs[b]`/`v_ptrs[b]`.
+pub fn attn_qkv_prep_ragged(
+    s: &QkvPrepShape,
+    qkv_raw: CudaView<bf16>,
+    q_norm_w: CudaView<bf16>,
+    k_norm_w: CudaView<bf16>,
+    (pos_t, pos_h, pos_w): (CudaView<i32>, CudaView<i32>, CudaView<i32>),
+    cu_seqlens: &SeqLens,
+    token_to_branch: &TokToBranch,
+    q_out: CudaViewMut<bf16>,
+    gate_out: CudaViewMut<bf16>,
+    k_ptrs: PtrTable<bf16>,
+    v_ptrs: PtrTable<bf16>,
+    stream: &Stream,
+) -> Result<()> {
+    let total_t = cu_seqlens.total_tokens();
+    if total_t == 0 {
+        return Ok(());
+    }
+    let (qh, kvh, hd) = (s.num_q_heads, s.num_kv_heads, s.head_dim);
+    if hd == 0 || hd > 256 || hd % 32 != 0 || s.rotary_dim == 0 || s.rotary_dim > 128 {
+        bail!(
+            "attn_qkv_prep_ragged: unsupported head_dim {hd} / rotary_dim {}",
+            s.rotary_dim
+        );
+    }
+    if token_to_branch.len() != total_t || token_to_branch.num_branches() != cu_seqlens.num_seqs() {
+        bail!("attn_qkv_prep_ragged: token_to_branch does not match cu_seqlens");
+    }
+    check_len(
+        "attn_qkv_prep_ragged qkv_raw",
+        qkv_raw.len(),
+        total_t * (qh * 2 * hd + 2 * kvh * hd),
+    )?;
+    check_len("attn_qkv_prep_ragged q_norm_w", q_norm_w.len(), hd)?;
+    check_len("attn_qkv_prep_ragged k_norm_w", k_norm_w.len(), hd)?;
+    for p in [&pos_t, &pos_h, &pos_w] {
+        check_len("attn_qkv_prep_ragged positions", p.len(), total_t)?;
+    }
+    check_len("attn_qkv_prep_ragged q_out", q_out.len(), total_t * qh * hd)?;
+    check_len(
+        "attn_qkv_prep_ragged gate_out",
+        gate_out.len(),
+        total_t * qh * hd,
+    )?;
+    check_len(
+        "attn_qkv_prep_ragged k_ptrs",
+        k_ptrs.len(),
+        cu_seqlens.num_seqs(),
+    )?;
+    check_len(
+        "attn_qkv_prep_ragged v_ptrs",
+        v_ptrs.len(),
+        cu_seqlens.num_seqs(),
+    )?;
+    check_len(
+        "attn_qkv_prep_ragged k stride",
+        k_ptrs.min_elems(),
+        kvh * hd,
+    )?;
+    check_len(
+        "attn_qkv_prep_ragged v stride",
+        v_ptrs.min_elems(),
+        kvh * hd,
+    )?;
+    let freq = inv_freq(stream, s.rotary_dim / 2, s.rotary_dim, s.rope_theta)?;
+    kernels::attn_qkv_prep_ragged_kernel(
+        (total_t as u32, (qh + kvh) as u32),
+        hd as u32,
+        0,
+        stream,
+        dev_ptr(&qkv_raw),
+        dev_ptr(&q_norm_w),
+        dev_ptr(&k_norm_w),
+        dev_ptr(&freq),
+        dev_ptr(&pos_t),
+        dev_ptr(&pos_h),
+        dev_ptr(&pos_w),
+        cu_seqlens.ptr(),
+        token_to_branch.ptr(),
+        dev_ptr(&q_out),
+        dev_ptr(&gate_out),
+        k_ptrs.ptr(),
+        v_ptrs.ptr(),
+        total_t as i32,
+        qh as i32,
+        kvh as i32,
+        hd as i32,
+        s.rotary_dim as i32,
+        s.sec1,
+        s.sec2,
+        s.eps,
     )
 }
 

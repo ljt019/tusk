@@ -23,7 +23,7 @@ use std::time::Instant;
 use tracing::warn;
 
 /// Bump when the table layout or its meaning changes; older files are ignored.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 /// INT8 uses the fused kernel only when it beats cuBLASLt by more than this (noise margin).
 const FUSED_MARGIN: f64 = 0.97;
 

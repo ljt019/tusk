@@ -1,6 +1,6 @@
 [package]
 name = "tusk"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Dedicated Rust + CUDA inference engine for baselabs/elephant-1 decision model"
 license = "MIT"

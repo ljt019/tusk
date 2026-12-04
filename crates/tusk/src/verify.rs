@@ -1,4 +1,4 @@
-use crate::engine::{ElephantEngine, SuffixBranch};
+use crate::engine::{ElephantEngine, PrefillBatchOutcome, SuffixBranch};
 use crate::schema::{Answer, MediaItem, NoulCriteria, Question, SystemOneRequest};
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -267,6 +267,57 @@ pub fn run_verify(
         fail(format!(
             "ragged multi-branch batching diverged from solo forward: {max_batch_diff}"
         ));
+    }
+
+    // 2b. Ragged multi-prefix prefill vs solo prefix prefill equivalence (3 distinct unequal states)
+    {
+        let mut preps = Vec::with_capacity(3);
+        let states = [
+            json!({"id": "ragged_p0", "msg": "Quick billing question about invoice #101."}),
+            json!({"id": "ragged_p1", "msg": "My package was supposed to arrive last Tuesday and the tracking link shows it stuck in Memphis for five days. Can someone check what happened?"}),
+            json!({"id": "ragged_p2", "msg": "API returns HTTP 500 when uploading a 4MB JSON payload with nested UTF-8 keys."}),
+        ];
+        for st in states {
+            let mut r = req.clone();
+            r.state = st;
+            preps.push(engine.prepare_request(r, 1, false)?);
+        }
+        let prep_refs: Vec<_> = preps.iter().collect();
+        let batched_prefixes = match engine.prefill_cold_prefixes(&prep_refs)? {
+            PrefillBatchOutcome::Ready(ps) => ps,
+            PrefillBatchOutcome::NeedSpace => {
+                bail!("ragged multi-prefix verify could not reserve 3 small prefixes");
+            }
+        };
+        let mut batched_prefill_logits = Vec::with_capacity(3);
+        for (p, pstate) in preps.iter().zip(batched_prefixes.iter()) {
+            let brs = p.branches(pstate);
+            let (l, _) = engine.run_branches(&brs, false)?;
+            batched_prefill_logits.push(l);
+        }
+        drop(batched_prefixes);
+        engine.prefix_cache.reset();
+
+        let mut max_prefix_batch_diff = 0.0_f64;
+        for (pi, p) in preps.iter().enumerate() {
+            let solo_pstate = engine.prefill_cold_prefix(p)?;
+            let brs = p.branches(&solo_pstate);
+            let (solo_l, _) = engine.run_branches(&brs, false)?;
+            for (row_b, row_s) in batched_prefill_logits[pi].iter().zip(solo_l.iter()) {
+                for (&a, &b) in row_b.iter().zip(row_s.iter()) {
+                    max_prefix_batch_diff = max_prefix_batch_diff.max((a - b).abs());
+                }
+            }
+        }
+        println!(
+            "  ragged multi-prefix(3) vs solo(1) max |Δlogit| = {:.3e}",
+            max_prefix_batch_diff
+        );
+        if max_prefix_batch_diff > 5e-2 {
+            fail(format!(
+                "ragged multi-prefix prefill diverged from solo prefill: {max_prefix_batch_diff}"
+            ));
+        }
     }
 
     // 3. Debiasing & two-letter slots (>26 options: A..Z + AA..AD)
@@ -706,8 +757,9 @@ fn rand_tag() -> u64 {
 mod gpu_tests {
     #![allow(unused_mut)]
     use crate::cuda::attention::{self, SuffixIn};
-    use crate::cuda::gdn::{self, ConvOut, RecurrenceIn};
+    use crate::cuda::gdn::{self, ConvOut, RecurrenceFinalState, RecurrenceIn};
     use crate::cuda::norm::{self, QuantOut};
+    use crate::cuda::rope::{self, QkvPrepShape};
     use crate::cuda::{
         CublasContext, CudaSlice, Pod, PrefixLens, PtrPacker, SeqLensBuf, Stream, TokToBranch,
         gemm_w8a8, init_device, mlp, new_stream, quant, read,
@@ -1101,7 +1153,7 @@ mod gpu_tests {
             },
             &d_cu_full.as_view(),
             None,
-            None,
+            RecurrenceFinalState::None,
             d_out_full.as_view_mut(),
             kh,
             vh,
@@ -1164,7 +1216,7 @@ mod gpu_tests {
             },
             &d_cu_p.as_view(),
             None,
-            Some(d_rec_st_p.as_view_mut()),
+            RecurrenceFinalState::Contiguous(d_rec_st_p.as_view_mut()),
             d_out_p.as_view_mut(),
             kh,
             vh,
@@ -1207,7 +1259,7 @@ mod gpu_tests {
             },
             &d_cu_s.as_view(),
             Some(packed.get(rec_slot)),
-            None,
+            RecurrenceFinalState::None,
             d_out_s.as_view_mut(),
             kh,
             vh,
@@ -1238,6 +1290,351 @@ mod gpu_tests {
         // 4:1 GQA takes the tensor-core kernels; 2:1 takes the generic fallbacks.
         attn_splitkv_vs_reference(8, 2);
         attn_splitkv_vs_reference(6, 3);
+    }
+
+    #[test]
+    fn test_gpu_ragged_prefill_matches_solo() {
+        let _ = init_device(0).unwrap();
+        let stream = new_stream().unwrap();
+
+        // Unequal prefix lengths including len=1 (< conv kernel width 4) and len=37 (> 32 KV tile).
+        let lens = [1usize, 7, 37];
+        let total: usize = lens.iter().sum();
+        let mut cu = vec![0i32];
+        let mut t2b = Vec::with_capacity(total);
+        for (bi, &l) in lens.iter().enumerate() {
+            t2b.resize(t2b.len() + l, bi as i32);
+            cu.push(*cu.last().unwrap() + l as i32);
+        }
+        let d_cu = SeqLensBuf::upload(&stream, &cu).unwrap();
+        let mut d_t2b_buf = zeros::<i32>(&stream, total);
+        let d_t2b = TokToBranch::write_into(&stream, &mut d_t2b_buf, &cu, &t2b).unwrap();
+        let plens_i32: Vec<i32> = lens.iter().map(|&l| l as i32).collect();
+        let mut d_plens_buf = zeros::<i32>(&stream, lens.len());
+        let d_plens = PrefixLens::write_into(&stream, &mut d_plens_buf, &plens_i32).unwrap();
+
+        // 1. GDN conv1d_prefix_ragged + gdn_recurrence (Scattered) vs solo
+        {
+            let kh = 2usize;
+            let vh = 4usize;
+            let kd = kh * 128;
+            let vd = vh * 128;
+            let cd = 2 * kd + vd;
+            let qkvz = f32_to_bf16_vec(&det_vec(total * (cd + vd), 101, 0.4));
+            let conv_w = f32_to_bf16_vec(&det_vec(cd * 4, 102, 0.3));
+            let a_proj = f32_to_bf16_vec(&det_vec(total * vh, 103, 0.4));
+            let b_proj = f32_to_bf16_vec(&det_vec(total * vh, 104, 0.4));
+            let a_log = f32_to_bf16_vec(&det_vec(vh, 105, 0.5));
+            let dt_bias = f32_to_bf16_vec(&det_vec(vh, 106, 0.2));
+
+            let d_qkvz = up(&stream, &qkvz);
+            let d_conv_w = up(&stream, &conv_w);
+            let d_a = up(&stream, &a_proj);
+            let d_b = up(&stream, &b_proj);
+            let d_a_log = up(&stream, &a_log);
+            let d_dt_bias = up(&stream, &dt_bias);
+
+            let mut d_q_rag = zeros::<bf16>(&stream, total * kd);
+            let mut d_k_rag = zeros::<bf16>(&stream, total * kd);
+            let mut d_v_rag = zeros::<bf16>(&stream, total * vd);
+            let mut d_z_rag = zeros::<bf16>(&stream, total * vd);
+            let mut d_out_rag = zeros::<bf16>(&stream, total * vd);
+            let d_cs_rag: Vec<_> = (0..lens.len())
+                .map(|_| zeros::<bf16>(&stream, cd * 3))
+                .collect();
+            let d_rs_rag: Vec<_> = (0..lens.len())
+                .map(|_| zeros::<f32>(&stream, vh * 128 * 128))
+                .collect();
+
+            let mut ptr_buf = zeros::<u64>(&stream, 2 * lens.len());
+            let mut packer = PtrPacker::with_capacity(2 * lens.len());
+            let cs_slot = packer
+                .push_fixed(d_cs_rag.iter().map(|b| b.as_view()), cd * 3)
+                .unwrap();
+            let rs_slot = packer
+                .push_fixed(d_rs_rag.iter().map(|b| b.as_view()), vh * 128 * 128)
+                .unwrap();
+            let packed = packer.write_into(&stream, &mut ptr_buf).unwrap();
+
+            gdn::gdn_conv1d_prefix_ragged(
+                d_qkvz.as_view(),
+                d_conv_w.as_view(),
+                &d_cu.as_view(),
+                &d_t2b,
+                packed.get(cs_slot),
+                ConvOut {
+                    q: d_q_rag.as_view_mut(),
+                    k: d_k_rag.as_view_mut(),
+                    v: d_v_rag.as_view_mut(),
+                    z: d_z_rag.as_view_mut(),
+                },
+                kd,
+                vd,
+                &stream,
+            )
+            .expect("gdn_conv1d_prefix_ragged");
+            gdn::gdn_recurrence(
+                RecurrenceIn {
+                    q: d_q_rag.as_view(),
+                    k: d_k_rag.as_view(),
+                    v: d_v_rag.as_view(),
+                    a_proj: d_a.as_view(),
+                    b_proj: d_b.as_view(),
+                    a_log: d_a_log.as_view(),
+                    dt_bias: d_dt_bias.as_view(),
+                },
+                &d_cu.as_view(),
+                None,
+                RecurrenceFinalState::Scattered(packed.get(rs_slot)),
+                d_out_rag.as_view_mut(),
+                kh,
+                vh,
+                &stream,
+            )
+            .expect("gdn_recurrence scattered");
+            stream.synchronize().unwrap();
+
+            let mut h_out_rag = vec![bf16::ZERO; total * vd];
+            let mut h_z_rag = vec![bf16::ZERO; total * vd];
+            read(&stream, d_out_rag.as_view(), &mut h_out_rag).unwrap();
+            read(&stream, d_z_rag.as_view(), &mut h_z_rag).unwrap();
+
+            for (bi, &l) in lens.iter().enumerate() {
+                let s = cu[bi] as usize;
+                let mut d_q_s = zeros::<bf16>(&stream, l * kd);
+                let mut d_k_s = zeros::<bf16>(&stream, l * kd);
+                let mut d_v_s = zeros::<bf16>(&stream, l * vd);
+                let mut d_z_s = zeros::<bf16>(&stream, l * vd);
+                let mut d_cs_s = zeros::<bf16>(&stream, cd * 3);
+                let mut d_rs_s = zeros::<f32>(&stream, vh * 128 * 128);
+                let mut d_out_s = zeros::<bf16>(&stream, l * vd);
+                let d_cu_s = SeqLensBuf::upload(&stream, &[0i32, l as i32]).unwrap();
+
+                gdn::gdn_conv1d_prefix(
+                    d_qkvz.slice(s * (cd + vd)..(s + l) * (cd + vd)),
+                    d_conv_w.as_view(),
+                    Some(d_cs_s.as_view_mut()),
+                    ConvOut {
+                        q: d_q_s.as_view_mut(),
+                        k: d_k_s.as_view_mut(),
+                        v: d_v_s.as_view_mut(),
+                        z: d_z_s.as_view_mut(),
+                    },
+                    l,
+                    kd,
+                    vd,
+                    &stream,
+                )
+                .unwrap();
+                gdn::gdn_recurrence(
+                    RecurrenceIn {
+                        q: d_q_s.as_view(),
+                        k: d_k_s.as_view(),
+                        v: d_v_s.as_view(),
+                        a_proj: d_a.slice(s * vh..(s + l) * vh),
+                        b_proj: d_b.slice(s * vh..(s + l) * vh),
+                        a_log: d_a_log.as_view(),
+                        dt_bias: d_dt_bias.as_view(),
+                    },
+                    &d_cu_s.as_view(),
+                    None,
+                    RecurrenceFinalState::Contiguous(d_rs_s.as_view_mut()),
+                    d_out_s.as_view_mut(),
+                    kh,
+                    vh,
+                    &stream,
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+
+                let mut h_out_s = vec![bf16::ZERO; l * vd];
+                let mut h_z_s = vec![bf16::ZERO; l * vd];
+                let mut h_cs_s = vec![bf16::ZERO; cd * 3];
+                let mut h_cs_r = vec![bf16::ZERO; cd * 3];
+                let mut h_rs_s = vec![0.0f32; vh * 128 * 128];
+                let mut h_rs_r = vec![0.0f32; vh * 128 * 128];
+                read(&stream, d_out_s.as_view(), &mut h_out_s).unwrap();
+                read(&stream, d_z_s.as_view(), &mut h_z_s).unwrap();
+                read(&stream, d_cs_s.as_view(), &mut h_cs_s).unwrap();
+                read(&stream, d_cs_rag[bi].as_view(), &mut h_cs_r).unwrap();
+                read(&stream, d_rs_s.as_view(), &mut h_rs_s).unwrap();
+                read(&stream, d_rs_rag[bi].as_view(), &mut h_rs_r).unwrap();
+
+                assert_eq!(
+                    h_out_rag[s * vd..(s + l) * vd],
+                    h_out_s[..],
+                    "GDN ragged output != solo for prefix {bi} (len={l})"
+                );
+                assert_eq!(
+                    h_z_rag[s * vd..(s + l) * vd],
+                    h_z_s[..],
+                    "GDN ragged z != solo for prefix {bi}"
+                );
+                assert_eq!(
+                    h_cs_r, h_cs_s,
+                    "GDN ragged conv state != solo for prefix {bi}"
+                );
+                assert_eq!(
+                    h_rs_r, h_rs_s,
+                    "GDN ragged recurrent state != solo for prefix {bi}"
+                );
+            }
+        }
+
+        // 2. FullAttn QKV prep ragged + attn_prefill_d256_ragged across 4:1, 6:1, and 2:1 GQA
+        let hd = 256usize;
+        for (qh, kvh) in [(8usize, 2usize), (12, 2), (6, 3)] {
+            let qkv_w = qh * 2 * hd + 2 * kvh * hd;
+            let qkv_raw = f32_to_bf16_vec(&det_vec(total * qkv_w, 200 + qh as u64, 0.35));
+            let q_nw = f32_to_bf16_vec(&det_vec(hd, 201, 0.2));
+            let k_nw = f32_to_bf16_vec(&det_vec(hd, 202, 0.2));
+            let pos_t: Vec<i32> = (0..total as i32).map(|i| i % 23).collect();
+            let pos_h: Vec<i32> = (0..total as i32).map(|i| (i * 3) % 19).collect();
+            let pos_w: Vec<i32> = (0..total as i32).map(|i| (i * 5) % 17).collect();
+
+            let d_raw = up(&stream, &qkv_raw);
+            let d_qnw = up(&stream, &q_nw);
+            let d_knw = up(&stream, &k_nw);
+            let d_pt = up(&stream, &pos_t);
+            let d_ph = up(&stream, &pos_h);
+            let d_pw = up(&stream, &pos_w);
+
+            let mut d_q_rag = zeros::<bf16>(&stream, total * qh * hd);
+            let mut d_g_rag = zeros::<bf16>(&stream, total * qh * hd);
+            let mut d_o_rag = zeros::<bf16>(&stream, total * qh * hd);
+            let d_k_rag: Vec<_> = lens
+                .iter()
+                .map(|&l| zeros::<bf16>(&stream, kvh * l * hd))
+                .collect();
+            let d_v_rag: Vec<_> = lens
+                .iter()
+                .map(|&l| zeros::<bf16>(&stream, kvh * l * hd))
+                .collect();
+
+            let mut ptr_buf = zeros::<u64>(&stream, 2 * lens.len());
+            let mut packer = PtrPacker::with_capacity(2 * lens.len());
+            let k_slot = packer
+                .push_scaled(d_k_rag.iter().map(|b| b.as_view()), &d_plens, kvh * hd)
+                .unwrap();
+            let v_slot = packer
+                .push_scaled(d_v_rag.iter().map(|b| b.as_view()), &d_plens, kvh * hd)
+                .unwrap();
+            let packed = packer.write_into(&stream, &mut ptr_buf).unwrap();
+
+            let shape = QkvPrepShape {
+                t: total,
+                num_q_heads: qh,
+                num_kv_heads: kvh,
+                head_dim: hd,
+                rotary_dim: 64,
+                sec1: 11,
+                sec2: 11,
+                rope_theta: 10_000_000.0,
+                eps: 1e-6,
+                kv_head_major: true,
+            };
+            rope::attn_qkv_prep_ragged(
+                &shape,
+                d_raw.as_view(),
+                d_qnw.as_view(),
+                d_knw.as_view(),
+                (d_pt.as_view(), d_ph.as_view(), d_pw.as_view()),
+                &d_cu.as_view(),
+                &d_t2b,
+                d_q_rag.as_view_mut(),
+                d_g_rag.as_view_mut(),
+                packed.get(k_slot),
+                packed.get(v_slot),
+                &stream,
+            )
+            .expect("attn_qkv_prep_ragged");
+
+            for causal in [false, true] {
+                attention::attn_prefill_d256_ragged(
+                    d_q_rag.as_view(),
+                    d_g_rag.as_view(),
+                    &d_cu.as_view(),
+                    packed.get(k_slot),
+                    packed.get(v_slot),
+                    d_o_rag.as_view_mut(),
+                    qh,
+                    kvh,
+                    causal,
+                    &stream,
+                )
+                .expect("attn_prefill_d256_ragged");
+                stream.synchronize().unwrap();
+
+                let mut h_o_rag = vec![bf16::ZERO; total * qh * hd];
+                read(&stream, d_o_rag.as_view(), &mut h_o_rag).unwrap();
+
+                for (bi, &l) in lens.iter().enumerate() {
+                    let s = cu[bi] as usize;
+                    let mut d_q_s = zeros::<bf16>(&stream, l * qh * hd);
+                    let mut d_g_s = zeros::<bf16>(&stream, l * qh * hd);
+                    let mut d_k_s = zeros::<bf16>(&stream, kvh * l * hd);
+                    let mut d_v_s = zeros::<bf16>(&stream, kvh * l * hd);
+                    let mut d_o_s = zeros::<bf16>(&stream, l * qh * hd);
+                    let solo_shape = QkvPrepShape { t: l, ..shape };
+                    rope::attn_qkv_prep(
+                        &solo_shape,
+                        d_raw.slice(s * qkv_w..(s + l) * qkv_w),
+                        d_qnw.as_view(),
+                        d_knw.as_view(),
+                        (
+                            d_pt.slice(s..s + l),
+                            d_ph.slice(s..s + l),
+                            d_pw.slice(s..s + l),
+                        ),
+                        d_q_s.as_view_mut(),
+                        d_g_s.as_view_mut(),
+                        d_k_s.as_view_mut(),
+                        d_v_s.as_view_mut(),
+                        &stream,
+                    )
+                    .unwrap();
+                    attention::attn_prefill_d256(
+                        d_q_s.as_view(),
+                        d_g_s.as_view(),
+                        d_k_s.as_view(),
+                        d_v_s.as_view(),
+                        d_o_s.as_view_mut(),
+                        l,
+                        qh,
+                        kvh,
+                        causal,
+                        &stream,
+                    )
+                    .unwrap();
+                    stream.synchronize().unwrap();
+
+                    let mut h_k_s = vec![bf16::ZERO; kvh * l * hd];
+                    let mut h_k_r = vec![bf16::ZERO; kvh * l * hd];
+                    let mut h_v_s = vec![bf16::ZERO; kvh * l * hd];
+                    let mut h_v_r = vec![bf16::ZERO; kvh * l * hd];
+                    let mut h_o_s = vec![bf16::ZERO; l * qh * hd];
+                    read(&stream, d_k_s.as_view(), &mut h_k_s).unwrap();
+                    read(&stream, d_k_rag[bi].as_view(), &mut h_k_r).unwrap();
+                    read(&stream, d_v_s.as_view(), &mut h_v_s).unwrap();
+                    read(&stream, d_v_rag[bi].as_view(), &mut h_v_r).unwrap();
+                    read(&stream, d_o_s.as_view(), &mut h_o_s).unwrap();
+
+                    assert_eq!(
+                        h_k_r, h_k_s,
+                        "attn_qkv_prep_ragged K != solo (qh={qh}, kvh={kvh}, bi={bi})"
+                    );
+                    assert_eq!(
+                        h_v_r, h_v_s,
+                        "attn_qkv_prep_ragged V != solo (qh={qh}, kvh={kvh}, bi={bi})"
+                    );
+                    assert_eq!(
+                        h_o_rag[s * qh * hd..(s + l) * qh * hd],
+                        h_o_s[..],
+                        "attn_prefill_d256_ragged out != solo (qh={qh}, kvh={kvh}, causal={causal}, bi={bi})"
+                    );
+                }
+            }
+        }
     }
 
     fn attn_splitkv_vs_reference(qh: usize, kvh: usize) {
@@ -2439,7 +2836,7 @@ mod gpu_tests {
                 },
                 &d_cu.as_view(),
                 Some(packed.get(r_slot)),
-                None,
+                RecurrenceFinalState::None,
                 d_out_all.as_view_mut(),
                 kh,
                 vh,
@@ -2499,7 +2896,7 @@ mod gpu_tests {
                     },
                     &d_cub.as_view(),
                     Some(p.get(rs)),
-                    None,
+                    RecurrenceFinalState::None,
                     d_ob.as_view_mut(),
                     kh,
                     vh,
@@ -2974,13 +3371,14 @@ mod gpu_tests {
         let d_cu_v = SeqLensBuf::upload(&stream, &cu_v).unwrap();
         let mut d_vo = zeros::<bf16>(&stream, total_v * nh * vd);
 
-        attention::vision_attn_varlen_d72(
+        attention::vision_attn_varlen(
             d_vq.as_view(),
             d_vk.as_view(),
             d_vv.as_view(),
             &d_cu_v.as_view(),
             d_vo.as_view_mut(),
             nh,
+            vd,
             &stream,
         )
         .expect("tc_vision_attn_d72");
@@ -3025,5 +3423,333 @@ mod gpu_tests {
             max_v_err < 1.5e-2,
             "vision D=72 TC attention error too large: {max_v_err}"
         );
+
+        // 3) Ragged multi-segment Vision D=64 Tensor Core attention (joey-1 ViT)
+        let vd64 = 64usize;
+        let vscale64 = 1.0_f64 / (vd64 as f64).sqrt();
+        let vq64 = f32_to_bf16_vec(&det_vec(total_v * nh * vd64, 911, 0.35));
+        let vk64 = f32_to_bf16_vec(&det_vec(total_v * nh * vd64, 912, 0.35));
+        let vv64 = f32_to_bf16_vec(&det_vec(total_v * nh * vd64, 913, 0.35));
+        let d_vq64 = up(&stream, &vq64);
+        let d_vk64 = up(&stream, &vk64);
+        let d_vv64 = up(&stream, &vv64);
+        let mut d_vo64 = zeros::<bf16>(&stream, total_v * nh * vd64);
+
+        attention::vision_attn_varlen(
+            d_vq64.as_view(),
+            d_vk64.as_view(),
+            d_vv64.as_view(),
+            &d_cu_v.as_view(),
+            d_vo64.as_view_mut(),
+            nh,
+            vd64,
+            &stream,
+        )
+        .expect("tc_vision_attn_d64");
+        stream.synchronize().unwrap();
+        let mut hvo64 = vec![bf16::ZERO; total_v * nh * vd64];
+        read(&stream, d_vo64.as_view(), &mut hvo64).unwrap();
+
+        let mut max_v64_err = 0.0_f64;
+        for (si, &slen) in seg_lens.iter().enumerate() {
+            let s0 = cu_v[si] as usize;
+            for t in 0..slen {
+                for h in 0..nh {
+                    let mut sc = vec![0.0_f64; slen];
+                    let mut mx = f64::NEG_INFINITY;
+                    for j in 0..slen {
+                        let mut dot = 0.0_f64;
+                        for d in 0..vd64 {
+                            dot += (vq64[((s0 + t) * nh + h) * vd64 + d].to_f32() as f64)
+                                * (vk64[((s0 + j) * nh + h) * vd64 + d].to_f32() as f64);
+                        }
+                        sc[j] = dot * vscale64;
+                        mx = mx.max(sc[j]);
+                    }
+                    let mut l = 0.0_f64;
+                    for v in &mut sc {
+                        *v = (*v - mx).exp();
+                        l += *v;
+                    }
+                    for d in 0..vd64 {
+                        let mut acc = 0.0_f64;
+                        for j in 0..slen {
+                            acc += (sc[j] / l)
+                                * (vv64[((s0 + j) * nh + h) * vd64 + d].to_f32() as f64);
+                        }
+                        let got = hvo64[((s0 + t) * nh + h) * vd64 + d].to_f32() as f64;
+                        max_v64_err = max_v64_err.max((got - acc).abs());
+                    }
+                }
+            }
+        }
+        println!("Vision TC varlen D=64 max_err = {max_v64_err:.6e}");
+        assert!(
+            max_v64_err < 1.5e-2,
+            "vision D=64 TC attention error too large: {max_v64_err}"
+        );
+    }
+
+    /// Verifies `mammoth-1` GQA 6:1 TC attention (prefill & split-KV suffix, bidirectional &
+    /// causal) against a double-precision CPU reference.
+    #[test]
+    fn test_gqa6_tc_attention() {
+        let _gpu = init_device(0).expect("CUDA device 0");
+        let stream = new_stream().unwrap();
+        let d = 256usize;
+        let qh = 12usize; // 2 KV heads x 6 Q heads/KV
+        let kvh = 2usize;
+        let scale = 1.0_f64 / (d as f64).sqrt();
+
+        // 1) Prefill T=39 (crosses BQ=8 & BK=32) in both bidirectional and causal modes.
+        let t_len = 39usize;
+        let q = f32_to_bf16_vec(&det_vec(t_len * qh * d, 921, 0.3));
+        let gate = f32_to_bf16_vec(&det_vec(t_len * qh * d, 922, 0.4));
+        let k = f32_to_bf16_vec(&det_vec(kvh * t_len * d, 923, 0.3));
+        let v = f32_to_bf16_vec(&det_vec(kvh * t_len * d, 924, 0.3));
+        let d_q = up(&stream, &q);
+        let d_g = up(&stream, &gate);
+        let d_k = up(&stream, &k);
+        let d_v = up(&stream, &v);
+        let mut d_o = zeros::<bf16>(&stream, t_len * qh * d);
+
+        for causal in [false, true] {
+            attention::attn_prefill_d256(
+                d_q.as_view(),
+                d_g.as_view(),
+                d_k.as_view(),
+                d_v.as_view(),
+                d_o.as_view_mut(),
+                t_len,
+                qh,
+                kvh,
+                causal,
+                &stream,
+            )
+            .expect("gqa6 prefill");
+            stream.synchronize().unwrap();
+            let mut ho = vec![bf16::ZERO; t_len * qh * d];
+            read(&stream, d_o.as_view(), &mut ho).unwrap();
+
+            let mut max_err = 0.0_f64;
+            for t in 0..t_len {
+                let k_lim = if causal { t + 1 } else { t_len };
+                for h in 0..qh {
+                    let kh = h / 6;
+                    let mut sc = vec![0.0_f64; k_lim];
+                    let mut mx = f64::NEG_INFINITY;
+                    for j in 0..k_lim {
+                        let mut dot = 0.0_f64;
+                        for c in 0..d {
+                            dot += (q[(t * qh + h) * d + c].to_f32() as f64)
+                                * (k[(kh * t_len + j) * d + c].to_f32() as f64);
+                        }
+                        sc[j] = dot * scale;
+                        mx = mx.max(sc[j]);
+                    }
+                    let mut l = 0.0_f64;
+                    for s in &mut sc {
+                        *s = (*s - mx).exp();
+                        l += *s;
+                    }
+                    for c in 0..d {
+                        let mut acc = 0.0_f64;
+                        for j in 0..k_lim {
+                            acc += (sc[j] / l) * (v[(kh * t_len + j) * d + c].to_f32() as f64);
+                        }
+                        let g = gate[(t * qh + h) * d + c].to_f32() as f64;
+                        let exp = acc * (1.0 / (1.0 + (-g).exp()));
+                        let got = ho[(t * qh + h) * d + c].to_f32() as f64;
+                        max_err = max_err.max((got - exp).abs());
+                    }
+                }
+            }
+            println!("GQA6 prefill (causal={causal}) max_err = {max_err:.6e}");
+            assert!(
+                max_err < 1.5e-2,
+                "gqa6 prefill (causal={causal}) error too large: {max_err}"
+            );
+        }
+
+        // 2) Split-KV ragged suffix (2 branches: P=37/S=11 and P=13/S=5)
+        let p_lens = [37usize, 13];
+        let s_lens = [11usize, 5];
+        let total_s: usize = s_lens.iter().sum();
+        let cu_s = [0i32, s_lens[0] as i32, total_s as i32];
+        let p_lens_i32 = [p_lens[0] as i32, p_lens[1] as i32];
+
+        let pk0 = f32_to_bf16_vec(&det_vec(kvh * p_lens[0] * d, 931, 0.3));
+        let pv0 = f32_to_bf16_vec(&det_vec(kvh * p_lens[0] * d, 932, 0.3));
+        let pk1 = f32_to_bf16_vec(&det_vec(kvh * p_lens[1] * d, 933, 0.3));
+        let pv1 = f32_to_bf16_vec(&det_vec(kvh * p_lens[1] * d, 934, 0.3));
+        let qs = f32_to_bf16_vec(&det_vec(total_s * qh * d, 935, 0.3));
+        let gs = f32_to_bf16_vec(&det_vec(total_s * qh * d, 936, 0.4));
+        let ks = f32_to_bf16_vec(&det_vec(total_s * kvh * d, 937, 0.3));
+        let vs = f32_to_bf16_vec(&det_vec(total_s * kvh * d, 938, 0.3));
+
+        let d_pk0 = up(&stream, &pk0);
+        let d_pv0 = up(&stream, &pv0);
+        let d_pk1 = up(&stream, &pk1);
+        let d_pv1 = up(&stream, &pv1);
+        let d_qs = up(&stream, &qs);
+        let d_gs = up(&stream, &gs);
+        let d_ks = up(&stream, &ks);
+        let d_vs = up(&stream, &vs);
+        let d_cu = SeqLensBuf::upload(&stream, &cu_s).unwrap();
+        let mut d_pl_buf = zeros::<i32>(&stream, 2);
+        let d_pl = PrefixLens::write_into(&stream, &mut d_pl_buf, &p_lens_i32).unwrap();
+        let mut packer = PtrPacker::with_capacity(4);
+        let k_slot = packer
+            .push_fixed([d_pk0.as_view(), d_pk1.as_view()], kvh * d)
+            .unwrap();
+        let v_slot = packer
+            .push_fixed([d_pv0.as_view(), d_pv1.as_view()], kvh * d)
+            .unwrap();
+        let mut d_ptrs_buf = zeros::<u64>(&stream, 4);
+        let packed = packer.write_into(&stream, &mut d_ptrs_buf).unwrap();
+        let mut d_os = zeros::<bf16>(&stream, total_s * qh * d);
+
+        let pks = [&pk0, &pk1];
+        let pvs = [&pv0, &pv1];
+        for causal in [false, true] {
+            attention::attn_suffix_splitkv_d256(
+                attention::SuffixIn {
+                    q: d_qs.as_view(),
+                    gate: d_gs.as_view(),
+                    k: d_ks.as_view(),
+                    v: d_vs.as_view(),
+                },
+                &d_cu.as_view(),
+                &d_pl,
+                packed.get(k_slot),
+                packed.get(v_slot),
+                d_os.as_view_mut(),
+                qh,
+                kvh,
+                causal,
+                &stream,
+            )
+            .expect("gqa6 suffix");
+            stream.synchronize().unwrap();
+            let mut hos = vec![bf16::ZERO; total_s * qh * d];
+            read(&stream, d_os.as_view(), &mut hos).unwrap();
+
+            let mut max_err = 0.0_f64;
+            for b in 0..2 {
+                let s0 = cu_s[b] as usize;
+                let sl = s_lens[b];
+                let pl = p_lens[b];
+                for t in 0..sl {
+                    let s_lim = if causal { t + 1 } else { sl };
+                    for h in 0..qh {
+                        let kh = h / 6;
+                        let mut sc = Vec::with_capacity(pl + s_lim);
+                        let mut mx = f64::NEG_INFINITY;
+                        for j in 0..pl {
+                            let mut dot = 0.0_f64;
+                            for c in 0..d {
+                                dot += (qs[((s0 + t) * qh + h) * d + c].to_f32() as f64)
+                                    * (pks[b][(kh * pl + j) * d + c].to_f32() as f64);
+                            }
+                            let v = dot * scale;
+                            mx = mx.max(v);
+                            sc.push(v);
+                        }
+                        for j in 0..s_lim {
+                            let mut dot = 0.0_f64;
+                            for c in 0..d {
+                                dot += (qs[((s0 + t) * qh + h) * d + c].to_f32() as f64)
+                                    * (ks[((s0 + j) * kvh + kh) * d + c].to_f32() as f64);
+                            }
+                            let v = dot * scale;
+                            mx = mx.max(v);
+                            sc.push(v);
+                        }
+                        let mut l = 0.0_f64;
+                        for s in &mut sc {
+                            *s = (*s - mx).exp();
+                            l += *s;
+                        }
+                        for c in 0..d {
+                            let mut acc = 0.0_f64;
+                            for j in 0..pl {
+                                acc +=
+                                    (sc[j] / l) * (pvs[b][(kh * pl + j) * d + c].to_f32() as f64);
+                            }
+                            for j in 0..s_lim {
+                                acc += (sc[pl + j] / l)
+                                    * (vs[((s0 + j) * kvh + kh) * d + c].to_f32() as f64);
+                            }
+                            let g = gs[((s0 + t) * qh + h) * d + c].to_f32() as f64;
+                            let exp = acc * (1.0 / (1.0 + (-g).exp()));
+                            let got = hos[((s0 + t) * qh + h) * d + c].to_f32() as f64;
+                            max_err = max_err.max((got - exp).abs());
+                        }
+                    }
+                }
+            }
+            println!("GQA6 suffix (causal={causal}) max_err = {max_err:.6e}");
+            assert!(
+                max_err < 1.5e-2,
+                "gqa6 suffix (causal={causal}) error too large: {max_err}"
+            );
+        }
+    }
+
+    /// Verifies the fast Hadamard INT8 kernels for `joey-1` (K=2048, 6144) and `mammoth-1`
+    /// (K=5120, 6144, 17408) are bit-identical to the generic shared-memory kernel.
+    #[test]
+    fn test_hadamard_multimodel_bit_exact() {
+        let _gpu = init_device(0).expect("CUDA device 0");
+        let stream = new_stream().unwrap();
+        let m = 5usize;
+        let m_pad = 8usize;
+        for &k in &[2048usize, 4096, 5120, 6144, 12288, 17408] {
+            let block = quant::hadamard_block_size(k);
+            let x = f32_to_bf16_vec(&det_vec(m * k, 950 + k as u64, 0.7));
+            let d_x = up(&stream, &x);
+            let mut d_q_fast = zeros::<u8>(&stream, m_pad * k);
+            let mut d_s_fast = zeros::<f32>(&stream, m_pad);
+            let mut d_q_gen = zeros::<u8>(&stream, m_pad * k);
+            let mut d_s_gen = zeros::<f32>(&stream, m_pad);
+
+            quant::hadamard_quantize_rows_int8(
+                d_x.as_view(),
+                d_q_fast.as_view_mut(),
+                d_s_fast.as_view_mut(),
+                m,
+                m_pad,
+                k,
+                &stream,
+            )
+            .expect("fast hadamard");
+            quant::hadamard_quantize_rows_int8_generic(
+                d_x.as_view(),
+                d_q_gen.as_view_mut(),
+                d_s_gen.as_view_mut(),
+                m,
+                m_pad,
+                k,
+                block,
+                &stream,
+            )
+            .expect("generic hadamard");
+            stream.synchronize().unwrap();
+
+            let mut q_fast = vec![0u8; m_pad * k];
+            let mut q_gen = vec![0u8; m_pad * k];
+            let mut s_fast = vec![0.0f32; m_pad];
+            let mut s_gen = vec![0.0f32; m_pad];
+            read(&stream, d_q_fast.as_view(), &mut q_fast).unwrap();
+            read(&stream, d_q_gen.as_view(), &mut q_gen).unwrap();
+            read(&stream, d_s_fast.as_view(), &mut s_fast).unwrap();
+            read(&stream, d_s_gen.as_view(), &mut s_gen).unwrap();
+
+            assert_eq!(s_fast, s_gen, "scales mismatch at K={k} (block={block})");
+            assert_eq!(
+                q_fast, q_gen,
+                "int8 bytes mismatch at K={k} (block={block})"
+            );
+        }
     }
 }

@@ -236,10 +236,33 @@ pub unsafe fn quantize_tokens_fp8_kernel(
     }
 }
 
+/// In-place fast Walsh-Hadamard transform of one block of `b` floats in shared memory.
+#[inline(always)]
+unsafe fn fwht_block_smem(row_buf: *mut f32, b: i32) {
+    unsafe {
+        let pairs = b >> 1;
+        let mut h = 1;
+        while h < b {
+            let mut p = tid();
+            while p < pairs {
+                let a = ((p / h) * (2 * h) + (p % h)) as usize;
+                let u = *row_buf.add(a);
+                let v = *row_buf.add(a + h as usize);
+                *row_buf.add(a) = u + v;
+                *row_buf.add(a + h as usize) = u - v;
+                p += ntid();
+            }
+            sync();
+            h <<= 1;
+        }
+    }
+}
+
 /// INT8 after a Hadamard rotation (QuaRot-style), generic K: each row is multiplied by a
 /// block-diagonal orthonormal Hadamard matrix (blocks of `block` along K), then quantized per
-/// row. One block per row, the row staged in dynamic shared memory (fp32, K <= 12288); fixed
-/// butterfly order, so results are deterministic and batch-independent. Padding rows are zeroed.
+/// row. One block per row, staging one `block`-wide slice at a time in dynamic shared memory
+/// (`block * 4` bytes, so any K works); fixed butterfly order, deterministic and batch-independent.
+/// Padding rows `[m, m_pad)` are zeroed.
 #[kernel]
 pub unsafe fn hadamard_quantize_rows_int8_kernel(
     x: *const u16,
@@ -271,40 +294,32 @@ pub unsafe fn hadamard_quantize_rows_int8_kernel(
             return;
         }
         let x_row = x.add(row as usize * k as usize);
-        let mut i = tid();
-        while i < k {
-            *row_buf.add(i as usize) = bf(*x_row.add(i as usize));
-            i += ntid();
-        }
-        sync();
-
-        // In-place fast Walsh-Hadamard transform within each block.
         let b = block;
-        let pairs = k >> 1;
-        let mut h = 1;
-        while h < b {
-            let mut p = tid();
-            while p < pairs {
-                let blk = p / (b >> 1);
-                let r = p % (b >> 1);
-                let a = (blk * b + (r / h) * (2 * h) + (r % h)) as usize;
-                let u = *row_buf.add(a);
-                let v = *row_buf.add(a + h as usize);
-                *row_buf.add(a) = u + v;
-                *row_buf.add(a + h as usize) = u - v;
-                p += ntid();
+        let num_blocks = k / b;
+        // 1/sqrt(B): exact when B is a power of four (1024 -> 1/32, 4096 -> 1/64).
+        let norm = 1.0 / (b as f32).sqrt();
+
+        // Pass 1: rotate each block in shared memory and collect the row-wide amax.
+        let mut amax = 0.0f32;
+        let mut blk = 0;
+        while blk < num_blocks {
+            let base = (blk * b) as usize;
+            let mut i = tid();
+            while i < b {
+                *row_buf.add(i as usize) = bf(*x_row.add(base + i as usize));
+                i += ntid();
             }
             sync();
-            h <<= 1;
-        }
-
-        // 1/sqrt(B): exact when B is a power of four (4096 -> 1/64, the engine's case).
-        let norm = 1.0 / (b as f32).sqrt();
-        let mut amax = 0.0f32;
-        let mut i = tid();
-        while i < k {
-            amax = fmaxf(amax, (*row_buf.add(i as usize) * norm).abs());
-            i += ntid();
+            fwht_block_smem(row_buf, b);
+            let mut i = tid();
+            while i < b {
+                amax = fmaxf(amax, (*row_buf.add(i as usize) * norm).abs());
+                i += ntid();
+            }
+            if num_blocks > 1 {
+                sync();
+            }
+            blk += 1;
         }
         amax = block_max(amax, red);
         let scale = fmaxf(amax, 1e-12) * (1.0 / INT8_MAX_F);
@@ -312,11 +327,35 @@ pub unsafe fn hadamard_quantize_rows_int8_kernel(
         if tid() == 0 {
             *scales.add(row as usize) = scale;
         }
-        let mut i = tid();
-        while i < k {
-            let v = clamp(*row_buf.add(i as usize) * norm * inv_scale, INT8_MAX_F);
-            *q_row.add(i as usize) = f2i_rn(v) as i8;
-            i += ntid();
+
+        // Pass 2: quantize directly from row_buf if K == block, otherwise rotate & quantize per block.
+        if num_blocks == 1 {
+            let mut i = tid();
+            while i < b {
+                let v = clamp(*row_buf.add(i as usize) * norm * inv_scale, INT8_MAX_F);
+                *q_row.add(i as usize) = f2i_rn(v) as i8;
+                i += ntid();
+            }
+            return;
+        }
+        let mut blk = 0;
+        while blk < num_blocks {
+            let base = (blk * b) as usize;
+            let mut i = tid();
+            while i < b {
+                *row_buf.add(i as usize) = bf(*x_row.add(base + i as usize));
+                i += ntid();
+            }
+            sync();
+            fwht_block_smem(row_buf, b);
+            let mut i = tid();
+            while i < b {
+                let v = clamp(*row_buf.add(i as usize) * norm * inv_scale, INT8_MAX_F);
+                *q_row.add(base + i as usize) = f2i_rn(v) as i8;
+                i += ntid();
+            }
+            sync();
+            blk += 1;
         }
     }
 }
@@ -470,6 +509,354 @@ macro_rules! hadamard4096_kernel {
 hadamard4096_kernel!(hadamard4096x1_quantize_rows_int8_kernel, 1);
 hadamard4096_kernel!(hadamard4096x2_quantize_rows_int8_kernel, 2);
 hadamard4096_kernel!(hadamard4096x3_quantize_rows_int8_kernel, 3);
+
+/// Fast path for K = NB * 2048 (`joey-1` K=2048/6144, `mammoth-1` K=6144), 256 threads per row
+/// (8 elements per thread, bit-identical to the generic kernel).
+macro_rules! hadamard2048_kernel {
+    ($name:ident, $nb:literal) => {
+        #[kernel]
+        #[launch_bounds(256)]
+        pub unsafe fn $name(x: *const u16, q: *mut i8, scales: *mut f32, m: i32, m_pad: i32) {
+            const NB: usize = $nb;
+            const K: usize = NB * 2048;
+            static mut XBUF: SharedArray<f32, { 2048 + 64 }> = SharedArray::UNINIT;
+            static mut RED: SharedArray<f32, 32> = SharedArray::UNINIT;
+            let row = bid_x();
+            if row >= m_pad {
+                return;
+            }
+            let t = tid() as usize;
+            unsafe {
+                let xbuf = addr_of_mut!(XBUF) as *mut f32;
+                let red = addr_of_mut!(RED) as *mut f32;
+                let q_row = q.add(row as usize * K);
+                if row >= m {
+                    if t == 0 {
+                        *scales.add(row as usize) = 0.0;
+                    }
+                    #[unroll]
+                    for nb in 0..NB {
+                        *(q_row.add(nb * 2048) as *mut U2).add(t) = U2([0; 2]);
+                    }
+                    return;
+                }
+                let lane = (t & 31) as u32;
+                let x_row = x.add(row as usize * K);
+                let mut out = [[0.0f32; 8]; NB];
+                #[unroll]
+                for nb in 0..NB {
+                    let mut v = load8(x_row.add(nb * 2048 + t * 8));
+                    // Index bits 0-2: within thread.
+                    #[unroll]
+                    for s in 0..3 {
+                        let h = 1usize << s;
+                        #[unroll]
+                        for j in 0..8 {
+                            if (j & h) == 0 {
+                                let a = v[j];
+                                let b = v[j + h];
+                                v[j] = a + b;
+                                v[j + h] = a - b;
+                            }
+                        }
+                    }
+                    // Index bits 3-7: lane bits 0-4 via warp shuffles.
+                    #[unroll]
+                    for s in 0..5 {
+                        let mm = 1u32 << s;
+                        #[unroll]
+                        for j in 0..8 {
+                            let other = warp::shuffle_xor_f32(v[j], mm);
+                            v[j] = if (lane & mm) != 0 {
+                                other - v[j]
+                            } else {
+                                v[j] + other
+                            };
+                        }
+                    }
+                    if nb > 0 {
+                        sync();
+                    }
+                    #[unroll]
+                    for j in 0..8 {
+                        let i = t * 8 + j;
+                        *xbuf.add(i + (i >> 5)) = v[j];
+                    }
+                    sync();
+                    #[unroll]
+                    for j in 0..8 {
+                        let i = t + 256 * j;
+                        out[nb][j] = *xbuf.add(i + (i >> 5));
+                    }
+                    // Index bits 8-10: bits 0-2 of j, within thread.
+                    #[unroll]
+                    for s in 0..3 {
+                        let h = 1usize << s;
+                        #[unroll]
+                        for j in 0..8 {
+                            if (j & h) == 0 {
+                                let a = out[nb][j];
+                                let b = out[nb][j + h];
+                                out[nb][j] = a + b;
+                                out[nb][j + h] = a - b;
+                            }
+                        }
+                    }
+                }
+
+                let norm = 1.0f32 / (2048.0f32).sqrt();
+                let mut amax = 0.0f32;
+                #[unroll]
+                for nb in 0..NB {
+                    #[unroll]
+                    for j in 0..8 {
+                        amax = fmaxf(amax, (out[nb][j] * norm).abs());
+                    }
+                }
+                amax = block_max(amax, red);
+                let scale = fmaxf(amax, 1e-12) * (1.0 / INT8_MAX_F);
+                let inv_scale = 1.0 / scale;
+                if t == 0 {
+                    *scales.add(row as usize) = scale;
+                }
+                #[unroll]
+                for nb in 0..NB {
+                    #[unroll]
+                    for j in 0..8 {
+                        let val = clamp(out[nb][j] * norm * inv_scale, INT8_MAX_F);
+                        *q_row.add(nb * 2048 + t + 256 * j) = f2i_rn(val) as i8;
+                    }
+                }
+            }
+        }
+    };
+}
+
+hadamard2048_kernel!(hadamard2048x1_quantize_rows_int8_kernel, 1);
+hadamard2048_kernel!(hadamard2048x3_quantize_rows_int8_kernel, 3);
+
+/// Requests full unrolling of the enclosing loop inside non-`#[kernel]` helper functions.
+macro_rules! unroll_helper {
+    () => {
+        ::cuda_device::thread::__unroll_config(const { ::cuda_device::thread::__unroll_factor(0) });
+    };
+}
+
+/// Rotates one 1024-element block with 128 threads (8 values/thread). Output `out[g * 4 + k]`
+/// holds element `t + 128 * g + 256 * k` (`g in 0..2`, `k in 0..4`).
+#[inline(always)]
+unsafe fn hadamard1024_block(
+    src: *const u16,
+    xbuf: *mut f32,
+    t: usize,
+    lane: u32,
+    pre_sync: bool,
+) -> [f32; 8] {
+    unsafe {
+        let mut v = load8(src.add(t * 8));
+        // Index bits 0-2: within thread.
+        for s in 0..3 {
+            unroll_helper!();
+            let h = 1usize << s;
+            for j in 0..8 {
+                unroll_helper!();
+                if (j & h) == 0 {
+                    let a = v[j];
+                    let b = v[j + h];
+                    v[j] = a + b;
+                    v[j + h] = a - b;
+                }
+            }
+        }
+        // Index bits 3-7: lane bits 0-4 via warp shuffles.
+        for s in 0..5 {
+            unroll_helper!();
+            let mm = 1u32 << s;
+            for j in 0..8 {
+                unroll_helper!();
+                let other = warp::shuffle_xor_f32(v[j], mm);
+                v[j] = if (lane & mm) != 0 {
+                    other - v[j]
+                } else {
+                    v[j] + other
+                };
+            }
+        }
+        if pre_sync {
+            sync();
+        }
+        for j in 0..8 {
+            unroll_helper!();
+            let i = t * 8 + j;
+            *xbuf.add(i + (i >> 5)) = v[j];
+        }
+        sync();
+        let mut out = [0.0f32; 8];
+        for g in 0..2 {
+            unroll_helper!();
+            for k in 0..4 {
+                unroll_helper!();
+                let i = t + 128 * g + 256 * k;
+                out[g * 4 + k] = *xbuf.add(i + (i >> 5));
+            }
+            // Index bits 8-9: bits 0-1 of k, within thread.
+            for s in 0..2 {
+                unroll_helper!();
+                let h = 1usize << s;
+                for k in 0..4 {
+                    unroll_helper!();
+                    if (k & h) == 0 {
+                        let a = out[g * 4 + k];
+                        let b = out[g * 4 + k + h];
+                        out[g * 4 + k] = a + b;
+                        out[g * 4 + k + h] = a - b;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Fast single-pass path for K = 5120 (`mammoth-1` hidden_size = 5 * 1024), 128 threads per row.
+#[kernel]
+#[launch_bounds(128)]
+pub unsafe fn hadamard1024x5_quantize_rows_int8_kernel(
+    x: *const u16,
+    q: *mut i8,
+    scales: *mut f32,
+    m: i32,
+    m_pad: i32,
+) {
+    const NB: usize = 5;
+    const K: usize = NB * 1024;
+    static mut XBUF: SharedArray<f32, { 1024 + 32 }> = SharedArray::UNINIT;
+    static mut RED: SharedArray<f32, 32> = SharedArray::UNINIT;
+    let row = bid_x();
+    if row >= m_pad {
+        return;
+    }
+    let t = tid() as usize;
+    unsafe {
+        let xbuf = addr_of_mut!(XBUF) as *mut f32;
+        let red = addr_of_mut!(RED) as *mut f32;
+        let q_row = q.add(row as usize * K);
+        if row >= m {
+            if t == 0 {
+                *scales.add(row as usize) = 0.0;
+            }
+            #[unroll]
+            for nb in 0..NB {
+                *(q_row.add(nb * 1024) as *mut U2).add(t) = U2([0; 2]);
+            }
+            return;
+        }
+        let lane = (t & 31) as u32;
+        let x_row = x.add(row as usize * K);
+        let mut out = [[0.0f32; 8]; NB];
+        #[unroll]
+        for nb in 0..NB {
+            out[nb] = hadamard1024_block(x_row.add(nb * 1024), xbuf, t, lane, nb > 0);
+        }
+        const NORM: f32 = 1.0 / 32.0; // 1/sqrt(1024), exact
+        let mut amax = 0.0f32;
+        #[unroll]
+        for nb in 0..NB {
+            #[unroll]
+            for j in 0..8 {
+                amax = fmaxf(amax, (out[nb][j] * NORM).abs());
+            }
+        }
+        amax = block_max(amax, red);
+        let scale = fmaxf(amax, 1e-12) * (1.0 / INT8_MAX_F);
+        let inv_scale = 1.0 / scale;
+        if t == 0 {
+            *scales.add(row as usize) = scale;
+        }
+        #[unroll]
+        for nb in 0..NB {
+            #[unroll]
+            for g in 0..2 {
+                #[unroll]
+                for k in 0..4 {
+                    let val = clamp(out[nb][g * 4 + k] * NORM * inv_scale, INT8_MAX_F);
+                    *q_row.add(nb * 1024 + t + 128 * g + 256 * k) = f2i_rn(val) as i8;
+                }
+            }
+        }
+    }
+}
+
+/// Fast 2-pass L1-cached path for arbitrary K = nb_blocks * 1024 (`mammoth-1` inter=17408 = 17*1024),
+/// 128 threads per row, 4.2 KiB smem. Bit-identical to the generic kernel.
+#[kernel]
+#[launch_bounds(128)]
+pub unsafe fn hadamard1024_multi_quantize_rows_int8_kernel(
+    x: *const u16,
+    q: *mut i8,
+    scales: *mut f32,
+    m: i32,
+    m_pad: i32,
+    nb_blocks: i32,
+) {
+    static mut XBUF: SharedArray<f32, { 1024 + 32 }> = SharedArray::UNINIT;
+    static mut RED: SharedArray<f32, 32> = SharedArray::UNINIT;
+    let row = bid_x();
+    if row >= m_pad {
+        return;
+    }
+    let t = tid() as usize;
+    let nbs = nb_blocks as usize;
+    let k_tot = nbs * 1024;
+    unsafe {
+        let xbuf = addr_of_mut!(XBUF) as *mut f32;
+        let red = addr_of_mut!(RED) as *mut f32;
+        let q_row = q.add(row as usize * k_tot);
+        if row >= m {
+            if t == 0 {
+                *scales.add(row as usize) = 0.0;
+            }
+            let mut nb = 0usize;
+            while nb < nbs {
+                *(q_row.add(nb * 1024) as *mut U2).add(t) = U2([0; 2]);
+                nb += 1;
+            }
+            return;
+        }
+        let lane = (t & 31) as u32;
+        let x_row = x.add(row as usize * k_tot);
+        const NORM: f32 = 1.0 / 32.0; // 1/sqrt(1024), exact
+        let mut amax = 0.0f32;
+        let mut nb = 0usize;
+        while nb < nbs {
+            let out = hadamard1024_block(x_row.add(nb * 1024), xbuf, t, lane, nb > 0);
+            #[unroll]
+            for j in 0..8 {
+                amax = fmaxf(amax, (out[j] * NORM).abs());
+            }
+            nb += 1;
+        }
+        amax = block_max(amax, red);
+        let scale = fmaxf(amax, 1e-12) * (1.0 / INT8_MAX_F);
+        let inv_scale = 1.0 / scale;
+        if t == 0 {
+            *scales.add(row as usize) = scale;
+        }
+        let mut nb = 0usize;
+        while nb < nbs {
+            let out = hadamard1024_block(x_row.add(nb * 1024), xbuf, t, lane, nb > 0);
+            #[unroll]
+            for g in 0..2 {
+                #[unroll]
+                for k in 0..4 {
+                    let val = clamp(out[g * 4 + k] * NORM * inv_scale, INT8_MAX_F);
+                    *q_row.add(nb * 1024 + t + 128 * g + 256 * k) = f2i_rn(val) as i8;
+                }
+            }
+            nb += 1;
+        }
+    }
+}
 
 /// C[m, n] -> bf16(float(C) * sx[m] * sw[n]), 4 columns per thread. Grid (M, ceil(N/4/256)),
 /// block 256. `acc` is i32 (`ACC_I32`) or f32.
