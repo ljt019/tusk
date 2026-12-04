@@ -4,9 +4,22 @@ use super::launch::{Dim3, kernels};
 use super::{CudaView, CudaViewMut, DevPtr, Stream, bf16, check_len, dev_ptr};
 use anyhow::{Result, bail};
 
-/// Hadamard block size along K and the widest row the generic kernel stages in shared memory.
-const HADAMARD_BLOCK: usize = 4096;
-const HADAMARD_MAX_K: usize = 12288;
+/// Maximum Hadamard block size along K (largest power-of-two factor of K up to this limit).
+const HADAMARD_MAX_BLOCK: usize = 4096;
+
+/// Chooses the Hadamard block size for width `k`: largest power-of-two divisor of `k`,
+/// capped at `HADAMARD_MAX_BLOCK`.
+pub(crate) const fn hadamard_block_size(k: usize) -> usize {
+    if k == 0 {
+        return 0;
+    }
+    let pow2 = k.isolate_lowest_one();
+    if pow2 > HADAMARD_MAX_BLOCK {
+        HADAMARD_MAX_BLOCK
+    } else {
+        pow2
+    }
+}
 
 /// FP8 (e4m3) per-row quantization of weight rows `w[n, k]`: `q` bytes and fp32 `scales[n]`.
 pub fn quantize_rows_fp8(
@@ -68,9 +81,9 @@ pub fn quantize_tokens_fp8(
     )
 }
 
-/// INT8 per-row quantization after a block-diagonal Hadamard rotation (blocks of 4096 along K;
-/// a narrower power-of-two K is one block); used for both weight rows and activation rows so
-/// `x·wᵀ` is preserved. K is at most 12288. Rows `[m, m_pad)` are zeroed.
+/// INT8 per-row quantization after a block-diagonal Hadamard rotation (largest power-of-two
+/// block dividing K, capped at 4096); used for both weight rows and activation rows so `x·wᵀ`
+/// is preserved. Rows `[m, m_pad)` are zeroed.
 pub fn hadamard_quantize_rows_int8(
     x: CudaView<bf16>,
     q: CudaViewMut<u8>,
@@ -89,16 +102,19 @@ pub fn hadamard_quantize_rows_int8(
     check_len("hadamard quantize scales", scales.len(), m_pad)?;
     let (m32, mp32) = (m as i32, m_pad as i32);
     type FastHadFn = fn(Dim3, Dim3, usize, &Stream, DevPtr, DevPtr, DevPtr, i32, i32) -> Result<()>;
-    let fast: Option<FastHadFn> = match k {
-        4096 => Some(kernels::hadamard4096x1_quantize_rows_int8_kernel),
-        8192 => Some(kernels::hadamard4096x2_quantize_rows_int8_kernel),
-        12288 => Some(kernels::hadamard4096x3_quantize_rows_int8_kernel),
+    let fast: Option<(FastHadFn, u32)> = match k {
+        2048 => Some((kernels::hadamard2048x1_quantize_rows_int8_kernel, 256)),
+        4096 => Some((kernels::hadamard4096x1_quantize_rows_int8_kernel, 256)),
+        5120 => Some((kernels::hadamard1024x5_quantize_rows_int8_kernel, 128)),
+        6144 => Some((kernels::hadamard2048x3_quantize_rows_int8_kernel, 256)),
+        8192 => Some((kernels::hadamard4096x2_quantize_rows_int8_kernel, 256)),
+        12288 => Some((kernels::hadamard4096x3_quantize_rows_int8_kernel, 256)),
         _ => None,
     };
-    if let Some(kern) = fast {
+    if let Some((kern, threads)) = fast {
         return kern(
             (m_pad as u32).into(),
-            256u32.into(),
+            threads.into(),
             0,
             stream,
             dev_ptr(&x),
@@ -108,21 +124,53 @@ pub fn hadamard_quantize_rows_int8(
             mp32,
         );
     }
-    // Generic path: blocks of HADAMARD_BLOCK; a narrower K must be a power of two (one block).
-    let block = k.min(HADAMARD_BLOCK);
-    if !block.is_power_of_two() || !k.is_multiple_of(block) || k > HADAMARD_MAX_K {
-        bail!("hadamard quantize: unsupported K {k}");
+    let block = hadamard_block_size(k);
+    if block == 1024 {
+        return kernels::hadamard1024_multi_quantize_rows_int8_kernel(
+            m_pad as u32,
+            128u32,
+            0,
+            stream,
+            dev_ptr(&x),
+            dev_ptr(&q),
+            dev_ptr(&scales),
+            m32,
+            mp32,
+            (k / 1024) as i32,
+        );
+    }
+    hadamard_quantize_rows_int8_generic(x, q, scales, m, m_pad, k, block, stream)
+}
+
+/// Generic shared-memory Hadamard rotation + INT8 quantization (also used by tests to verify
+/// bit-equality of the register-resident fast paths).
+pub(crate) fn hadamard_quantize_rows_int8_generic(
+    x: CudaView<bf16>,
+    q: CudaViewMut<u8>,
+    scales: CudaViewMut<f32>,
+    m: usize,
+    m_pad: usize,
+    k: usize,
+    block: usize,
+    stream: &Stream,
+) -> Result<()> {
+    if block == 0
+        || !block.is_power_of_two()
+        || block > HADAMARD_MAX_BLOCK
+        || !k.is_multiple_of(block)
+    {
+        bail!("hadamard quantize: unsupported K {k} (block {block})");
     }
     kernels::hadamard_quantize_rows_int8_kernel(
         m_pad as u32,
         512u32,
-        k * 4,
+        block * 4,
         stream,
         dev_ptr(&x),
         dev_ptr(&q),
         dev_ptr(&scales),
-        m32,
-        mp32,
+        m as i32,
+        m_pad as i32,
         k as i32,
         block as i32,
     )

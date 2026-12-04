@@ -166,6 +166,79 @@ pub unsafe fn gdn_conv1d_prefix_kernel(
     }
 }
 
+/// Ragged multi-prefix causal depthwise conv1d (kernel 4) + SiLU + QKV split; z passes through.
+/// Grid (total_t, channel tiles), block 256. Each prefix `b` starts fresh (zero history before
+/// `cu_seqlens[b]`) and writes its last 3 raw inputs to `conv_state_ptrs[b]` (`[conv_dim, 3]`).
+#[kernel]
+pub unsafe fn gdn_conv1d_prefix_ragged_kernel(
+    qkvz: *const u16,
+    conv_w: *const u16,
+    cu_seqlens: *const i32,
+    token_to_branch: *const i32,
+    conv_state_ptrs: *const *mut u16,
+    q_out: *mut u16,
+    k_out: *mut u16,
+    v_out: *mut u16,
+    z_out: *mut u16,
+    total_t: i32,
+    key_dim: i32,
+    value_dim: i32,
+) {
+    let conv_dim = 2 * key_dim + value_dim;
+    let total_stride = conv_dim + value_dim;
+    let t_glob = bid_x();
+    let c = bid_y() * ntid() + tid();
+    if t_glob >= total_t {
+        return;
+    }
+    unsafe {
+        if c < conv_dim {
+            let b = *token_to_branch.add(t_glob as usize);
+            let b_start = *cu_seqlens.add(b as usize);
+            let b_len = *cu_seqlens.add(b as usize + 1) - b_start;
+            let t_loc = t_glob - b_start;
+            let at =
+                |loc: i32| qkvz.add((b_start + loc) as usize * total_stride as usize + c as usize);
+
+            let w = conv_w.add(c as usize * 4);
+            let w0 = bf(*w);
+            let w1 = bf(*w.add(1));
+            let w2 = bf(*w.add(2));
+            let w3 = bf(*w.add(3));
+
+            let x0 = if t_loc >= 3 { bf(*at(t_loc - 3)) } else { 0.0 };
+            let x1 = if t_loc >= 2 { bf(*at(t_loc - 2)) } else { 0.0 };
+            let x2 = if t_loc >= 1 { bf(*at(t_loc - 1)) } else { 0.0 };
+            let x3 = bf(*at(t_loc));
+
+            let y = silu(x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3);
+            store_qkv(to_bf(y), t_glob, c, key_dim, value_dim, q_out, k_out, v_out);
+
+            if !conv_state_ptrs.is_null() && t_loc == b_len - 1 {
+                let cs = *conv_state_ptrs.add(b as usize);
+                if !cs.is_null() {
+                    let s = cs.add(c as usize * 3);
+                    *s = if b_len >= 3 {
+                        *at(b_len - 3)
+                    } else {
+                        to_bf(0.0)
+                    };
+                    *s.add(1) = if b_len >= 2 {
+                        *at(b_len - 2)
+                    } else {
+                        to_bf(0.0)
+                    };
+                    *s.add(2) = *at(b_len - 1);
+                }
+            }
+        } else if c < total_stride {
+            let zc = c - conv_dim;
+            *z_out.add(t_glob as usize * value_dim as usize + zc as usize) =
+                *qkvz.add(t_glob as usize * total_stride as usize + c as usize);
+        }
+    }
+}
+
 /// Ragged multi-branch suffix conv1d + SiLU + split; history before a branch's first token comes
 /// from its prefix's saved conv state (`prefix_conv_ptrs[b]`, `[conv_dim, 3]`, or null = zeros).
 #[kernel]
@@ -243,6 +316,7 @@ pub unsafe fn gdn_recurrence_kernel(
     cu_seqlens: *const i32,
     init_state_ptrs: *const *const f32,
     final_state_out: *mut f32,
+    final_state_ptrs: *const *mut f32,
     out: *mut u16,
     num_branches: i32,
     num_k_heads: i32,
@@ -369,7 +443,16 @@ pub unsafe fn gdn_recurrence_kernel(
             t += 1;
         }
 
-        if !final_state_out.is_null() {
+        if !final_state_ptrs.is_null() {
+            let dst = *final_state_ptrs.add(b as usize);
+            if !dst.is_null() {
+                let dst_base = dst.add(vh as usize * GDN_K_DIM * GDN_K_DIM + v_col);
+                #[unroll]
+                for r in 0..32 {
+                    *dst_base.add((k_base + r) * GDN_K_DIM) = s[r];
+                }
+            }
+        } else if !final_state_out.is_null() {
             let dst_base = final_state_out.add(
                 (b as usize * num_v_heads as usize + vh as usize) * GDN_K_DIM * GDN_K_DIM + v_col,
             );

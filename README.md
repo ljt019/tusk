@@ -1,16 +1,16 @@
 # Tusk
 
-Inference engine built for a single model: **`baselabs/elephant-1`**.
+Inference engine built for Base Labs' SystemOne decision model family: **`baselabs/joey-1`** (2B), **`baselabs/elephant-1`** (9B), and **`baselabs/mammoth-1`** (27B).
 
-## Supported hardware
+## Supported models & hardware
 
-| GPU | Quantization | Weight VRAM |
-|---|---|---|
-| RTX 3060 (12 GB) | INT8 | 7.31 GiB |
-| RTX 6000 Ada (48 GB) | INT8 or FP8 | 9.21 GiB |
-| RTX PRO 6000 Blackwell (96 GB) | INT8 or FP8 | 9.21 GiB |
+| Model | Parameters | Quantized weight VRAM (INT8 / FP8) | Notes |
+|---|---|---|---|
+| `baselabs/joey-1` | 2B | 2.85 GiB | Fits with GPU embeddings & full 16k context on 12 GB GPUs |
+| `baselabs/elephant-1` | 9B | 7.31 GiB (`--cpu-embed`) / 9.20 GiB | Default model |
+| `baselabs/mammoth-1` | 27B | 25.95 GiB | Fits on 48 GB (L40S / RTX 6000 Ada) and 96 GB (RTX PRO 6000 Blackwell) |
 
-No other platforms are supported yet. Strix Halo support is planned.
+Supported NVIDIA GPUs: **Ampere (`sm_86`, INT8)**, **Ada (`sm_89`, INT8 or FP8)**, and **Blackwell (`sm_120`, INT8 or FP8)**. No other platforms are supported yet. Strix Halo support is planned.
 
 ### VRAM budgeting
 

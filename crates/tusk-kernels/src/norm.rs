@@ -102,14 +102,14 @@ pub unsafe fn rmsnorm_zc_fused_kernel(
             out_bf16.add(roff)
         };
 
-        // Single-pass register-resident path (H <= 4096, 256 threads -> up to 16 values each).
-        if (h & 7) == 0 && h <= 4096 && ntid() == 256 {
+        // Single-pass register-resident path (H <= 6144, 256 threads -> up to 24 values each).
+        if (h & 7) == 0 && h <= 6144 && ntid() == 256 {
             let vec = h >> 3;
-            let mut x_reg = [[0.0f32; 8]; 2];
+            let mut x_reg = [[0.0f32; 8]; 3];
             let mut sum_sq = 0.0f32;
             let mut u = 0;
             #[unroll]
-            while u < 2 {
+            while u < 3 {
                 let idx = tid() + u * 256;
                 if idx < vec {
                     let mut rv = ld4(r_row.add(8 * idx as usize));
@@ -148,7 +148,7 @@ pub unsafe fn rmsnorm_zc_fused_kernel(
             let mut amax = 0.0f32;
             let mut u = 0;
             #[unroll]
-            while u < 2 {
+            while u < 3 {
                 let idx = tid() + u * 256;
                 if idx < vec {
                     let wv = ld4(weight.add(8 * idx as usize));
@@ -193,7 +193,7 @@ pub unsafe fn rmsnorm_zc_fused_kernel(
             let q_row = out_q.add(roff);
             let mut u = 0;
             #[unroll]
-            while u < 2 {
+            while u < 3 {
                 let idx = tid() + u * 256;
                 if idx < vec {
                     st2(
@@ -206,7 +206,7 @@ pub unsafe fn rmsnorm_zc_fused_kernel(
             return;
         }
 
-        // Generic fallback for H > 4096 or H % 8 != 0.
+        // Generic fallback for H > 6144 or H % 8 != 0.
         let mut sum_sq = 0.0f32;
         let mut i = tid();
         while i < h {
@@ -271,7 +271,7 @@ pub unsafe fn rmsnorm_zc_fused_kernel(
 }
 
 /// Qwen3_5RMSNormGated: per-head RMSNorm with plain `weight` (not 1 + w), times SiLU(z), plus
-/// optional per-token quantization (results staged in shared memory when H <= 4096).
+/// optional per-token quantization (results staged in shared memory when H <= 6144).
 /// Grid M_pad, block 256.
 #[kernel]
 pub unsafe fn rmsnorm_gated_quant_kernel(
@@ -289,7 +289,7 @@ pub unsafe fn rmsnorm_gated_quant_kernel(
     quant_mode: i32,
 ) {
     static mut SMEM: SharedArray<f32, 32> = SharedArray::UNINIT;
-    static mut S_Y: SharedArray<u16, 4096, 16> = SharedArray::UNINIT;
+    static mut S_Y: SharedArray<u16, 6144, 16> = SharedArray::UNINIT;
     let row = bid_x();
     if row >= m_pad {
         return;
@@ -312,7 +312,7 @@ pub unsafe fn rmsnorm_gated_quant_kernel(
         } else {
             out_bf16.add(roff)
         };
-        let use_smem = quant_mode != QUANT_BF16 && h <= 4096;
+        let use_smem = quant_mode != QUANT_BF16 && h <= 6144;
 
         let wid = tid() >> 5;
         let lane = tid() & 31;

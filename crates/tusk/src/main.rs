@@ -173,7 +173,7 @@ impl CommonEngineArgs {
 #[command(
     name = "tusk",
     version,
-    about = "Dedicated Rust + CUDA inference engine for baselabs/elephant-1"
+    about = "Dedicated Rust + CUDA inference engine for baselabs/joey-1, elephant-1, and mammoth-1"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -195,9 +195,9 @@ enum Command {
         #[arg(long, env = "TUSK_PORT", default_value_t = 8000)]
         port: u16,
 
-        /// Primary model name reported in /v1/models and responses
-        #[arg(long, env = "TUSK_MODEL_NAME", default_value = "baselabs/elephant-1")]
-        model_name: String,
+        /// Primary model name reported in /v1/models and responses (defaults to --model)
+        #[arg(long, env = "TUSK_MODEL_NAME")]
+        model_name: Option<String>,
 
         /// Additional accepted model aliases (repeatable)
         #[arg(long = "alias", value_delimiter = ',')]
@@ -309,16 +309,19 @@ fn main() -> Result<()> {
             let max_batch_suffix_tokens = engine.max_batch_suffix_tokens;
             let scheduler =
                 BatchScheduler::spawn(engine, max_batch_requests.max(1), max_batch_suffix_tokens);
-            let mut alias_set: HashSet<String> = [
-                "jev-latest",
-                "elephant-1",
-                "baselabs/elephant-1",
-                "elephant",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect();
+            let model_name = model_name.unwrap_or_else(|| eargs.model.clone());
+            let mut alias_set: HashSet<String> =
+                ["jev-latest"].into_iter().map(String::from).collect();
             alias_set.insert(model_name.clone());
+            alias_set.insert(eargs.model.clone());
+            if let Some(short) = model_name.rsplit('/').next().filter(|s| !s.is_empty()) {
+                alias_set.insert(short.to_string());
+                if let Some((stem, _)) = short.split_once('-')
+                    && !stem.is_empty()
+                {
+                    alias_set.insert(stem.to_string());
+                }
+            }
             for a in aliases {
                 let t = a.trim();
                 if !t.is_empty() {
@@ -365,7 +368,7 @@ fn main() -> Result<()> {
                 serde_json::from_str(&raw).context("failed to parse SystemOneRequest JSON")?;
             let mut engine = ElephantEngine::load(eargs.to_engine_config())?;
             let (mut resp, meta) = engine.decide(req, debias.max(1), debug)?;
-            resp.model = "baselabs/elephant-1".to_string();
+            resp.model = eargs.model.clone();
             let mut val = serde_json::to_value(&resp)?;
             if let serde_json::Value::Object(ref mut m) = val {
                 m.insert("qev".to_string(), meta);

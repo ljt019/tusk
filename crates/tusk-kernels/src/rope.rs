@@ -147,6 +147,94 @@ pub unsafe fn attn_qkv_prep_kernel(
     }
 }
 
+/// Ragged multi-prefix QKV preparation: writes contiguous `q_out`/`gate_out` `[total_t, q_heads, D]`
+/// and scatters head-major K/V `[kv_heads, P_b, D]` into per-prefix buffers `k_ptrs[b]`/`v_ptrs[b]`.
+/// Grid (total_t, q_heads + kv_heads), blockDim.x = head_dim (<= 256).
+#[kernel]
+pub unsafe fn attn_qkv_prep_ragged_kernel(
+    qkv_raw: *const u16,
+    q_norm_w: *const u16,
+    k_norm_w: *const u16,
+    inv_freq: *const f32,
+    pos_t: *const i32,
+    pos_h: *const i32,
+    pos_w: *const i32,
+    cu_seqlens: *const i32,
+    token_to_branch: *const i32,
+    q_out: *mut u16,
+    gate_out: *mut u16,
+    k_ptrs: *const *mut u16,
+    v_ptrs: *const *mut u16,
+    total_t: i32,
+    num_q_heads: i32,
+    num_kv_heads: i32,
+    head_dim: i32,
+    rotary_dim: i32,
+    sec1: i32,
+    sec2: i32,
+    eps: f32,
+) {
+    static mut SMEM: SharedArray<f32, 32> = SharedArray::UNINIT;
+    static mut S_HEAD: SharedArray<f32, 256> = SharedArray::UNINIT;
+    static mut S_COS: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut S_SIN: SharedArray<f32, 64> = SharedArray::UNINIT;
+
+    let t_glob = bid_x();
+    let h = bid_y();
+    let d = tid();
+    if t_glob >= total_t || d >= head_dim {
+        return;
+    }
+    unsafe {
+        let smem = addr_of_mut!(SMEM) as *mut f32;
+        let s_head = addr_of_mut!(S_HEAD) as *mut f32;
+        let s_cos = addr_of_mut!(S_COS) as *mut f32;
+        let s_sin = addr_of_mut!(S_SIN) as *mut f32;
+
+        let q_stride = num_q_heads * 2 * head_dim;
+        let kv_stride = num_kv_heads * head_dim;
+        let total_stride = q_stride + 2 * kv_stride;
+        let row = qkv_raw.add(t_glob as usize * total_stride as usize);
+
+        let pt = *pos_t.add(t_glob as usize);
+        let ph = *pos_h.add(t_glob as usize);
+        let pw = *pos_w.add(t_glob as usize);
+
+        if h < num_q_heads {
+            let q_src = row.add((h * 2 * head_dim) as usize);
+            let g_src = q_src.add(head_dim as usize);
+            let o = ((t_glob as usize) * num_q_heads as usize + h as usize) * head_dim as usize
+                + d as usize;
+            *gate_out.add(o) = *g_src.add(d as usize);
+            let out_v = norm_and_mrope_head(
+                q_src, q_norm_w, inv_freq, pt, ph, pw, d, head_dim, rotary_dim, sec1, sec2, eps,
+                smem, s_head, s_cos, s_sin,
+            );
+            *q_out.add(o) = to_bf(out_v);
+        } else {
+            let kh = h - num_q_heads;
+            if kh >= num_kv_heads {
+                return;
+            }
+            let b = *token_to_branch.add(t_glob as usize);
+            let b_start = *cu_seqlens.add(b as usize);
+            let b_len = *cu_seqlens.add(b as usize + 1) - b_start;
+            let t_loc = t_glob - b_start;
+
+            let k_src = row.add((q_stride + kh * head_dim) as usize);
+            let v_src = row.add((q_stride + kv_stride + kh * head_dim) as usize);
+            let out_k = norm_and_mrope_head(
+                k_src, k_norm_w, inv_freq, pt, ph, pw, d, head_dim, rotary_dim, sec1, sec2, eps,
+                smem, s_head, s_cos, s_sin,
+            );
+            let dst =
+                ((kh as usize) * b_len as usize + t_loc as usize) * head_dim as usize + d as usize;
+            *(*k_ptrs.add(b as usize)).add(dst) = to_bf(out_k);
+            *(*v_ptrs.add(b as usize)).add(dst) = *v_src.add(d as usize);
+        }
+    }
+}
+
 /// hidden[p, d] += sum_k weights[p, k] * pos_embed[indices[p, k], d]. Grid N, block 256.
 #[kernel]
 pub unsafe fn vision_pos_embed_add_kernel(

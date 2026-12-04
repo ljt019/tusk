@@ -106,9 +106,9 @@ pub fn rmsnorm_gated_quant(
     if let Some(o) = &out {
         check_len("gated rmsnorm out", o.len(), m * h)?;
     }
-    // The kernel stages its output in shared memory only up to 4096 columns; wider rows read
+    // The kernel stages its output in shared memory only up to 6144 columns; wider rows read
     // the bf16 output back.
-    if out.is_none() && (quant.is_none() || h > 4096) {
+    if out.is_none() && (quant.is_none() || h > 6144) {
         bail!("gated rmsnorm: needs a bf16 output");
     }
     let (mode, q, sc) = quant_parts("gated rmsnorm quantized output", &quant, m_pad, h)?;

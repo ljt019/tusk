@@ -109,6 +109,66 @@ pub fn gdn_conv1d_prefix(
     )
 }
 
+/// Ragged multi-prefix causal depthwise conv1d (kernel 4) + SiLU + QKV split; each prefix starts
+/// with zero conv history and saves its last 3 inputs into `conv_state_ptrs[b]` (`[conv_dim, 3]`).
+pub fn gdn_conv1d_prefix_ragged(
+    qkvz: CudaView<bf16>,
+    conv_w: CudaView<bf16>,
+    cu_seqlens: &SeqLens,
+    token_to_branch: &TokToBranch,
+    conv_state_ptrs: PtrTable<bf16>,
+    out: ConvOut,
+    key_dim: usize,
+    value_dim: usize,
+    stream: &Stream,
+) -> Result<()> {
+    let total_t = cu_seqlens.total_tokens();
+    if total_t == 0 {
+        return Ok(());
+    }
+    let conv_dim = 2 * key_dim + value_dim;
+    let total_stride = conv_dim + value_dim;
+    check_len(
+        "gdn prefix ragged conv qkvz",
+        qkvz.len(),
+        total_t * total_stride,
+    )?;
+    check_len("gdn prefix ragged conv weight", conv_w.len(), conv_dim * 4)?;
+    if token_to_branch.len() != total_t || token_to_branch.num_branches() != cu_seqlens.num_seqs() {
+        bail!("gdn prefix ragged conv: token_to_branch does not match cu_seqlens");
+    }
+    check_len(
+        "gdn prefix ragged conv_state_ptrs",
+        conv_state_ptrs.len(),
+        cu_seqlens.num_seqs(),
+    )?;
+    check_len(
+        "gdn prefix ragged conv state size",
+        conv_state_ptrs.min_elems(),
+        conv_dim * 3,
+    )?;
+    out.check(total_t, key_dim, value_dim)?;
+    let threads = 256u32;
+    kernels::gdn_conv1d_prefix_ragged_kernel(
+        (total_t as u32, (total_stride as u32).div_ceil(threads)),
+        threads,
+        0,
+        stream,
+        dev_ptr(&qkvz),
+        dev_ptr(&conv_w),
+        cu_seqlens.ptr(),
+        token_to_branch.ptr(),
+        conv_state_ptrs.ptr(),
+        dev_ptr(&out.q),
+        dev_ptr(&out.k),
+        dev_ptr(&out.v),
+        dev_ptr(&out.z),
+        total_t as i32,
+        key_dim as i32,
+        value_dim as i32,
+    )
+}
+
 /// The conv1d for ragged suffix branches, each continuing its prefix's conv state.
 pub fn gdn_conv1d_suffix_ragged(
     qkvz: CudaView<bf16>,
@@ -175,12 +235,21 @@ pub struct RecurrenceIn<'a> {
     pub dt_bias: CudaView<'a, bf16>,
 }
 
+/// Destination for each branch's final `[num_v_heads, 128, 128]` recurrent state.
+pub enum RecurrenceFinalState<'a, 'buf, 'tbl> {
+    None,
+    /// Single contiguous `[num_branches, num_v_heads, 128, 128]` buffer.
+    Contiguous(CudaViewMut<'a, f32>),
+    /// Per-branch scattered `[num_v_heads, 128, 128]` buffers (e.g. disjoint prefix slab spans).
+    Scattered(PtrTable<'buf, 'tbl, f32>),
+}
+
 /// The gated delta-rule recurrence over each branch, starting from its initial state.
 pub fn gdn_recurrence(
     input: RecurrenceIn,
     cu_seqlens: &SeqLens,
     init_state_ptrs: Option<PtrTable<f32>>,
-    final_state_out: Option<CudaViewMut<f32>>,
+    final_state: RecurrenceFinalState,
     out: CudaViewMut<bf16>,
     num_k_heads: usize,
     num_v_heads: usize,
@@ -227,13 +296,26 @@ pub fn gdn_recurrence(
         check_len("gdn_recurrence init states", p.len(), num_branches)?;
         check_len("gdn_recurrence init state size", p.min_elems(), state_elems)?;
     }
-    if let Some(f) = &final_state_out {
-        check_len(
-            "gdn_recurrence final_state_out",
-            f.len(),
-            num_branches * state_elems,
-        )?;
-    }
+    let (final_out_ptr, final_ptrs_ptr) = match &final_state {
+        RecurrenceFinalState::None => (DevPtr::NULL, DevPtr::NULL),
+        RecurrenceFinalState::Contiguous(f) => {
+            check_len(
+                "gdn_recurrence final_state_out",
+                f.len(),
+                num_branches * state_elems,
+            )?;
+            (dev_ptr(f), DevPtr::NULL)
+        }
+        RecurrenceFinalState::Scattered(p) => {
+            check_len("gdn_recurrence final_state_ptrs", p.len(), num_branches)?;
+            check_len(
+                "gdn_recurrence final state size",
+                p.min_elems(),
+                state_elems,
+            )?;
+            (DevPtr::NULL, p.ptr())
+        }
+    };
     let init_ptr = init_state_ptrs.as_ref().map_or(DevPtr::NULL, PtrTable::ptr);
     let i = &input;
     kernels::gdn_recurrence_kernel(
@@ -250,7 +332,8 @@ pub fn gdn_recurrence(
         dev_ptr(&i.dt_bias),
         cu_seqlens.ptr(),
         init_ptr,
-        opt_ptr(&final_state_out),
+        final_out_ptr,
+        final_ptrs_ptr,
         dev_ptr(&out),
         num_branches as i32,
         num_k_heads as i32,

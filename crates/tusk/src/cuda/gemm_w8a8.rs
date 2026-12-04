@@ -134,52 +134,147 @@ fn launcher(fp8: bool, config: usize) -> Result<GemmLauncher> {
     }
 }
 
-// Measured selection (`sweep_w8a8_configs`, weights streamed from DRAM, on an RTX 3060 for sm_86
-// and an L40S for sm_89+): per elephant-1 shape and M bucket, the fastest configuration, or
-// CUBLAS unless the fused kernel was more than 3% faster than cuBLASLt + rescale. Only INT8 may
-// use CUBLAS: its int32 sums are exact, so both paths give bit-identical results. FP8 always runs
-// fused, since cuBLASLt's FP8 accumulation order differs and mixing paths by M would break batch
-// invariance.
+// Measured selection (`tusk tune-gemm`, weights streamed from DRAM, on an RTX 3060 for sm_86,
+// an L40S for sm_89, and an RTX PRO 6000 Blackwell for sm_120): per model shape and M bucket, the
+// fastest configuration, or CUBLAS unless the fused kernel was more than 3% faster than cuBLASLt +
+// rescale. Only INT8 may use CUBLAS: its int32 sums are exact, so both paths give bit-identical
+// results. FP8 always runs fused, since cuBLASLt's FP8 accumulation order differs and mixing paths
+// by M would break batch invariance.
 const CUBLAS: i32 = -1;
-const SHAPES: [(i32, i32); 5] = [
+const NUM_SHAPES: usize = 15;
+/// Unique decoder linear `(N, K)` shapes across `elephant-1` (0..5), `joey-1` (5..10), and
+/// `mammoth-1` (10..15).
+const SHAPES: [(i32, i32); NUM_SHAPES] = [
+    // elephant-1 (9B)
     (12288, 4096),
     (10240, 4096),
     (4096, 4096),
     (24576, 4096),
     (4096, 12288),
+    // joey-1 (2B)
+    (8192, 2048),
+    (5120, 2048),
+    (2048, 2048),
+    (12288, 2048),
+    (2048, 6144),
+    // mammoth-1 (27B)
+    (16384, 5120),
+    (14336, 5120),
+    (5120, 6144),
+    (34816, 5120),
+    (5120, 17408),
 ];
 /// M buckets, centred (geometrically) on the measured M = 16, 63, 128, 256, 629, 1024, 2105, 4096.
 const BUCKET_MAX: [i32; 7] = [32, 90, 181, 401, 802, 1468, 2936];
 /// The M each bucket was measured at (what tuning measures too).
 const BUCKET_M: [i32; 8] = [16, 63, 128, 256, 629, 1024, 2105, 4096];
-const INT8_SM86: [[i32; 8]; 5] = [
-    [11, 13, CUBLAS, 9, CUBLAS, CUBLAS, CUBLAS, 2],
-    [10, 13, 14, 0, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
-    [15, 10, CUBLAS, 13, 14, CUBLAS, CUBLAS, CUBLAS],
-    [11, 13, 14, CUBLAS, CUBLAS, 2, 2, 2],
-    [10, 11, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
+const INT8_SM86: [[i32; 8]; NUM_SHAPES] = [
+    // elephant-1
+    [15, 10, CUBLAS, 0, CUBLAS, CUBLAS, 2, 2],
+    [11, 13, 14, CUBLAS, 0, CUBLAS, 2, CUBLAS],
+    [15, 11, 17, 0, 2, CUBLAS, CUBLAS, CUBLAS],
+    [11, 13, 17, CUBLAS, CUBLAS, 2, 2, 2],
+    [15, 11, 17, 9, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
+    // joey-1
+    [11, 10, 17, 9, 9, 9, 2, 2],
+    [11, 10, 5, 0, 9, 0, 0, 2],
+    [6, 6, 5, 5, 9, 9, 0, 2],
+    [11, 13, 14, 0, 0, 0, 0, 2],
+    [13, 13, 5, 0, 0, CUBLAS, CUBLAS, CUBLAS],
+    // mammoth-1
+    [15, 13, 14, 0, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
+    [15, 13, 14, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
+    [11, 10, 17, 14, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
+    [15, 13, CUBLAS, CUBLAS, 2, 3, CUBLAS, CUBLAS],
+    [11, 10, 17, 14, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
 ];
-const INT8_SM89: [[i32; 8]; 5] = [
-    [15, 12, 10, CUBLAS, CUBLAS, CUBLAS, 14, 14],
-    [15, 15, 12, CUBLAS, 14, CUBLAS, 2, 14],
-    [15, 15, 12, 13, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
-    [15, 12, 11, 14, 14, 14, 14, 3],
-    [15, 15, 11, CUBLAS, CUBLAS, 3, CUBLAS, CUBLAS],
+const INT8_SM89: [[i32; 8]; NUM_SHAPES] = [
+    // elephant-1
+    [15, 15, 12, CUBLAS, CUBLAS, CUBLAS, 2, 2],
+    [15, 15, 12, CUBLAS, 14, 14, 2, 3],
+    [15, 15, 12, 17, 17, 3, CUBLAS, 3],
+    [15, 15, 12, 10, 14, 14, 2, 2],
+    [15, 15, 12, CUBLAS, 17, 3, 2, CUBLAS],
+    // joey-1
+    [12, 15, 10, 17, 13, CUBLAS, 14, 14],
+    [11, 10, 5, 5, 13, CUBLAS, 14, 14],
+    [12, 15, 11, 10, 5, 14, 14, CUBLAS],
+    [12, 15, 12, CUBLAS, CUBLAS, 14, 2, 2],
+    [15, 15, 11, 10, 9, 14, 2, CUBLAS],
+    // mammoth-1
+    [15, 15, 12, 17, 14, 3, 2, 2],
+    [15, 15, 12, CUBLAS, 14, 14, 2, 2],
+    [11, 15, CUBLAS, 14, 13, CUBLAS, 14, 2],
+    [15, 15, 12, 17, 14, 2, 2, 2],
+    [11, 15, CUBLAS, 14, 17, 17, 14, CUBLAS],
 ];
-const FP8_SM89: [[i32; 8]; 5] = [
-    [15, 12, 10, 17, 14, 14, 14, 14],
-    [15, 15, 14, 10, 14, 14, 14, 14],
-    [15, 15, 10, 17, 5, 14, 14, 14],
-    [15, 12, 11, 14, 14, 14, 14, 14],
-    [15, 15, 10, 13, 5, 3, 2, 3],
+const FP8_SM89: [[i32; 8]; NUM_SHAPES] = [
+    // elephant-1
+    [15, 15, 12, 13, 2, 2, 2, 2],
+    [15, 15, 12, 10, 14, 14, 2, 14],
+    [12, 15, 10, 17, 5, 3, 2, 2],
+    [15, 15, 12, 10, 14, 14, 2, 2],
+    [15, 15, 12, 17, 17, 2, 2, 2],
+    // joey-1
+    [15, 15, 10, 17, 9, 14, 14, 14],
+    [11, 10, 6, 5, 13, 0, 0, 14],
+    [15, 15, 12, 10, 5, 9, 14, 9],
+    [15, 15, 12, 13, 0, 14, 14, 2],
+    [15, 15, 11, 10, 5, 14, 14, 2],
+    // mammoth-1
+    [15, 15, 10, 14, 14, 2, 2, 2],
+    [15, 15, 12, 14, 14, 14, 2, 2],
+    [11, 15, 13, 14, 13, 13, 14, 2],
+    [15, 15, 12, 17, 2, 2, 2, 2],
+    [11, 15, 17, 14, 13, 17, 14, 2],
+];
+const INT8_SM120: [[i32; 8]; NUM_SHAPES] = [
+    // elephant-1
+    [13, 13, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
+    [11, 10, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
+    [12, 12, 10, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
+    [15, 15, 10, CUBLAS, CUBLAS, 0, 0, 0],
+    [15, 12, 10, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
+    // joey-1
+    [11, 10, 13, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
+    [15, 11, 10, CUBLAS, 5, CUBLAS, CUBLAS, CUBLAS],
+    [15, 15, 12, 10, 17, CUBLAS, CUBLAS, CUBLAS],
+    [13, 13, CUBLAS, CUBLAS, CUBLAS, CUBLAS, 0, 0],
+    [15, 15, 11, 10, 17, CUBLAS, CUBLAS, CUBLAS],
+    // mammoth-1
+    [15, 12, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
+    [15, 12, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
+    [15, 11, 10, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
+    [15, 12, 17, 14, 14, 14, 1, 1],
+    [15, 11, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS, CUBLAS],
+];
+const FP8_SM120: [[i32; 8]; NUM_SHAPES] = [
+    // elephant-1
+    [13, 13, 14, 10, 14, 9, 0, 9],
+    [11, 10, 17, 9, 9, 0, 0, 9],
+    [15, 11, 10, 5, 9, 0, 14, 9],
+    [15, 15, 10, 5, 9, 0, 0, 0],
+    [15, 11, 10, 5, 14, 0, 14, 9],
+    // joey-1
+    [11, 10, 13, 5, 14, 0, 0, 0],
+    [15, 11, 10, 5, 5, 3, 0, 0],
+    [15, 15, 12, 10, 17, 5, 5, 0],
+    [13, 13, 5, 5, 0, 0, 9, 9],
+    [15, 15, 11, 10, 13, 5, 9, 9],
+    // mammoth-1
+    [15, 12, 10, 13, 9, 0, 0, 9],
+    [15, 15, 14, 10, 0, 9, 0, 9],
+    [15, 11, 10, 13, 0, 14, 0, 9],
+    [15, 12, 17, 14, 9, 9, 0, 9],
+    [15, 12, 10, 13, 0, 3, 3, 14],
 ];
 const FP8_DEFAULT: [i32; 8] = [15, 15, 10, 17, 14, 14, 14, 14];
 
 /// Per-device tuning (`tusk tune-gemm`) installs its measured choices here; UNSET falls back to
 /// the built-in tables. Indices: [fp8][shape][bucket].
 const UNSET: i32 = -2;
-static TUNED: [[[AtomicI32; 8]; 5]; 2] =
-    [const { [const { [const { AtomicI32::new(UNSET) }; 8] }; 5] }; 2];
+static TUNED: [[[AtomicI32; 8]; NUM_SHAPES]; 2] =
+    [const { [const { [const { AtomicI32::new(UNSET) }; 8] }; NUM_SHAPES] }; 2];
 
 fn choose_config(sm: i32, fp8: bool, m: i32, n: i32, k: i32) -> i32 {
     let mut bucket = 0;
@@ -196,11 +291,13 @@ fn choose_config(sm: i32, fp8: bool, m: i32, n: i32, k: i32) -> i32 {
     if fp8 {
         return match shape {
             None => FP8_DEFAULT[bucket],
+            Some(s) if sm >= 120 => FP8_SM120[s][bucket],
             Some(s) => FP8_SM89[s][bucket],
         };
     }
     match shape {
         None => CUBLAS,
+        Some(s) if sm >= 120 => INT8_SM120[s][bucket],
         Some(s) if sm >= 89 => INT8_SM89[s][bucket],
         Some(s) => INT8_SM86[s][bucket],
     }

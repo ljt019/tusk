@@ -589,11 +589,43 @@ impl ModelWeights {
             );
         }
 
-        // Auto-select CPU-resident embed_tokens when this instance's VRAM budget is < 14 GiB.
+        // Determine prefix: Qwen3_5ForConditionalGeneration uses `model.language_model.*`
+        let lm_prefix = if store.has("model.language_model.embed_tokens.weight") {
+            "model.language_model"
+        } else {
+            "model"
+        };
+        let embed_key = format!("{lm_prefix}.embed_tokens.weight");
+        let layer_prefix = format!("{lm_prefix}.layers.");
+        let layer_bytes: usize = store
+            .index
+            .iter()
+            .filter(|(name, _)| name.starts_with(&layer_prefix))
+            .map(|(_, loc)| loc.len)
+            .sum();
+        let vis_bytes: usize = if opts.load_vision && cfg.vision.is_some() {
+            store
+                .index
+                .iter()
+                .filter(|(name, _)| name.starts_with("model.visual."))
+                .map(|(_, loc)| loc.len)
+                .sum()
+        } else {
+            0
+        };
+        let embed_bytes = store.index.get(&embed_key).map_or(0, |loc| loc.len);
+
+        // Auto-select CPU-resident embed_tokens when GPU weights + embeddings + 2 GiB headroom
+        // would exceed this instance's effective VRAM budget.
         let eff_budget = opts.vram_budget_bytes.min(gpu.free_bytes);
+        let est_non_embed_weights = if quant_mode == QuantMode::Bf16 {
+            layer_bytes + vis_bytes
+        } else {
+            layer_bytes / 2 + vis_bytes
+        };
         let cpu_embed = opts
             .cpu_embed_override
-            .unwrap_or(eff_budget < 14 * 1024 * 1024 * 1024);
+            .unwrap_or(est_non_embed_weights + embed_bytes + (2usize << 30) > eff_budget);
 
         info!(
             "loading weights from {} | arch=sm_{} | quant={} | cpu_embed={} | vision={}",
@@ -604,22 +636,8 @@ impl ModelWeights {
             opts.load_vision && cfg.vision.is_some()
         );
 
-        // Determine prefix: Qwen3_5ForConditionalGeneration uses `model.language_model.*`
-        let lm_prefix = if store.has("model.language_model.embed_tokens.weight") {
-            "model.language_model"
-        } else {
-            "model"
-        };
-
         if quant_mode == QuantMode::Bf16 {
             // Check up front rather than failing with an OOM halfway through the upload.
-            let layer_prefix = format!("{lm_prefix}.layers.");
-            let layer_bytes: usize = store
-                .index
-                .iter()
-                .filter(|(name, _)| name.starts_with(&layer_prefix))
-                .map(|(_, loc)| loc.len)
-                .sum();
             let headroom = 1usize << 30; // activations, caches and workspaces
             if layer_bytes + headroom > eff_budget {
                 bail!(
@@ -635,7 +653,6 @@ impl ModelWeights {
         let mut staging = cuda::alloc::<bf16>(stream, 0)?;
 
         // 1. embed_tokens
-        let embed_key = format!("{lm_prefix}.embed_tokens.weight");
         let embed_tokens = if cpu_embed {
             let (table, shape) = store.file_tensor(&embed_key)?;
             EmbedStorage::Cpu {

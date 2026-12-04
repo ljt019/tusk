@@ -34,6 +34,20 @@ use tracing::{info, warn};
 /// metadata bounded to ~9 MiB regardless of how many tiny branches arrive together).
 pub const MAX_MICROBATCH_BRANCHES: usize = 512;
 
+/// Maximum summed prefix tokens packed into a single ragged multi-prefix prefill pass.
+/// Above this token count GEMMs are already compute-bound on Ada/Ampere/Blackwell, so larger
+/// prefixes run solo via the untouched single-prefix path with zero added latency.
+pub const PREFILL_BATCH_TOKEN_CAP: usize = 2048;
+
+/// Outcome of [`ElephantEngine::prefill_cold_prefixes`].
+pub enum PrefillBatchOutcome {
+    /// All requested prefixes were prefilled and committed to the prefix slab.
+    Ready(Vec<Arc<PrefixState>>),
+    /// The prefix slab could not simultaneously reserve spans for all prefixes while the caller's
+    /// active group holds pins (no reservations remain held).
+    NeedSpace,
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub model_spec: String,
@@ -367,14 +381,20 @@ impl ScratchBuffers {
         let t_pad = align16(t_cap.max(16));
         let h = cfg.text.hidden_size;
         let inter = cfg.text.intermediate_size;
+        let vd = cfg.text.gdn_value_dim();
+        let normed_w = h.max(vd);
+        let act_w = h
+            .max(inter)
+            .max(vd)
+            .max(cfg.text.num_attention_heads * cfg.text.head_dim);
         let n_ptr_tables =
             2 * cfg.text.num_full_attention_layers() + 2 * cfg.text.num_linear_attention_layers();
         let plan = ArenaPlan::compute(t_pad, cfg, quant);
 
         let mut bytes = 0usize;
-        bytes += 3 * t_pad * h * size_of::<bf16>(); // hidden, normed, mixer_out
+        bytes += (2 * t_pad * h + t_pad * normed_w) * size_of::<bf16>(); // hidden, mixer_out, normed
         if quant != QuantMode::Bf16 {
-            bytes += t_pad * h.max(inter) * size_of::<u8>(); // act_q
+            bytes += t_pad * act_w * size_of::<u8>(); // act_q
             bytes += t_pad * size_of::<f32>(); // act_scales
         }
         bytes += plan.arena_elems * size_of::<bf16>(); // work_arena
@@ -408,15 +428,21 @@ impl ScratchBuffers {
         let t_pad = align16(t_cap.max(16));
         let h = cfg.text.hidden_size;
         let inter = cfg.text.intermediate_size;
+        let vd = cfg.text.gdn_value_dim();
+        let normed_w = h.max(vd);
+        let act_w = h
+            .max(inter)
+            .max(vd)
+            .max(cfg.text.num_attention_heads * cfg.text.head_dim);
         let n_ptr_tables =
             2 * cfg.text.num_full_attention_layers() + 2 * cfg.text.num_linear_attention_layers();
         let plan = ArenaPlan::compute(t_pad, cfg, quant);
 
         let hidden = cuda::alloc::<bf16>(stream, t_pad * h)?;
-        let normed = cuda::alloc::<bf16>(stream, t_pad * h)?;
+        let normed = cuda::alloc::<bf16>(stream, t_pad * normed_w)?;
         let (act_q, act_scales) = if quant != QuantMode::Bf16 {
             (
-                cuda::alloc::<u8>(stream, t_pad * h.max(inter))?,
+                cuda::alloc::<u8>(stream, t_pad * act_w)?,
                 cuda::alloc::<f32>(stream, t_pad)?,
             )
         } else {
@@ -1292,14 +1318,23 @@ impl ElephantEngine {
         self.prefix_cache.can_fit(key, prefix_len)
     }
 
-    pub fn get_or_prefill_prefix(
-        &mut self,
-        prep: &PreparedRequest,
-    ) -> Result<(Arc<PrefixState>, bool)> {
-        if let Some(cached) = self.prefix_cache.get(&prep.cache_key) {
-            return Ok((cached, true));
-        }
+    /// Maximum total tokens packed into one ragged multi-prefix prefill pass.
+    pub fn prefill_batch_token_cap(&self) -> usize {
+        PREFILL_BATCH_TOKEN_CAP.min(self.scratch.cap_tokens)
+    }
 
+    /// Maximum number of distinct prefixes packed into one ragged prefill pass.
+    pub fn max_prefill_batch_size(&self) -> usize {
+        self.scratch.max_branches
+    }
+
+    /// Looks up a prefix in the cache (updating LRU / hit-miss counters) without prefilling.
+    pub fn try_get_cached_prefix(&mut self, key: &[u8; 32]) -> Option<Arc<PrefixState>> {
+        self.prefix_cache.get(key)
+    }
+
+    /// Prefills one cold (cache-miss) prefix via the solo single-prefix path and commits it.
+    pub fn prefill_cold_prefix(&mut self, prep: &PreparedRequest) -> Result<Arc<PrefixState>> {
         let vis_meta = if !prep.images.is_empty() {
             let vcfg = self.cfg.vision.as_ref().unwrap();
             Some(build_vision_batch_meta(
@@ -1334,7 +1369,107 @@ impl ElephantEngine {
         };
         let arc = Arc::new(state);
         self.prefix_cache.commit(prep.cache_key, arc.clone());
-        Ok((arc, false))
+        Ok(arc)
+    }
+
+    pub fn get_or_prefill_prefix(
+        &mut self,
+        prep: &PreparedRequest,
+    ) -> Result<(Arc<PrefixState>, bool)> {
+        if let Some(cached) = self.try_get_cached_prefix(&prep.cache_key) {
+            return Ok((cached, true));
+        }
+        Ok((self.prefill_cold_prefix(prep)?, false))
+    }
+
+    /// Prefills a batch of distinct cold (cache-miss) prefixes in a single ragged GPU forward
+    /// pass (or delegates to the untouched solo path when `preps.len() == 1`).
+    ///
+    /// Returns [`PrefillBatchOutcome::NeedSpace`] (with all partial reservations cancelled) if the
+    /// prefix slab cannot simultaneously hold every prefix in the batch alongside currently pinned
+    /// entries.
+    pub fn prefill_cold_prefixes(
+        &mut self,
+        preps: &[&PreparedRequest],
+    ) -> Result<PrefillBatchOutcome> {
+        if preps.is_empty() {
+            return Ok(PrefillBatchOutcome::Ready(Vec::new()));
+        }
+        if preps.len() == 1 {
+            let p = preps[0];
+            if !self.prefix_fits(&p.cache_key, p.prefix_ids.len()) {
+                return Ok(PrefillBatchOutcome::NeedSpace);
+            }
+            return Ok(PrefillBatchOutcome::Ready(vec![
+                self.prefill_cold_prefix(p)?,
+            ]));
+        }
+
+        let num_prefixes = preps.len();
+        let total_p: usize = preps.iter().map(|p| p.prefix_ids.len()).sum();
+        let p_pad = align16(total_p);
+        if p_pad > self.scratch.cap_tokens {
+            bail!(
+                "ragged prefix batch tokens {total_p} (padded {p_pad}) exceeds scratch capacity {}",
+                self.scratch.cap_tokens
+            );
+        }
+        if num_prefixes > self.scratch.max_branches {
+            bail!(
+                "ragged prefix batch count {num_prefixes} exceeds cap {}",
+                self.scratch.max_branches
+            );
+        }
+        if preps.iter().any(|p| p.prefix_ids.is_empty()) {
+            bail!("ragged prefix batch requires non-empty prefixes");
+        }
+
+        let vis_metas: Vec<Option<VisionBatchMeta>> = preps
+            .iter()
+            .map(|prep| {
+                if !prep.images.is_empty() {
+                    let vcfg = self.cfg.vision.as_ref().unwrap();
+                    Some(build_vision_batch_meta(
+                        &prep.images,
+                        vcfg.spatial_merge_size,
+                        vcfg.num_grid_per_side(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Reserve all disjoint spans up front; roll back cleanly if VRAM is tight.
+        let mut reservations: Vec<(usize, usize, usize)> = Vec::with_capacity(num_prefixes);
+        for prep in preps {
+            let p_len = prep.prefix_ids.len();
+            let Some((unit_off, units)) = self.prefix_cache.reserve(p_len) else {
+                for &(off, _, _) in &reservations {
+                    self.prefix_cache.cancel_reservation(off);
+                }
+                return Ok(PrefillBatchOutcome::NeedSpace);
+            };
+            reservations.push((unit_off, units, p_len));
+        }
+
+        let states = match self.prefill_prefixes_into(&reservations, preps, &vis_metas) {
+            Ok(s) => s,
+            Err(e) => {
+                for &(off, _, _) in &reservations {
+                    self.prefix_cache.cancel_reservation(off);
+                }
+                return Err(e);
+            }
+        };
+
+        let mut arcs = Vec::with_capacity(num_prefixes);
+        for (prep, state) in preps.iter().zip(states) {
+            let arc = Arc::new(state);
+            self.prefix_cache.commit(prep.cache_key, arc.clone());
+            arcs.push(arc);
+        }
+        Ok(PrefillBatchOutcome::Ready(arcs))
     }
 
     /// Embeds token IDs into `self.scratch.hidden` (`[T, H]` bf16), handling both GPU-resident
@@ -1750,7 +1885,9 @@ impl ElephantEngine {
                             },
                             &cu_prefix_view,
                             None,
-                            Some(slab_f32.slice_mut(rec_range)),
+                            cuda::gdn::RecurrenceFinalState::Contiguous(
+                                slab_f32.slice_mut(rec_range),
+                            ),
                             core_area.slice_mut(..sc.gdn_core.len),
                             kh_gdn,
                             vh_gdn,
@@ -1762,7 +1899,7 @@ impl ElephantEngine {
                         sc.work_arena.slice(sc.gdn_core.range()),
                         sc.work_arena.slice(sc.gdn_z.range()),
                         gdn.norm_w.as_view(),
-                        bf16_acts.then(|| sc.normed.as_view_mut()),
+                        (bf16_acts || vd > 6144).then(|| sc.normed.as_view_mut()),
                         qout!(),
                         p_len,
                         p_pad,
@@ -1946,6 +2083,461 @@ impl ElephantEngine {
             unit_off,
             units,
         })
+    }
+
+    /// Block 0 Ragged Multi-Prefix Prefill: processes `B >= 2` distinct cold prefixes packed back
+    /// to back through all decoder layers in ONE forward pass, writing each prefix's GDN conv/
+    /// recurrent states and head-major FullAttn KV pairs directly into its reserved slab span with
+    /// zero runtime GPU allocations.
+    fn prefill_prefixes_into(
+        &mut self,
+        reservations: &[(usize, usize, usize)],
+        preps: &[&PreparedRequest],
+        vis_metas: &[Option<VisionBatchMeta>],
+    ) -> Result<Vec<PrefixState>> {
+        let num_prefixes = preps.len();
+        let total_p: usize = preps.iter().map(|p| p.prefix_ids.len()).sum();
+        let p_pad = align16(total_p);
+        if p_pad > self.scratch.cap_tokens {
+            bail!(
+                "ragged prefix total {total_p} (padded {p_pad}) exceeds scratch capacity {}",
+                self.scratch.cap_tokens
+            );
+        }
+
+        // 1. Concatenate token IDs and build ragged index arrays.
+        let mut all_ids = Vec::with_capacity(total_p);
+        let mut cu_seqlens = Vec::with_capacity(num_prefixes + 1);
+        let mut token_to_branch = Vec::with_capacity(total_p);
+        let mut prefix_lens = Vec::with_capacity(num_prefixes);
+        cu_seqlens.push(0i32);
+        for (bi, prep) in preps.iter().enumerate() {
+            let p_len = prep.prefix_ids.len();
+            all_ids.extend_from_slice(&prep.prefix_ids);
+            token_to_branch.resize(token_to_branch.len() + p_len, bi as i32);
+            prefix_lens.push(p_len as i32);
+            cu_seqlens.push(*cu_seqlens.last().unwrap() + p_len as i32);
+        }
+
+        // 2. Token embeddings for all packed prefixes in one shot.
+        self.embed_tokens_into_hidden(&all_ids)?;
+
+        // 3. Per-prefix vision encoder + scatter into `hidden[p_start..p_end]` (if multimodal),
+        //    reusing `work_arena` and `normed` sequentially per prefix before layer 0.
+        let out_h = self.cfg.text.hidden_size;
+        for (bi, (prep, vis_meta)) in preps.iter().zip(vis_metas.iter()).enumerate() {
+            let Some(meta) = vis_meta.as_ref() else {
+                continue;
+            };
+            let vcfg = self.cfg.vision.as_ref().unwrap();
+            let vw = self.weights.vision.as_ref().unwrap();
+            let vsc = self
+                .scratch
+                .vision
+                .as_mut()
+                .context("vision scratch not pre-allocated")?;
+            encode_vision_batch(
+                vcfg,
+                vw,
+                meta,
+                &mut self.scratch.work_arena,
+                vsc,
+                self.scratch
+                    .normed
+                    .slice_mut(..meta.total_llm_tokens * out_h),
+                &self.cublas,
+                &self.stream,
+            )?;
+            let p_start = cu_seqlens[bi];
+            let vis_positions: Vec<i32> = prep
+                .prefix_ids
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &tok)| {
+                    if tok == self.cfg.image_token_id || tok == self.cfg.video_token_id {
+                        Some(p_start + i as i32)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if vis_positions.len() != meta.total_llm_tokens {
+                bail!(
+                    "vision scatter mismatch: {} placeholder tokens vs {} merged vision tokens",
+                    vis_positions.len(),
+                    meta.total_llm_tokens
+                );
+            }
+            let d_vis_pos = RowIndices::write_into(
+                &self.stream,
+                &mut vsc.d_scatter_pos,
+                &vis_positions,
+                total_p,
+            )?;
+            cuda::mlp::scatter_vision_embeds(
+                self.scratch.hidden.as_view_mut(),
+                self.scratch.normed.slice(..meta.total_llm_tokens * out_h),
+                &d_vis_pos,
+                vis_positions.len(),
+                out_h,
+                &self.stream,
+            )
+            .context("ragged_prefix.scatter_vision_embeds")?;
+        }
+
+        // 4. Concatenated 3D M-RoPE positions (each prefix independent) + per-prefix rope_delta.
+        let merge_sz = self
+            .cfg
+            .vision
+            .as_ref()
+            .map(|v| v.spatial_merge_size)
+            .unwrap_or(2);
+        let mut pos_t = Vec::with_capacity(total_p);
+        let mut pos_h = Vec::with_capacity(total_p);
+        let mut pos_w = Vec::with_capacity(total_p);
+        let mut rope_deltas = Vec::with_capacity(num_prefixes);
+        for (prep, vis_meta) in preps.iter().zip(vis_metas.iter()) {
+            let grids: &[[usize; 3]] = vis_meta.as_ref().map(|m| m.grids.as_slice()).unwrap_or(&[]);
+            let (pt, ph, pw, delta) =
+                compute_prefix_mrope_positions(&prep.mm_token_type_ids, grids, merge_sz)?;
+            pos_t.extend_from_slice(&pt);
+            pos_h.extend_from_slice(&ph);
+            pos_w.extend_from_slice(&pw);
+            rope_deltas.push(delta);
+        }
+
+        let h = self.cfg.text.hidden_size;
+        let inter = self.cfg.text.intermediate_size;
+        let eps = self.cfg.text.rms_norm_eps;
+        let qh = self.cfg.text.num_attention_heads;
+        let kvh = self.cfg.text.num_key_value_heads;
+        let hd = self.cfg.text.head_dim;
+        let rot_dim = self.cfg.text.rotary_dim();
+        let [_, sec1, sec2] = self.cfg.text.rope_parameters.mrope_section;
+        let rope_theta = self.cfg.text.rope_parameters.rope_theta;
+        let is_causal = self.cfg.full_attention_mode == FullAttentionMode::Causal;
+
+        let kd = self.cfg.text.gdn_key_dim();
+        let vd = self.cfg.text.gdn_value_dim();
+        let kh_gdn = self.cfg.text.linear_num_key_heads;
+        let vh_gdn = self.cfg.text.linear_num_value_heads;
+        let v_dim_head = self.cfg.text.linear_value_head_dim;
+
+        let qmode = self.weights.quant_mode;
+        let bf16_acts = qmode != QuantMode::Fp8;
+
+        let st = &self.stream;
+        let cb = &self.cublas;
+        let sc = &mut self.scratch;
+        let pool = &mut self.prefix_cache;
+
+        cuda::write(st, &pos_t, sc.d_pos_t.as_view_mut())?;
+        cuda::write(st, &pos_h, sc.d_pos_h.as_view_mut())?;
+        cuda::write(st, &pos_w, sc.d_pos_w.as_view_mut())?;
+        let d_cu = SeqLens::write_into(st, &mut sc.d_cu, &cu_seqlens)?;
+        let d_tok2br =
+            TokToBranch::write_into(st, &mut sc.d_tok2br, &cu_seqlens, &token_to_branch)?;
+        let d_prefix_lens = PrefixLens::write_into(st, &mut sc.d_prefix_lens, &prefix_lens)?;
+
+        // Pack all per-layer destination slab pointers into ONE H2D transfer (exclusively
+        // borrowing `pool` for the duration of the 32-layer loop).
+        let (packed_ptrs, slots) =
+            pool.pack_reserved_ptrs(reservations, &d_prefix_lens, st, &mut sc.d_ptr_table)?;
+
+        macro_rules! qout {
+            () => {
+                (!bf16_acts).then(|| cuda::norm::QuantOut {
+                    mode: qmode,
+                    q: sc.act_q.as_view_mut(),
+                    scales: sc.act_scales.as_view_mut(),
+                })
+            };
+        }
+        macro_rules! act {
+            () => {
+                (&mut sc.act_q, &mut sc.act_scales)
+            };
+        }
+
+        let mut gdn_idx = 0usize;
+        let mut full_idx = 0usize;
+
+        for (li, layer) in self.weights.layers.iter().enumerate() {
+            let need_bf16_norm = matches!(layer.mixer, TokenMixerWeights::Gdn(_)) || bf16_acts;
+            cuda::norm::rmsnorm_zc_fused(
+                sc.hidden.as_view_mut(),
+                (li > 0).then(|| sc.mixer_out.as_view()),
+                layer.input_layernorm_w.as_view(),
+                need_bf16_norm.then(|| sc.normed.as_view_mut()),
+                qout!(),
+                total_p,
+                p_pad,
+                h,
+                eps,
+                st,
+            )
+            .context("ragged_prefix.input_layernorm")?;
+
+            match &layer.mixer {
+                TokenMixerWeights::Gdn(gdn) => {
+                    Self::run_linear(
+                        cb,
+                        st,
+                        &gdn.qkvz_proj,
+                        sc.normed.as_view(),
+                        act!(),
+                        sc.work_arena.slice_mut(sc.gdn_qkvz.range()),
+                        total_p,
+                        p_pad,
+                        "ragged_prefix.gdn.qkvz_proj",
+                    )?;
+                    {
+                        let (_, mut tail) = sc.work_arena.split_at_mut(sc.gdn_a.off);
+                        let (mut a_buf, mut b_buf) = tail.split_at_mut(sc.gdn_b.off - sc.gdn_a.off);
+                        cuda::gdn::gdn_ab_proj(
+                            sc.normed.as_view(),
+                            gdn.in_proj_a.as_view(),
+                            gdn.in_proj_b.as_view(),
+                            a_buf.slice_mut(..sc.gdn_a.len),
+                            b_buf.slice_mut(..sc.gdn_b.len),
+                            total_p,
+                            vh_gdn,
+                            h,
+                            st,
+                        )
+                        .context("ragged_prefix.gdn.ab_proj")?;
+                    }
+                    {
+                        let (qkvz, mut rest) = sc.work_arena.split_at_mut(sc.gdn_q.off);
+                        let (mut q, mut rest) = rest.split_at_mut(sc.gdn_k.off - sc.gdn_q.off);
+                        let (mut k, mut rest) = rest.split_at_mut(sc.gdn_v.off - sc.gdn_k.off);
+                        let (mut v, mut rest) = rest.split_at_mut(sc.gdn_z.off - sc.gdn_v.off);
+                        cuda::gdn::gdn_conv1d_prefix_ragged(
+                            qkvz.slice(..sc.gdn_qkvz.len),
+                            gdn.conv1d_w.as_view(),
+                            &d_cu,
+                            &d_tok2br,
+                            packed_ptrs.get(slots.conv_slots[gdn_idx]),
+                            cuda::gdn::ConvOut {
+                                q: q.slice_mut(..sc.gdn_q.len),
+                                k: k.slice_mut(..sc.gdn_k.len),
+                                v: v.slice_mut(..sc.gdn_v.len),
+                                z: rest.slice_mut(..sc.gdn_z.len),
+                            },
+                            kd,
+                            vd,
+                            st,
+                        )
+                        .context("ragged_prefix.gdn_conv1d")?;
+                    }
+                    {
+                        let (mut core_area, tail) = sc.work_arena.split_at_mut(sc.gdn_q.off);
+                        let tail = tail.into_view();
+                        let base = sc.gdn_q.off;
+                        let r_tail = |r: Region| tail.slice(r.off - base..r.off - base + r.len);
+                        cuda::gdn::gdn_recurrence(
+                            cuda::gdn::RecurrenceIn {
+                                q: r_tail(sc.gdn_q),
+                                k: r_tail(sc.gdn_k),
+                                v: r_tail(sc.gdn_v),
+                                a_proj: r_tail(sc.gdn_a),
+                                b_proj: r_tail(sc.gdn_b),
+                                a_log: gdn.a_log.as_view(),
+                                dt_bias: gdn.dt_bias.as_view(),
+                            },
+                            &d_cu,
+                            None,
+                            cuda::gdn::RecurrenceFinalState::Scattered(
+                                packed_ptrs.get(slots.rec_slots[gdn_idx]),
+                            ),
+                            core_area.slice_mut(..sc.gdn_core.len),
+                            kh_gdn,
+                            vh_gdn,
+                            st,
+                        )
+                        .context("ragged_prefix.gdn_recurrence")?;
+                    }
+                    cuda::norm::rmsnorm_gated_quant(
+                        sc.work_arena.slice(sc.gdn_core.range()),
+                        sc.work_arena.slice(sc.gdn_z.range()),
+                        gdn.norm_w.as_view(),
+                        (bf16_acts || vd > 6144).then(|| sc.normed.as_view_mut()),
+                        qout!(),
+                        total_p,
+                        p_pad,
+                        vh_gdn,
+                        v_dim_head,
+                        eps,
+                        st,
+                    )
+                    .context("ragged_prefix.gdn_rmsnorm_gated")?;
+
+                    Self::run_linear(
+                        cb,
+                        st,
+                        &gdn.out_proj,
+                        sc.normed.as_view(),
+                        act!(),
+                        sc.mixer_out.as_view_mut(),
+                        total_p,
+                        p_pad,
+                        "ragged_prefix.gdn.out_proj",
+                    )?;
+                    gdn_idx += 1;
+                }
+                TokenMixerWeights::FullAttn(attn) => {
+                    Self::run_linear(
+                        cb,
+                        st,
+                        &attn.qkv_proj,
+                        sc.normed.as_view(),
+                        act!(),
+                        sc.work_arena.slice_mut(sc.attn_qkv_raw.range()),
+                        total_p,
+                        p_pad,
+                        "ragged_prefix.attn.qkv_proj",
+                    )?;
+                    {
+                        let (raw, mut rest) = sc.work_arena.split_at_mut(sc.attn_q.off);
+                        let (mut q, mut rest) = rest.split_at_mut(sc.attn_gate.off - sc.attn_q.off);
+                        cuda::rope::attn_qkv_prep_ragged(
+                            &cuda::rope::QkvPrepShape {
+                                t: total_p,
+                                num_q_heads: qh,
+                                num_kv_heads: kvh,
+                                head_dim: hd,
+                                rotary_dim: rot_dim,
+                                sec1: sec1 as i32,
+                                sec2: sec2 as i32,
+                                rope_theta,
+                                eps,
+                                kv_head_major: true,
+                            },
+                            raw.slice(..sc.attn_qkv_raw.len),
+                            attn.q_norm_w.as_view(),
+                            attn.k_norm_w.as_view(),
+                            (
+                                sc.d_pos_t.slice(..total_p),
+                                sc.d_pos_h.slice(..total_p),
+                                sc.d_pos_w.slice(..total_p),
+                            ),
+                            &d_cu,
+                            &d_tok2br,
+                            q.slice_mut(..sc.attn_q.len),
+                            rest.slice_mut(..sc.attn_gate.len),
+                            packed_ptrs.get(slots.k_slots[full_idx]),
+                            packed_ptrs.get(slots.v_slots[full_idx]),
+                            st,
+                        )
+                        .context("ragged_prefix.attn_qkv_prep")?;
+                    }
+                    {
+                        let (mut out_area, tail) = sc.work_arena.split_at_mut(sc.attn_q.off);
+                        let tail = tail.into_view();
+                        let base = sc.attn_q.off;
+                        let r_tail = |r: Region| tail.slice(r.off - base..r.off - base + r.len);
+                        cuda::attention::attn_prefill_d256_ragged(
+                            r_tail(sc.attn_q),
+                            r_tail(sc.attn_gate),
+                            &d_cu,
+                            packed_ptrs.get(slots.k_slots[full_idx]),
+                            packed_ptrs.get(slots.v_slots[full_idx]),
+                            out_area.slice_mut(..sc.attn_out.len),
+                            qh,
+                            kvh,
+                            is_causal,
+                            st,
+                        )
+                        .context("ragged_prefix.attn_prefill")?;
+                    }
+                    Self::quantize_activations(
+                        qmode,
+                        sc.work_arena.slice(sc.attn_out.range()),
+                        act!(),
+                        total_p,
+                        p_pad,
+                        qh * hd,
+                        st,
+                    )?;
+                    Self::run_linear(
+                        cb,
+                        st,
+                        &attn.o_proj,
+                        sc.work_arena.slice(sc.attn_out.range()),
+                        act!(),
+                        sc.mixer_out.as_view_mut(),
+                        total_p,
+                        p_pad,
+                        "ragged_prefix.attn.o_proj",
+                    )?;
+                    full_idx += 1;
+                }
+            }
+
+            cuda::norm::rmsnorm_zc_fused(
+                sc.hidden.as_view_mut(),
+                Some(sc.mixer_out.as_view()),
+                layer.post_attention_layernorm_w.as_view(),
+                bf16_acts.then(|| sc.normed.as_view_mut()),
+                qout!(),
+                total_p,
+                p_pad,
+                h,
+                eps,
+                st,
+            )
+            .context("ragged_prefix.post_attention_layernorm")?;
+
+            Self::run_linear(
+                cb,
+                st,
+                &layer.gate_up_proj,
+                sc.normed.as_view(),
+                act!(),
+                sc.work_arena.slice_mut(sc.mlp_gate_up.range()),
+                total_p,
+                p_pad,
+                "ragged_prefix.mlp.gate_up",
+            )?;
+
+            {
+                let (gate_up, mut mid) = sc.work_arena.split_at_mut(sc.mlp_mid.off);
+                cuda::mlp::swiglu_quant(
+                    gate_up.slice(..sc.mlp_gate_up.len),
+                    bf16_acts.then(|| mid.slice_mut(..sc.mlp_mid.len)),
+                    qout!(),
+                    total_p,
+                    p_pad,
+                    inter,
+                    st,
+                )
+                .context("ragged_prefix.mlp.swiglu")?;
+            }
+
+            Self::run_linear(
+                cb,
+                st,
+                &layer.down_proj,
+                sc.work_arena.slice(sc.mlp_mid.range()),
+                act!(),
+                sc.mixer_out.as_view_mut(),
+                total_p,
+                p_pad,
+                "ragged_prefix.mlp.down",
+            )?;
+        }
+
+        let mut states = Vec::with_capacity(num_prefixes);
+        for (&(unit_off, units, p_len), &rope_delta) in reservations.iter().zip(rope_deltas.iter())
+        {
+            states.push(PrefixState {
+                prefix_len: p_len,
+                rope_delta,
+                unit_off,
+                units,
+            });
+        }
+        Ok(states)
     }
 
     /// Block 1 Zero-Copy Ragged Multi-Branch Suffix Forward:
@@ -2190,7 +2782,7 @@ impl ElephantEngine {
                             },
                             &d_cu,
                             Some(packed_ptrs.get(rec_slots[gdn_idx])),
-                            None,
+                            cuda::gdn::RecurrenceFinalState::None,
                             core_area.slice_mut(..sc.gdn_core.len),
                             kh_gdn,
                             vh_gdn,
@@ -2202,7 +2794,7 @@ impl ElephantEngine {
                         sc.work_arena.slice(sc.gdn_core.range()),
                         sc.work_arena.slice(sc.gdn_z.range()),
                         gdn.norm_w.as_view(),
-                        bf16_acts.then(|| sc.normed.as_view_mut()),
+                        (bf16_acts || vd > 6144).then(|| sc.normed.as_view_mut()),
                         qout!(),
                         total_t,
                         t_pad,

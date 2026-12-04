@@ -349,13 +349,14 @@ fn encode_vision_chunk(
             let (_, mut tail) = work_arena.split_at_mut(o1);
             let (mut attn_out, rest) = tail.split_at_mut(o2 - o1);
             let r = rest.into_view();
-            cuda::attention::vision_attn_varlen_d72(
+            cuda::attention::vision_attn_varlen(
                 r.slice(..n * h),
                 r.slice(o3 - o2..o3 - o2 + n * h),
                 r.slice(o4 - o2..o4 - o2 + n * h),
                 &d_cu,
                 attn_out.slice_mut(..n * h),
                 num_heads,
+                head_dim,
                 stream,
             )
             .context("vision.attn")?;

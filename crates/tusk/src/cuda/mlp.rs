@@ -39,7 +39,7 @@ pub fn swiglu_quant(
             (qo.mode.kernel_code(), dev_ptr(&qo.q), dev_ptr(&qo.scales))
         }
     };
-    let threads = if inter.is_multiple_of(8) && inter <= 12288 {
+    let threads = if inter.is_multiple_of(8) && inter <= 20480 {
         512u32
     } else {
         256u32
