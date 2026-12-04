@@ -161,6 +161,67 @@ struct Resolved {
     cache_hit: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ColdStep {
+    /// Prefill one cold prefix solo. `flush_before` is set for long prefixes (`len > prefill_cap`)
+    /// so already-resolved shorter requests reply and release their slab pins before a long
+    /// prefill begins.
+    Solo { key: [u8; 32], flush_before: bool },
+    /// Pack 2+ short non-empty cold prefixes (sum <= `prefill_cap`) into one ragged prefill pass.
+    Packed(Vec<[u8; 32]>),
+}
+
+/// Orders unique cold prefixes shortest-first (stable, preserving arrival order on ties) and packs
+/// consecutive short non-empty prefixes whose lengths sum to `<= prefill_cap` (up to
+/// `max_prefill_batch`). Because every item in a coalesced batch completes before the scheduler
+/// drains the next batch, shortest-first ordering eliminates intra-batch head-of-line blocking and
+/// prevents long documents from fragmenting short packed batches without starving long requests
+/// across batches.
+fn plan_cold_steps(
+    mut cold: Vec<([u8; 32], usize)>,
+    prefill_cap: usize,
+    max_prefill_batch: usize,
+) -> Vec<ColdStep> {
+    cold.sort_by_key(|&(_, len)| len);
+
+    let mut steps = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < cold.len() {
+        let mut end = cursor;
+        let mut tok_sum = 0usize;
+        while end < cold.len() {
+            let p_len = cold[end].1;
+            if end > cursor
+                && (p_len == 0
+                    || tok_sum == 0
+                    || tok_sum + p_len > prefill_cap
+                    || end - cursor >= max_prefill_batch)
+            {
+                break;
+            }
+            tok_sum += p_len;
+            end += 1;
+            if p_len == 0 || tok_sum >= prefill_cap {
+                break;
+            }
+        }
+
+        if end - cursor == 1 {
+            let (key, p_len) = cold[cursor];
+            steps.push(ColdStep::Solo {
+                key,
+                flush_before: p_len > prefill_cap,
+            });
+        } else {
+            steps.push(ColdStep::Packed(
+                cold[cursor..end].iter().map(|&(k, _)| k).collect(),
+            ));
+        }
+        cursor = end;
+    }
+    steps
+}
+
 fn run_coalesced_batch(
     engine: &mut ElephantEngine,
     items: Vec<(SystemOneRequest, usize, bool, Reply)>,
@@ -185,8 +246,9 @@ fn run_coalesced_batch(
         }
     }
 
-    // 2. Pin all cache hits immediately so subsequent cold reservations cannot evict them, and
-    //    collect remaining unique cache misses in arrival order.
+    // 2. Pin all cache hits immediately so subsequent cold reservations cannot evict them, then
+    //    answer them right away before any cold prefill runs. This avoids holding ~15 ms warm
+    //    replies behind cold documents and releases their slab pins before cold prefills allocate.
     let mut group: Vec<Resolved> = Vec::new();
     let mut cold_keys: Vec<[u8; 32]> = Vec::new();
     for key in key_order {
@@ -204,11 +266,15 @@ fn run_coalesced_batch(
             cold_keys.push(key);
         }
     }
+    if !group.is_empty() {
+        run_group(engine, std::mem::take(&mut group), max_batch_suffix_tokens);
+    }
 
-    // 3. Prefill cold prefixes: pack consecutive short cold prefixes (sum <= prefill_cap) into a
-    //    single ragged forward pass, while long prefixes (> prefill_cap) run solo via the
-    //    untouched single-prefix path with zero added latency. Flush `group` whenever slab space
-    //    is needed to avoid exhausting VRAM on held pins.
+    // 3. Prefill cold prefixes shortest-first: pack consecutive short cold prefixes
+    //    (sum <= prefill_cap) into a single ragged forward pass, while long prefixes
+    //    (> prefill_cap) flush any already-resolved shorter requests before running solo via the
+    //    untouched single-prefix path. Also flush `group` whenever slab space is needed to avoid
+    //    exhausting VRAM on held pins.
     let prefill_cap = engine.prefill_batch_token_cap();
     let max_prefill_batch = if engine.fork_sequential() {
         1
@@ -216,73 +282,74 @@ fn run_coalesced_batch(
         engine.max_prefill_batch_size()
     };
 
-    let mut cursor = 0usize;
-    while cursor < cold_keys.len() {
-        let mut end = cursor;
-        let mut tok_sum = 0usize;
-        while end < cold_keys.len() {
-            let p_len = by_key[&cold_keys[end]][0].0.prefix_ids.len();
-            if end > cursor
-                && (p_len == 0
-                    || tok_sum == 0
-                    || tok_sum + p_len > prefill_cap
-                    || end - cursor >= max_prefill_batch)
-            {
-                break;
-            }
-            tok_sum += p_len;
-            end += 1;
-            if p_len == 0 || tok_sum >= prefill_cap {
-                break;
-            }
-        }
+    let cold_with_lens: Vec<([u8; 32], usize)> = cold_keys
+        .into_iter()
+        .map(|k| (k, by_key[&k][0].0.prefix_ids.len()))
+        .collect();
 
-        if end - cursor == 1 {
-            let key = cold_keys[cursor];
-            let sharers = by_key.remove(&key).expect("key recorded above");
-            prefill_solo_key(engine, key, sharers, &mut group, max_batch_suffix_tokens);
-        } else {
-            let chunk: Vec<([u8; 32], Sharers)> = cold_keys[cursor..end]
-                .iter()
-                .map(|&k| (k, by_key.remove(&k).expect("key recorded above")))
-                .collect();
-            let preps: Vec<&PreparedRequest> = chunk.iter().map(|(_, s)| &s[0].0).collect();
-
-            let mut outcome = engine.prefill_cold_prefixes(&preps);
-            if matches!(outcome, Ok(PrefillBatchOutcome::NeedSpace)) && !group.is_empty() {
-                run_group(engine, std::mem::take(&mut group), max_batch_suffix_tokens);
-                outcome = engine.prefill_cold_prefixes(&preps);
+    for step in plan_cold_steps(cold_with_lens, prefill_cap, max_prefill_batch) {
+        match step {
+            ColdStep::Solo { key, flush_before } => {
+                if flush_before && !group.is_empty() {
+                    run_group(engine, std::mem::take(&mut group), max_batch_suffix_tokens);
+                }
+                let sharers = by_key.remove(&key).expect("key recorded above");
+                prefill_solo_key(engine, key, sharers, &mut group, max_batch_suffix_tokens);
             }
+            ColdStep::Packed(keys) => {
+                let chunk: Vec<([u8; 32], Sharers)> = keys
+                    .into_iter()
+                    .map(|k| (k, by_key.remove(&k).expect("key recorded above")))
+                    .collect();
+                let preps: Vec<&PreparedRequest> = chunk.iter().map(|(_, s)| &s[0].0).collect();
 
-            match outcome {
-                Ok(PrefillBatchOutcome::Ready(prefixes)) => {
-                    for ((_, sharers), prefix) in chunk.into_iter().zip(prefixes) {
-                        for (i, (prep, reply)) in sharers.into_iter().enumerate() {
-                            group.push(Resolved {
-                                prep,
-                                reply,
-                                prefix: prefix.clone(),
-                                cache_hit: i > 0,
-                            });
+                let mut outcome = engine.prefill_cold_prefixes(&preps);
+                if matches!(outcome, Ok(PrefillBatchOutcome::NeedSpace)) && !group.is_empty() {
+                    run_group(engine, std::mem::take(&mut group), max_batch_suffix_tokens);
+                    outcome = engine.prefill_cold_prefixes(&preps);
+                }
+
+                match outcome {
+                    Ok(PrefillBatchOutcome::Ready(prefixes)) => {
+                        for ((_, sharers), prefix) in chunk.into_iter().zip(prefixes) {
+                            for (i, (prep, reply)) in sharers.into_iter().enumerate() {
+                                group.push(Resolved {
+                                    prep,
+                                    reply,
+                                    prefix: prefix.clone(),
+                                    cache_hit: i > 0,
+                                });
+                            }
+                        }
+                    }
+                    Ok(PrefillBatchOutcome::NeedSpace) => {
+                        // Combined batch spans exceeded slab even when empty; fall back solo.
+                        for (key, sharers) in chunk {
+                            prefill_solo_key(
+                                engine,
+                                key,
+                                sharers,
+                                &mut group,
+                                max_batch_suffix_tokens,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        // Isolate errors per prefix so one bad request cannot fail its batch neighbors.
+                        warn!("ragged prefix batch failed ({e:#}); retrying prefixes individually");
+                        for (key, sharers) in chunk {
+                            prefill_solo_key(
+                                engine,
+                                key,
+                                sharers,
+                                &mut group,
+                                max_batch_suffix_tokens,
+                            );
                         }
                     }
                 }
-                Ok(PrefillBatchOutcome::NeedSpace) => {
-                    // Combined batch spans exceeded slab even when empty; fall back solo.
-                    for (key, sharers) in chunk {
-                        prefill_solo_key(engine, key, sharers, &mut group, max_batch_suffix_tokens);
-                    }
-                }
-                Err(e) => {
-                    // Isolate errors per prefix so one bad request cannot fail its batch neighbors.
-                    warn!("ragged prefix batch failed ({e:#}); retrying prefixes individually");
-                    for (key, sharers) in chunk {
-                        prefill_solo_key(engine, key, sharers, &mut group, max_batch_suffix_tokens);
-                    }
-                }
             }
         }
-        cursor = end;
     }
 
     if !group.is_empty() {
@@ -399,5 +466,119 @@ fn run_group(engine: &mut ElephantEngine, group: Vec<Resolved>, max_batch_suffix
         let res =
             engine.assemble_response(&r.prep, &all_logits[s..e], h_slice, r.cache_hit, forward_s);
         let _ = r.reply.send(res);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(id: u8) -> [u8; 32] {
+        let mut k = [0u8; 32];
+        k[0] = id;
+        k
+    }
+
+    #[test]
+    fn cold_steps_sort_shortest_first_pack_shorts_and_flush_before_longs() {
+        let steps = plan_cold_steps(
+            vec![
+                (key(1), 6000),
+                (key(2), 300),
+                (key(3), 8000),
+                (key(4), 200),
+                (key(5), 400),
+            ],
+            1024,
+            8,
+        );
+        assert_eq!(
+            steps,
+            vec![
+                ColdStep::Packed(vec![key(4), key(2), key(5)]),
+                ColdStep::Solo {
+                    key: key(1),
+                    flush_before: true,
+                },
+                ColdStep::Solo {
+                    key: key(3),
+                    flush_before: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn cold_steps_preserve_arrival_order_on_equal_lengths() {
+        let steps = plan_cold_steps(
+            vec![(key(10), 400), (key(20), 400), (key(30), 400)],
+            1024,
+            8,
+        );
+        assert_eq!(
+            steps,
+            vec![
+                ColdStep::Packed(vec![key(10), key(20)]),
+                // Leftover short prefix does not flush so its suffix coalesces with the first two.
+                ColdStep::Solo {
+                    key: key(30),
+                    flush_before: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn cold_steps_isolate_zero_length_prefixes_first() {
+        let steps = plan_cold_steps(
+            vec![(key(1), 5000), (key(2), 0), (key(3), 100), (key(4), 150)],
+            1024,
+            8,
+        );
+        assert_eq!(
+            steps,
+            vec![
+                ColdStep::Solo {
+                    key: key(2),
+                    flush_before: false,
+                },
+                ColdStep::Packed(vec![key(3), key(4)]),
+                ColdStep::Solo {
+                    key: key(1),
+                    flush_before: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn cold_steps_respect_max_prefill_batch_and_sequential_mode() {
+        let capped = plan_cold_steps(
+            vec![(key(1), 100), (key(2), 100), (key(3), 100), (key(4), 100)],
+            1024,
+            2,
+        );
+        assert_eq!(
+            capped,
+            vec![
+                ColdStep::Packed(vec![key(1), key(2)]),
+                ColdStep::Packed(vec![key(3), key(4)]),
+            ]
+        );
+
+        let seq = plan_cold_steps(vec![(key(1), 4000), (key(2), 200)], 1024, 1);
+        assert_eq!(
+            seq,
+            vec![
+                ColdStep::Solo {
+                    key: key(2),
+                    flush_before: false,
+                },
+                ColdStep::Solo {
+                    key: key(1),
+                    flush_before: true,
+                },
+            ]
+        );
     }
 }
