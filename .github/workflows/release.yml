@@ -72,7 +72,7 @@ jobs:
       # 1.2.3 -> 1.2.3, 1.2, latest. Pre-releases (1.2.3-rc.1) get only their
       # exact tag and don't move `latest`.
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
           flavor: latest=false
