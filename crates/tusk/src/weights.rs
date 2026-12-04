@@ -1,5 +1,5 @@
 use crate::config::{LayerType, ModelConfig};
-use crate::cuda::{self, CudaSlice, CudaViewMut, GpuInfo, Stream};
+use crate::gpu::{self, DeviceBuf, DeviceViewMut, GpuInfo, Stream};
 use anyhow::{Context, Result, bail};
 use half::bf16;
 use rayon::prelude::*;
@@ -48,10 +48,10 @@ pub struct LinearWeight {
 
 /// `[out_features, in_features]` weights: bf16, or FP8/INT8 bytes with fp32 per-row scales.
 pub enum LinearData {
-    Bf16(CudaSlice<bf16>),
+    Bf16(DeviceBuf<bf16>),
     Quant {
-        q: CudaSlice<u8>,
-        scales: CudaSlice<f32>,
+        q: DeviceBuf<u8>,
+        scales: DeviceBuf<f32>,
     },
 }
 
@@ -68,20 +68,20 @@ pub struct GdnLayerWeights {
     /// Concatenated `[in_proj_qkv (8192), in_proj_z (4096)]` -> `[12288, H]`
     pub qkvz_proj: LinearWeight,
     /// Small gate projections kept in BF16 (`32 < 128`)
-    pub in_proj_a: CudaSlice<bf16>, // [num_v_heads, H] bf16
-    pub in_proj_b: CudaSlice<bf16>, // [num_v_heads, H] bf16
-    pub conv1d_w: CudaSlice<bf16>,  // [conv_dim, 4] bf16
-    pub a_log: CudaSlice<bf16>,     // [num_v_heads] bf16
-    pub dt_bias: CudaSlice<bf16>,   // [num_v_heads] bf16
-    pub norm_w: CudaSlice<bf16>,    // [head_v_dim] bf16 (plain weight for Qwen3_5RMSNormGated)
+    pub in_proj_a: DeviceBuf<bf16>, // [num_v_heads, H] bf16
+    pub in_proj_b: DeviceBuf<bf16>, // [num_v_heads, H] bf16
+    pub conv1d_w: DeviceBuf<bf16>,  // [conv_dim, 4] bf16
+    pub a_log: DeviceBuf<bf16>,     // [num_v_heads] bf16
+    pub dt_bias: DeviceBuf<bf16>,   // [num_v_heads] bf16
+    pub norm_w: DeviceBuf<bf16>,    // [head_v_dim] bf16 (plain weight for Qwen3_5RMSNormGated)
     pub out_proj: LinearWeight,     // [H, value_dim]
 }
 
 pub struct FullAttnLayerWeights {
     /// Concatenated `[q_proj (q_heads*2*D), k_proj (kv_heads*D), v_proj (kv_heads*D)]` -> `[10240, H]`
     pub qkv_proj: LinearWeight,
-    pub q_norm_w: CudaSlice<bf16>, // [head_dim] bf16 (zero-centered)
-    pub k_norm_w: CudaSlice<bf16>, // [head_dim] bf16 (zero-centered)
+    pub q_norm_w: DeviceBuf<bf16>, // [head_dim] bf16 (zero-centered)
+    pub k_norm_w: DeviceBuf<bf16>, // [head_dim] bf16 (zero-centered)
     pub o_proj: LinearWeight,      // [H, q_heads * head_dim]
 }
 
@@ -93,40 +93,40 @@ pub enum TokenMixerWeights {
 }
 
 pub struct DecoderLayerWeights {
-    pub input_layernorm_w: CudaSlice<bf16>,
+    pub input_layernorm_w: DeviceBuf<bf16>,
     pub mixer: TokenMixerWeights,
-    pub post_attention_layernorm_w: CudaSlice<bf16>,
+    pub post_attention_layernorm_w: DeviceBuf<bf16>,
     /// Concatenated `[mlp.gate_proj, mlp.up_proj]` -> `[2 * inter, H]`
     pub gate_up_proj: LinearWeight,
     pub down_proj: LinearWeight, // [H, inter]
 }
 
 pub struct VisionBlockWeights {
-    pub norm1_w: CudaSlice<bf16>,
-    pub norm1_b: CudaSlice<bf16>,
-    pub qkv_w: CudaSlice<bf16>,  // [3*1152, 1152] bf16
-    pub qkv_b: CudaSlice<bf16>,  // [3*1152] bf16
-    pub proj_w: CudaSlice<bf16>, // [1152, 1152] bf16
-    pub proj_b: CudaSlice<bf16>, // [1152] bf16
-    pub norm2_w: CudaSlice<bf16>,
-    pub norm2_b: CudaSlice<bf16>,
-    pub fc1_w: CudaSlice<bf16>, // [4304, 1152] bf16
-    pub fc1_b: CudaSlice<bf16>, // [4304] bf16
-    pub fc2_w: CudaSlice<bf16>, // [1152, 4304] bf16
-    pub fc2_b: CudaSlice<bf16>, // [1152] bf16
+    pub norm1_w: DeviceBuf<bf16>,
+    pub norm1_b: DeviceBuf<bf16>,
+    pub qkv_w: DeviceBuf<bf16>,  // [3*1152, 1152] bf16
+    pub qkv_b: DeviceBuf<bf16>,  // [3*1152] bf16
+    pub proj_w: DeviceBuf<bf16>, // [1152, 1152] bf16
+    pub proj_b: DeviceBuf<bf16>, // [1152] bf16
+    pub norm2_w: DeviceBuf<bf16>,
+    pub norm2_b: DeviceBuf<bf16>,
+    pub fc1_w: DeviceBuf<bf16>, // [4304, 1152] bf16
+    pub fc1_b: DeviceBuf<bf16>, // [4304] bf16
+    pub fc2_w: DeviceBuf<bf16>, // [1152, 4304] bf16
+    pub fc2_b: DeviceBuf<bf16>, // [1152] bf16
 }
 
 pub struct VisionWeights {
-    pub patch_embed_w: CudaSlice<bf16>, // [1152, 1536] bf16
-    pub patch_embed_b: CudaSlice<bf16>, // [1152] bf16
-    pub pos_embed: CudaSlice<bf16>,     // [2304, 1152] bf16
+    pub patch_embed_w: DeviceBuf<bf16>, // [1152, 1536] bf16
+    pub patch_embed_b: DeviceBuf<bf16>, // [1152] bf16
+    pub pos_embed: DeviceBuf<bf16>,     // [2304, 1152] bf16
     pub blocks: Vec<VisionBlockWeights>,
-    pub merger_norm_w: CudaSlice<bf16>, // [1152] bf16
-    pub merger_norm_b: CudaSlice<bf16>, // [1152] bf16
-    pub merger_fc1_w: CudaSlice<bf16>,  // [4608, 4608] bf16
-    pub merger_fc1_b: CudaSlice<bf16>,  // [4608] bf16
-    pub merger_fc2_w: CudaSlice<bf16>,  // [4096, 4608] bf16
-    pub merger_fc2_b: CudaSlice<bf16>,  // [4096] bf16
+    pub merger_norm_w: DeviceBuf<bf16>, // [1152] bf16
+    pub merger_norm_b: DeviceBuf<bf16>, // [1152] bf16
+    pub merger_fc1_w: DeviceBuf<bf16>,  // [4608, 4608] bf16
+    pub merger_fc1_b: DeviceBuf<bf16>,  // [4608] bf16
+    pub merger_fc2_w: DeviceBuf<bf16>,  // [4096, 4608] bf16
+    pub merger_fc2_b: DeviceBuf<bf16>,  // [4096] bf16
 }
 
 /// A bf16 tensor left on disk and read on demand via positional `pread` (`read_exact_at`).
@@ -161,7 +161,7 @@ impl FileTensor {
 
 /// CPU-resident (file-backed) embedding table or GPU-resident embedding table.
 pub enum EmbedStorage {
-    Gpu(CudaSlice<bf16>),
+    Gpu(DeviceBuf<bf16>),
     /// `embed_tokens.weight` (`[vocab_size, hidden_size]` bf16) read on demand via `pread`.
     Cpu {
         table: FileTensor,
@@ -247,9 +247,9 @@ pub struct ModelWeights {
     pub quant_mode: QuantMode,
     pub embed_tokens: EmbedStorage,
     pub layers: Vec<DecoderLayerWeights>,
-    pub final_norm_w: CudaSlice<bf16>,
+    pub final_norm_w: DeviceBuf<bf16>,
     /// `[n_slots (256), hidden_size (4096)]` in fp32 (4 MiB!)
-    pub slot_w_f32: CudaSlice<f32>,
+    pub slot_w_f32: DeviceBuf<f32>,
     pub cpu_lm_head: CpuLmHead,
     pub vision: Option<VisionWeights>,
     pub resident_vram_bytes: usize,
@@ -427,7 +427,7 @@ impl SafetensorsStore {
         &self,
         loc: &TensorLoc,
         stream: &Stream,
-        mut dst: CudaViewMut<'_, bf16>,
+        mut dst: DeviceViewMut<'_, bf16>,
         elem_off: usize,
     ) -> Result<()> {
         if !loc.len.is_multiple_of(size_of::<bf16>()) {
@@ -446,7 +446,7 @@ impl SafetensorsStore {
             let byte_off = loc.offset + (done * size_of::<bf16>()) as u64;
             file.read_exact_at(bytemuck::cast_slice_mut(slice), byte_off)
                 .context("reading bf16 tensor chunk from checkpoint")?;
-            cuda::write(
+            gpu::write(
                 stream,
                 slice,
                 dst.slice_mut(elem_off + done..elem_off + done + chunk),
@@ -457,7 +457,7 @@ impl SafetensorsStore {
         Ok(())
     }
 
-    fn upload_bf16(&self, name: &str, stream: &Stream) -> Result<CudaSlice<bf16>> {
+    fn upload_bf16(&self, name: &str, stream: &Stream) -> Result<DeviceBuf<bf16>> {
         let loc = self.tensor_loc(name)?;
         if !loc.len.is_multiple_of(size_of::<bf16>()) {
             bail!(
@@ -465,7 +465,7 @@ impl SafetensorsStore {
                 loc.len
             );
         }
-        let mut buf = cuda::alloc::<bf16>(stream, loc.len / size_of::<bf16>())?;
+        let mut buf = gpu::alloc::<bf16>(stream, loc.len / size_of::<bf16>())?;
         self.stream_bf16_into(loc, stream, buf.as_view_mut(), 0)?;
         Ok(buf)
     }
@@ -475,7 +475,7 @@ impl SafetensorsStore {
         names: &[&str],
         quant: QuantMode,
         stream: &Stream,
-        staging: &mut CudaSlice<bf16>,
+        staging: &mut DeviceBuf<bf16>,
     ) -> Result<LinearWeight> {
         let mut total_out = 0usize;
         let mut in_dim = 0usize;
@@ -503,7 +503,7 @@ impl SafetensorsStore {
         }
 
         let elems = total_out * in_dim;
-        let upload = |dst: &mut CudaSlice<bf16>| -> Result<()> {
+        let upload = |dst: &mut DeviceBuf<bf16>| -> Result<()> {
             let mut elem_off = 0usize;
             for loc in &locs {
                 self.stream_bf16_into(loc, stream, dst.as_view_mut(), elem_off)
@@ -514,7 +514,7 @@ impl SafetensorsStore {
         };
 
         if quant == QuantMode::Bf16 {
-            let mut dst = cuda::alloc::<bf16>(stream, elems)?;
+            let mut dst = gpu::alloc::<bf16>(stream, elems)?;
             upload(&mut dst)?;
             return Ok(LinearWeight {
                 data: LinearData::Bf16(dst),
@@ -525,14 +525,14 @@ impl SafetensorsStore {
         }
 
         // Upload BF16 into reusable staging buffer, then quantize on GPU -> 1 byte/weight + fp32 row scale
-        cuda::grow(stream, staging, elems)?;
+        gpu::grow(stream, staging, elems)?;
         upload(staging)?;
 
-        let mut q = cuda::alloc::<u8>(stream, elems)?;
-        let mut scales = cuda::alloc::<f32>(stream, total_out)?;
+        let mut q = gpu::alloc::<u8>(stream, elems)?;
+        let mut scales = gpu::alloc::<f32>(stream, total_out)?;
         let w = staging.slice(..elems);
         match quant {
-            QuantMode::Fp8 => cuda::quant::quantize_rows_fp8(
+            QuantMode::Fp8 => gpu::quant::quantize_rows_fp8(
                 w,
                 q.as_view_mut(),
                 scales.as_view_mut(),
@@ -541,7 +541,7 @@ impl SafetensorsStore {
                 stream,
             ),
             // INT8 weights are Hadamard-rotated along K; `run_linear` rotates activations to match.
-            QuantMode::Int8 => cuda::quant::hadamard_quantize_rows_int8(
+            QuantMode::Int8 => gpu::quant::hadamard_quantize_rows_int8(
                 w,
                 q.as_view_mut(),
                 scales.as_view_mut(),
@@ -583,9 +583,9 @@ impl ModelWeights {
         let quant_mode = opts.quant;
         if quant_mode == QuantMode::Fp8 && !gpu.supports_native_fp8() {
             bail!(
-                "FP8 W8A8 requires sm_89+ (Ada/Blackwell), but device {} is sm_{}",
+                "FP8 W8A8 is not supported on device {} ({})",
                 gpu.device_id,
-                gpu.sm_code()
+                gpu.arch
             );
         }
 
@@ -628,9 +628,9 @@ impl ModelWeights {
             .unwrap_or(est_non_embed_weights + embed_bytes + (2usize << 30) > eff_budget);
 
         info!(
-            "loading weights from {} | arch=sm_{} | quant={} | cpu_embed={} | vision={}",
+            "loading weights from {} | arch={} | quant={} | cpu_embed={} | vision={}",
             cfg.model_dir.display(),
-            gpu.sm_code(),
+            gpu.arch,
             quant_mode.name(),
             cpu_embed,
             opts.load_vision && cfg.vision.is_some()
@@ -650,7 +650,7 @@ impl ModelWeights {
         }
 
         let mut resident = 0usize;
-        let mut staging = cuda::alloc::<bf16>(stream, 0)?;
+        let mut staging = gpu::alloc::<bf16>(stream, 0)?;
 
         // 1. embed_tokens
         let embed_tokens = if cpu_embed {
@@ -684,7 +684,7 @@ impl ModelWeights {
                 dst[j] = row_buf[j].to_f32();
             }
         }
-        let slot_w_f32 = cuda::upload(stream, &slot_host_f32)?;
+        let slot_w_f32 = gpu::upload(stream, &slot_host_f32)?;
         resident += slot_w_f32.num_bytes();
 
         let cpu_lm_head = CpuLmHead {

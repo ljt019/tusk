@@ -1,7 +1,7 @@
 use crate::config::TextConfig;
-use crate::cuda::{
-    ByteSlab, CudaSlice, CudaView, CudaViewMut, PackedPtrs, PrefixLens, PtrPacker, PtrSlot, Stream,
-    bf16,
+use crate::gpu::{
+    ByteSlab, DeviceBuf, DeviceView, DeviceViewMut, PackedPtrs, PrefixLens, PtrPacker, PtrSlot,
+    Stream, bf16,
 };
 use anyhow::{Result, bail};
 use std::collections::HashSet;
@@ -453,7 +453,7 @@ impl SpanAllocator {
 }
 
 /// Pre-allocated unified GPU slab holding all live and cached [`PrefixState`]s (24 GDN layers +
-/// 8 FullAttn KV layers together), with zero runtime `cuda::alloc` calls after startup.
+/// 8 FullAttn KV layers together), with zero runtime `gpu::alloc` calls after startup.
 pub struct PrefixPool {
     slab: ByteSlab,
     layout: PrefixLayout,
@@ -547,7 +547,7 @@ impl PrefixPool {
         &self,
         state: &PrefixState,
         gdn_layer: usize,
-    ) -> Result<CudaView<'_, f32>> {
+    ) -> Result<DeviceView<'_, f32>> {
         self.gdn_recurrent_view_at(state.unit_off, gdn_layer)
     }
 
@@ -555,7 +555,7 @@ impl PrefixPool {
         &self,
         unit_off: usize,
         gdn_layer: usize,
-    ) -> Result<CudaView<'_, f32>> {
+    ) -> Result<DeviceView<'_, f32>> {
         let off = self.layout.rec_byte_off(unit_off, gdn_layer);
         self.slab.view::<f32>(off, self.layout.rec_elems)
     }
@@ -564,7 +564,7 @@ impl PrefixPool {
         &self,
         state: &PrefixState,
         gdn_layer: usize,
-    ) -> Result<CudaView<'_, bf16>> {
+    ) -> Result<DeviceView<'_, bf16>> {
         self.gdn_conv_view_at(state.unit_off, gdn_layer)
     }
 
@@ -572,7 +572,7 @@ impl PrefixPool {
         &self,
         unit_off: usize,
         gdn_layer: usize,
-    ) -> Result<CudaView<'_, bf16>> {
+    ) -> Result<DeviceView<'_, bf16>> {
         let off = self.layout.conv_byte_off(unit_off, gdn_layer);
         self.slab.view::<bf16>(off, self.layout.conv_elems)
     }
@@ -581,7 +581,7 @@ impl PrefixPool {
         &self,
         state: &PrefixState,
         full_layer: usize,
-    ) -> Result<CudaView<'_, bf16>> {
+    ) -> Result<DeviceView<'_, bf16>> {
         self.full_k_view_at(state.unit_off, state.prefix_len, full_layer)
     }
 
@@ -589,7 +589,7 @@ impl PrefixPool {
         &self,
         state: &PrefixState,
         full_layer: usize,
-    ) -> Result<CudaView<'_, bf16>> {
+    ) -> Result<DeviceView<'_, bf16>> {
         self.full_v_view_at(state.unit_off, state.prefix_len, full_layer)
     }
 
@@ -598,7 +598,7 @@ impl PrefixPool {
         unit_off: usize,
         p_len: usize,
         full_layer: usize,
-    ) -> Result<CudaView<'_, bf16>> {
+    ) -> Result<DeviceView<'_, bf16>> {
         let (k_off, _) = self.layout.kv_byte_offs(unit_off, p_len, full_layer);
         self.slab
             .view::<bf16>(k_off, self.layout.kv_elems_per_tok * p_len)
@@ -609,7 +609,7 @@ impl PrefixPool {
         unit_off: usize,
         p_len: usize,
         full_layer: usize,
-    ) -> Result<CudaView<'_, bf16>> {
+    ) -> Result<DeviceView<'_, bf16>> {
         let (_, v_off) = self.layout.kv_byte_offs(unit_off, p_len, full_layer);
         self.slab
             .view::<bf16>(v_off, self.layout.kv_elems_per_tok * p_len)
@@ -641,11 +641,11 @@ impl PrefixPool {
         (ks..ks + elems, vs..vs + elems)
     }
 
-    pub fn slab_mut_bf16(&mut self) -> Result<CudaViewMut<'_, bf16>> {
+    pub fn slab_mut_bf16(&mut self) -> Result<DeviceViewMut<'_, bf16>> {
         self.slab.as_mut::<bf16>()
     }
 
-    pub fn slab_mut_f32(&mut self) -> Result<CudaViewMut<'_, f32>> {
+    pub fn slab_mut_f32(&mut self) -> Result<DeviceViewMut<'_, f32>> {
         self.slab.as_mut::<f32>()
     }
 
@@ -658,7 +658,7 @@ impl PrefixPool {
         reservations: &[(usize, usize, usize)],
         prefix_lens: &PrefixLens<'_>,
         stream: &Stream,
-        dst: &'tbl mut CudaSlice<u64>,
+        dst: &'tbl mut DeviceBuf<u64>,
     ) -> Result<(PackedPtrs<'pool, 'tbl>, PrefillPtrSlots)> {
         let mut seen = HashSet::with_capacity(reservations.len());
         for &(unit_off, units, p_len) in reservations {

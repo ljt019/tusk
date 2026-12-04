@@ -162,13 +162,13 @@ pub async fn render(metrics: &Metrics, scheduler: &BatchScheduler, model_name: &
     family(&mut out, "tusk_info", "gauge", "Engine identity; always 1.");
     let _ = writeln!(
         out,
-        "tusk_info{{model=\"{}\",engine=\"tusk\",version=\"{}\",quant=\"{}\",attention=\"{}\",fork_mode=\"{}\",gpu_arch=\"sm_{}\"}} 1",
+        "tusk_info{{model=\"{}\",engine=\"tusk\",version=\"{}\",quant=\"{}\",attention=\"{}\",fork_mode=\"{}\",gpu_arch=\"{}\"}} 1",
         escape_label(model_name),
         env!("CARGO_PKG_VERSION"),
         info.quant_mode,
         info.attention,
         info.fork_mode,
-        info.sm_code
+        info.gpu_arch
     );
     family(
         &mut out,

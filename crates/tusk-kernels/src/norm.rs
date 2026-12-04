@@ -2,8 +2,6 @@
 //! quantization), gated RMSNorm, LayerNorm, and the bf16 add / bias-add helpers.
 
 use crate::common::*;
-use core::ptr::addr_of_mut;
-use cuda_device::{SharedArray, kernel};
 
 /// Zeroes padding row `row` (in `[M, M_pad)`) of a quantized output and its scale.
 #[inline(always)]
@@ -59,10 +57,10 @@ pub unsafe fn store_q1(mode: i32, q_row: *mut u8, i: i32, y: f32, inv_scale: f32
     }
 }
 
+gpu_kernel! {
 /// out = bf16((x * rsqrt(mean(x^2) + eps)) * (1 + w)), with optional fused residual add
 /// (`residual += delta` in place) and per-token quantization; also zeroes padding rows
 /// [M, M_pad) of the quantized output. Grid M_pad, block 256.
-#[kernel]
 pub unsafe fn rmsnorm_zc_fused_kernel(
     residual: *mut u16,
     delta: *const u16,
@@ -76,7 +74,6 @@ pub unsafe fn rmsnorm_zc_fused_kernel(
     eps: f32,
     quant_mode: i32,
 ) {
-    static mut SMEM: SharedArray<f32, 32> = SharedArray::UNINIT;
     let row = bid_x();
     if row >= m_pad {
         return;
@@ -88,7 +85,7 @@ pub unsafe fn rmsnorm_zc_fused_kernel(
             }
             return;
         }
-        let smem = addr_of_mut!(SMEM) as *mut f32;
+        shared_mem!(rmsnorm_zc_fused_kernel; smem: [f32; 32]);
         let roff = row as usize * h as usize;
         let r_row = residual.add(roff);
         let d_row = if delta.is_null() {
@@ -108,16 +105,16 @@ pub unsafe fn rmsnorm_zc_fused_kernel(
             let mut x_reg = [[0.0f32; 8]; 3];
             let mut sum_sq = 0.0f32;
             let mut u = 0;
-            #[unroll]
             while u < 3 {
+                unroll!();
                 let idx = tid() + u * 256;
                 if idx < vec {
                     let mut rv = ld4(r_row.add(8 * idx as usize));
                     if !d_row.is_null() {
                         let dv = ld4(d_row.add(8 * idx as usize));
                         let mut p = 0;
-                        #[unroll]
                         while p < 4 {
+                            unroll!();
                             let s2 =
                                 pack_bf2(lo_bf(rv[p]) + lo_bf(dv[p]), hi_bf(rv[p]) + hi_bf(dv[p]));
                             rv[p] = s2;
@@ -130,8 +127,8 @@ pub unsafe fn rmsnorm_zc_fused_kernel(
                         st4(r_row.add(8 * idx as usize), rv);
                     } else {
                         let mut p = 0;
-                        #[unroll]
                         while p < 4 {
+                            unroll!();
                             let (fx, fy) = (lo_bf(rv[p]), hi_bf(rv[p]));
                             x_reg[u as usize][2 * p] = fx;
                             x_reg[u as usize][2 * p + 1] = fy;
@@ -147,15 +144,15 @@ pub unsafe fn rmsnorm_zc_fused_kernel(
 
             let mut amax = 0.0f32;
             let mut u = 0;
-            #[unroll]
             while u < 3 {
+                unroll!();
                 let idx = tid() + u * 256;
                 if idx < vec {
                     let wv = ld4(weight.add(8 * idx as usize));
                     let mut ov = [0u32; 4];
                     let mut p = 0;
-                    #[unroll]
                     while p < 4 {
+                        unroll!();
                         let y0 = (x_reg[u as usize][2 * p] * inv_rms) * (1.0 + lo_bf(wv[p]));
                         let y1 = (x_reg[u as usize][2 * p + 1] * inv_rms) * (1.0 + hi_bf(wv[p]));
                         let y2 = pack_bf2(y0, y1);
@@ -192,8 +189,8 @@ pub unsafe fn rmsnorm_zc_fused_kernel(
             }
             let q_row = out_q.add(roff);
             let mut u = 0;
-            #[unroll]
             while u < 3 {
+                unroll!();
                 let idx = tid() + u * 256;
                 if idx < vec {
                     st2(
@@ -269,11 +266,12 @@ pub unsafe fn rmsnorm_zc_fused_kernel(
         }
     }
 }
+}
 
+gpu_kernel! {
 /// Qwen3_5RMSNormGated: per-head RMSNorm with plain `weight` (not 1 + w), times SiLU(z), plus
 /// optional per-token quantization (results staged in shared memory when H <= 6144).
 /// Grid M_pad, block 256.
-#[kernel]
 pub unsafe fn rmsnorm_gated_quant_kernel(
     x: *const u16,
     z: *const u16,
@@ -288,8 +286,6 @@ pub unsafe fn rmsnorm_gated_quant_kernel(
     eps: f32,
     quant_mode: i32,
 ) {
-    static mut SMEM: SharedArray<f32, 32> = SharedArray::UNINIT;
-    static mut S_Y: SharedArray<u16, 6144, 16> = SharedArray::UNINIT;
     let row = bid_x();
     if row >= m_pad {
         return;
@@ -302,8 +298,7 @@ pub unsafe fn rmsnorm_gated_quant_kernel(
             }
             return;
         }
-        let smem = addr_of_mut!(SMEM) as *mut f32;
-        let s_y = addr_of_mut!(S_Y) as *mut u16;
+        shared_mem!(rmsnorm_gated_quant_kernel; smem: [f32; 32], s_y: [u16; 6144]);
         let roff = row as usize * h as usize;
         let x_row = x.add(roff);
         let z_row = z.add(roff);
@@ -388,9 +383,10 @@ pub unsafe fn rmsnorm_gated_quant_kernel(
         }
     }
 }
+}
 
+gpu_kernel! {
 /// LayerNorm with weight and bias (vision blocks, H = 1152 and 4608). Grid M, block 256.
-#[kernel]
 pub unsafe fn layernorm_bf16_kernel(
     x: *const u16,
     weight: *const u16,
@@ -400,13 +396,12 @@ pub unsafe fn layernorm_bf16_kernel(
     h: i32,
     eps: f32,
 ) {
-    static mut SMEM: SharedArray<f32, 32> = SharedArray::UNINIT;
     let row = bid_x();
     if row >= m {
         return;
     }
     unsafe {
-        let smem = addr_of_mut!(SMEM) as *mut f32;
+        shared_mem!(layernorm_bf16_kernel; smem: [f32; 32]);
         let x_row = x.add(row as usize * h as usize);
         let o_row = out.add(row as usize * h as usize);
 
@@ -417,8 +412,8 @@ pub unsafe fn layernorm_bf16_kernel(
             while i < vec {
                 let v = ld4(x_row.add(8 * i as usize));
                 let mut p = 0;
-                #[unroll]
                 while p < 4 {
+                    unroll!();
                     sum += lo_bf(v[p]) + hi_bf(v[p]);
                     p += 1;
                 }
@@ -440,8 +435,8 @@ pub unsafe fn layernorm_bf16_kernel(
             while i < vec {
                 let v = ld4(x_row.add(8 * i as usize));
                 let mut p = 0;
-                #[unroll]
                 while p < 4 {
+                    unroll!();
                     let d0 = lo_bf(v[p]) - mean;
                     let d1 = hi_bf(v[p]) - mean;
                     var_sum += d0 * d0 + d1 * d1;
@@ -469,8 +464,8 @@ pub unsafe fn layernorm_bf16_kernel(
                 let bv = ld4(bias.add(off));
                 let mut ov = [0u32; 4];
                 let mut p = 0;
-                #[unroll]
                 while p < 4 {
+                    unroll!();
                     ov[p] = pack_bf2(
                         (lo_bf(xv[p]) - mean) * inv_std * lo_bf(wv[p]) + lo_bf(bv[p]),
                         (hi_bf(xv[p]) - mean) * inv_std * hi_bf(wv[p]) + hi_bf(bv[p]),
@@ -491,9 +486,10 @@ pub unsafe fn layernorm_bf16_kernel(
         }
     }
 }
+}
 
+gpu_kernel! {
 /// dst[i] = bf16(dst[i] + src[i]). Block 256.
-#[kernel]
 pub unsafe fn add_inplace_bf16_kernel(dst: *mut u16, src: *const u16, n: i64) {
     let i = bid_x() as i64 * ntid() as i64 + tid() as i64;
     if i < n {
@@ -503,9 +499,10 @@ pub unsafe fn add_inplace_bf16_kernel(dst: *mut u16, src: *const u16, n: i64) {
         }
     }
 }
+}
 
+gpu_kernel! {
 /// x[m, :] += bias, 8 columns per thread. Grid (M, ceil(N/8/256)), block 256.
-#[kernel]
 pub unsafe fn add_bias_bf16_vec8_kernel(x: *mut u16, bias: *const u16, m: i32, n: i32) {
     let row = bid_x();
     let col8 = bid_y() * ntid() + tid();
@@ -518,17 +515,18 @@ pub unsafe fn add_bias_bf16_vec8_kernel(x: *mut u16, bias: *const u16, m: i32, n
         let mut xv = ld4(xp);
         let bv = ld4(bias.add(8 * col8 as usize));
         let mut p = 0;
-        #[unroll]
         while p < 4 {
+            unroll!();
             xv[p] = pack_bf2(lo_bf(xv[p]) + lo_bf(bv[p]), hi_bf(xv[p]) + hi_bf(bv[p]));
             p += 1;
         }
         st4(xp, xv);
     }
 }
+}
 
+gpu_kernel! {
 /// x[m, n] += bias[n]. Grid (M, ceil(N/256)), block 256.
-#[kernel]
 pub unsafe fn add_bias_bf16_scalar_kernel(x: *mut u16, bias: *const u16, m: i32, n: i32) {
     let row = bid_x();
     let col = bid_y() * ntid() + tid();
@@ -539,4 +537,5 @@ pub unsafe fn add_bias_bf16_scalar_kernel(x: *mut u16, bias: *const u16, m: i32,
         let p = x.add(row as usize * n as usize + col as usize);
         *p = to_bf(bf(*p) + bf(*bias.add(col as usize)));
     }
+}
 }

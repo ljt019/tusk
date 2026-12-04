@@ -163,8 +163,8 @@ pub fn run_verify(
         failed.push(msg);
     };
     println!(
-        "Engine: sm_{} | quant={} | attention={} | cpu_embed={} | vision={} | resident={:.3} GiB",
-        engine.info.sm_code,
+        "Engine: {} | quant={} | attention={} | cpu_embed={} | vision={} | resident={:.3} GiB",
+        engine.info.gpu_arch,
         engine.info.quant_mode,
         engine.info.attention,
         engine.info.cpu_embed,
@@ -622,8 +622,8 @@ pub fn run_bench(
 ) -> Result<()> {
     println!("=== tusk bench ===");
     println!(
-        "GPU: sm_{} ({} SMs) | quant={} | fp8_outer_vec={} | cpu_embed={} | attn={} | resident={:.3} GiB",
-        engine.info.sm_code,
+        "GPU: {} ({} SMs) | quant={} | fp8_outer_vec={} | cpu_embed={} | attn={} | resident={:.3} GiB",
+        engine.info.gpu_arch,
         engine.gpu.sm_count,
         engine.info.quant_mode,
         engine.info.fp8_outer_vec,
@@ -756,25 +756,25 @@ fn rand_tag() -> u64 {
 #[cfg(test)]
 mod gpu_tests {
     #![allow(unused_mut)]
-    use crate::cuda::attention::{self, SuffixIn};
-    use crate::cuda::gdn::{self, ConvOut, RecurrenceFinalState, RecurrenceIn};
-    use crate::cuda::norm::{self, QuantOut};
-    use crate::cuda::rope::{self, QkvPrepShape};
-    use crate::cuda::{
-        CublasContext, CudaSlice, Pod, PrefixLens, PtrPacker, SeqLensBuf, Stream, TokToBranch,
+    use crate::gpu::attention::{self, SuffixIn};
+    use crate::gpu::gdn::{self, ConvOut, RecurrenceFinalState, RecurrenceIn};
+    use crate::gpu::norm::{self, QuantOut};
+    use crate::gpu::rope::{self, QkvPrepShape};
+    use crate::gpu::{
+        BlasContext, DeviceBuf, Pod, PrefixLens, PtrPacker, SeqLensBuf, Stream, TokToBranch,
         gemm_w8a8, init_device, mlp, new_stream, quant, read,
     };
     use crate::weights::QuantMode;
     use half::bf16;
 
     /// A device copy of `data`.
-    fn up<T: Pod>(stream: &Stream, data: &[T]) -> CudaSlice<T> {
-        crate::cuda::upload(stream, data).unwrap()
+    fn up<T: Pod>(stream: &Stream, data: &[T]) -> DeviceBuf<T> {
+        crate::gpu::upload(stream, data).unwrap()
     }
 
     /// `len` zeroed device elements.
-    fn zeros<T: Pod>(stream: &Stream, len: usize) -> CudaSlice<T> {
-        crate::cuda::alloc_zeros(stream, len).unwrap()
+    fn zeros<T: Pod>(stream: &Stream, len: usize) -> DeviceBuf<T> {
+        crate::gpu::alloc_zeros(stream, len).unwrap()
     }
 
     fn f32_to_bf16_vec(xs: &[f32]) -> Vec<bf16> {
@@ -802,7 +802,7 @@ mod gpu_tests {
     fn test_gpu_quant_and_cublaslt_unaligned_m() {
         let gpu = init_device(0).expect("CUDA device 0 required for GPU tests");
         let stream = new_stream().unwrap();
-        let cublas = CublasContext::new(0).unwrap();
+        let cublas = BlasContext::new(0).unwrap();
 
         let n = 256usize;
         let k = 512usize;
@@ -1828,7 +1828,7 @@ mod gpu_tests {
     /// branch the max |packed - solo|.
     fn bf16_packed_vs_solo(
         stream: &Stream,
-        cublas: &CublasContext,
+        cublas: &BlasContext,
         lens: &[usize],
         n: usize,
         k: usize,
@@ -1876,7 +1876,7 @@ mod gpu_tests {
     fn w8a8_packed_vs_solo(
         fp8: bool,
         stream: &Stream,
-        cublas: &CublasContext,
+        cublas: &BlasContext,
         lens: &[usize],
         n: usize,
         k: usize,
@@ -2035,7 +2035,7 @@ mod gpu_tests {
                 let src_bytes = zeros::<u8>(&stream, copy_bytes);
                 let mut dst_bytes = zeros::<u8>(&stream, copy_bytes);
                 let t_copy = time(&mut || {
-                    crate::cuda::copy(&stream, src_bytes.as_view(), dst_bytes.as_view_mut())
+                    crate::gpu::copy(&stream, src_bytes.as_view(), dst_bytes.as_view_mut())
                         .unwrap();
                 });
                 let gbs = bytes / t_kernel / 1e9;
@@ -2066,12 +2066,12 @@ mod gpu_tests {
     #[test]
     fn test_gpu_fp8_w8a8_matches_reference() {
         let gpu = init_device(0).unwrap();
-        if gpu.sm_code() < 89 {
-            println!("skipped: sm_{} has no FP8 tensor cores", gpu.sm_code());
+        if !gpu.supports_native_fp8() {
+            println!("skipped: {} has no native FP8 tensor cores", gpu.arch);
             return;
         }
         let stream = new_stream().unwrap();
-        let cublas = CublasContext::new(0).unwrap();
+        let cublas = BlasContext::new(0).unwrap();
         for &(m, n, k) in &[
             (109usize, 512usize, 4096usize),
             (37, 256, 12288),
@@ -2162,9 +2162,9 @@ mod gpu_tests {
         let gpu = init_device(0).unwrap();
         let stream = new_stream().unwrap();
         let n_cfg = gemm_w8a8::num_configs();
-        let cublas = CublasContext::new(0).unwrap();
-        cublas.set_force_cublaslt(true);
-        let modes: &[bool] = if gpu.sm_code() >= 89 {
+        let cublas = BlasContext::new(0).unwrap();
+        cublas.set_force_blas(true);
+        let modes: &[bool] = if gpu.supports_native_fp8() {
             &[false, true]
         } else {
             &[false]
@@ -2178,8 +2178,8 @@ mod gpu_tests {
         ];
         let ms = [16usize, 63, 128, 256, 629, 1024, 2105, 4096];
         println!(
-            "sm_{} | best config and time (us) per case; times for all configs",
-            gpu.sm_code()
+            "{} | best config and time (us) per case; times for all configs",
+            gpu.arch
         );
         for &fp8 in modes {
             for &(n, k) in &shapes {
@@ -2210,10 +2210,10 @@ mod gpu_tests {
                 // timed GEMM streams its weights from DRAM as in a real forward pass, where every
                 // layer has different weights. Timing one resident copy overstates small-M speed.
                 let n_copies = ((256usize << 20) / (n * k)).max(2);
-                let copies: Vec<CudaSlice<u8>> = (0..n_copies)
+                let copies: Vec<DeviceBuf<u8>> = (0..n_copies)
                     .map(|_| {
                         let mut c = zeros::<u8>(&stream, n * k);
-                        crate::cuda::copy(&stream, wq.as_view(), c.as_view_mut()).unwrap();
+                        crate::gpu::copy(&stream, wq.as_view(), c.as_view_mut()).unwrap();
                         c
                     })
                     .collect();
@@ -2253,7 +2253,7 @@ mod gpu_tests {
                     let mut reference: Option<Vec<bf16>> = None;
                     let mut times = Vec::new();
                     for cfg in 0..n_cfg {
-                        let run = |y: &mut CudaSlice<bf16>| {
+                        let run = |y: &mut DeviceBuf<bf16>| {
                             gemm_w8a8::gemm_w8a8_config(
                                 fp8,
                                 cfg,
@@ -2301,7 +2301,7 @@ mod gpu_tests {
                         .unwrap();
                     // cuBLASLt + rescale on the same operands (bit-identical to the fused output for INT8).
                     let mode = if fp8 { QuantMode::Fp8 } else { QuantMode::Int8 };
-                    let run_lt = |y: &mut CudaSlice<bf16>| {
+                    let run_lt = |y: &mut DeviceBuf<bf16>| {
                         cublas
                             .gemm_w8a8(
                                 mode,
@@ -2366,8 +2366,8 @@ mod gpu_tests {
     fn bench_gemm_shapes() {
         let gpu = init_device(0).unwrap();
         let stream = new_stream().unwrap();
-        let cublas = CublasContext::new(0).unwrap();
-        let fp8 = gpu.sm_code() >= 89;
+        let cublas = BlasContext::new(0).unwrap();
+        let fp8 = gpu.supports_native_fp8();
         let time = |f: &mut dyn FnMut() -> anyhow::Result<()>| {
             for _ in 0..3 {
                 f().unwrap();
@@ -2389,8 +2389,8 @@ mod gpu_tests {
             ("mlp.down", 4096, 12288),
         ];
         println!(
-            "sm_{} | TFLOPS (time in us) [path: fused config, or lt = cuBLASLt + rescale]",
-            gpu.sm_code()
+            "{} | TFLOPS (time in us) [path: fused config, or lt = blas + rescale]",
+            gpu.arch
         );
         println!(
             "{:>12} {:>6} {:>26} {:>26} {:>18}",
@@ -2486,7 +2486,7 @@ mod gpu_tests {
                     cublas.gemm_bf16(x.as_view(), w.as_view(), y.as_view_mut(), m, n, k, &stream)
                 });
                 let path = |fp8: bool| match gemm_w8a8::choose(
-                    gpu.sm_code(),
+                    gpu.arch_code(),
                     fp8,
                     m as i32,
                     n as i32,
@@ -2535,7 +2535,7 @@ mod gpu_tests {
     fn test_gpu_int8_w8a8_exact() {
         let _ = init_device(0).unwrap();
         let stream = new_stream().unwrap();
-        let cublas = CublasContext::new(0).unwrap();
+        let cublas = BlasContext::new(0).unwrap();
         for &(m, n, k) in &[
             (109usize, 512usize, 4096usize),
             (37, 256, 12288),
@@ -2681,7 +2681,7 @@ mod gpu_tests {
     fn test_gpu_packed3_vs_solo1_isolation() {
         let gpu = init_device(0).unwrap();
         let stream = new_stream().unwrap();
-        let cublas = CublasContext::new(0).unwrap();
+        let cublas = BlasContext::new(0).unwrap();
 
         let lens = [63usize, 88usize, 77usize];
         let total_t: usize = lens.iter().sum(); // 228
@@ -2700,7 +2700,7 @@ mod gpu_tests {
             );
             assert_eq!(*d, 0.0, "INT8 GEMM must be bit-exact across M!");
         }
-        if gpu.sm_code() >= 89 {
+        if gpu.supports_native_fp8() {
             for (bi, d) in w8a8_packed_vs_solo(true, &stream, &cublas, &lens, 12288, 4096)
                 .iter()
                 .enumerate()
@@ -2730,8 +2730,8 @@ mod gpu_tests {
             }
         } else {
             println!(
-                "FP8 GEMM sweep skipped: sm_{} has no FP8 tensor cores",
-                gpu.sm_code()
+                "FP8 GEMM sweep skipped: {} has no native FP8 tensor cores",
+                gpu.arch
             );
         }
 

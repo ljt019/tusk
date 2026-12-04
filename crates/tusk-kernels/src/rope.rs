@@ -3,8 +3,6 @@
 //! host fills once (it was `__constant__` memory in the C++ version).
 
 use crate::common::*;
-use core::ptr::addr_of_mut;
-use cuda_device::{SharedArray, kernel};
 
 /// Zero-centered RMSNorm of one head vector followed by partial interleaved M-RoPE; thread `d`
 /// returns element `d` of the result. Every thread of the block must call it (it has barriers).
@@ -62,9 +60,9 @@ unsafe fn norm_and_mrope_head(
     }
 }
 
+gpu_kernel! {
 /// Grid (T, q_heads + kv_heads), blockDim.x = head_dim (<= 256).
 /// `qkv_raw` rows are [q_heads * (q, gate) | kv_heads * k | kv_heads * v].
-#[kernel]
 pub unsafe fn attn_qkv_prep_kernel(
     qkv_raw: *const u16,
     q_norm_w: *const u16,
@@ -87,11 +85,6 @@ pub unsafe fn attn_qkv_prep_kernel(
     eps: f32,
     kv_head_major: i32,
 ) {
-    static mut SMEM: SharedArray<f32, 32> = SharedArray::UNINIT;
-    static mut S_HEAD: SharedArray<f32, 256> = SharedArray::UNINIT;
-    static mut S_COS: SharedArray<f32, 64> = SharedArray::UNINIT;
-    static mut S_SIN: SharedArray<f32, 64> = SharedArray::UNINIT;
-
     let t = bid_x();
     let h = bid_y();
     let d = tid();
@@ -99,10 +92,12 @@ pub unsafe fn attn_qkv_prep_kernel(
         return;
     }
     unsafe {
-        let smem = addr_of_mut!(SMEM) as *mut f32;
-        let s_head = addr_of_mut!(S_HEAD) as *mut f32;
-        let s_cos = addr_of_mut!(S_COS) as *mut f32;
-        let s_sin = addr_of_mut!(S_SIN) as *mut f32;
+        shared_mem!(attn_qkv_prep_kernel;
+            smem: [f32; 32],
+            s_head: [f32; 256],
+            s_cos: [f32; 64],
+            s_sin: [f32; 64],
+        );
 
         let q_stride = num_q_heads * 2 * head_dim;
         let kv_stride = num_kv_heads * head_dim;
@@ -146,11 +141,12 @@ pub unsafe fn attn_qkv_prep_kernel(
         }
     }
 }
+}
 
+gpu_kernel! {
 /// Ragged multi-prefix QKV preparation: writes contiguous `q_out`/`gate_out` `[total_t, q_heads, D]`
 /// and scatters head-major K/V `[kv_heads, P_b, D]` into per-prefix buffers `k_ptrs[b]`/`v_ptrs[b]`.
 /// Grid (total_t, q_heads + kv_heads), blockDim.x = head_dim (<= 256).
-#[kernel]
 pub unsafe fn attn_qkv_prep_ragged_kernel(
     qkv_raw: *const u16,
     q_norm_w: *const u16,
@@ -174,11 +170,6 @@ pub unsafe fn attn_qkv_prep_ragged_kernel(
     sec2: i32,
     eps: f32,
 ) {
-    static mut SMEM: SharedArray<f32, 32> = SharedArray::UNINIT;
-    static mut S_HEAD: SharedArray<f32, 256> = SharedArray::UNINIT;
-    static mut S_COS: SharedArray<f32, 64> = SharedArray::UNINIT;
-    static mut S_SIN: SharedArray<f32, 64> = SharedArray::UNINIT;
-
     let t_glob = bid_x();
     let h = bid_y();
     let d = tid();
@@ -186,10 +177,12 @@ pub unsafe fn attn_qkv_prep_ragged_kernel(
         return;
     }
     unsafe {
-        let smem = addr_of_mut!(SMEM) as *mut f32;
-        let s_head = addr_of_mut!(S_HEAD) as *mut f32;
-        let s_cos = addr_of_mut!(S_COS) as *mut f32;
-        let s_sin = addr_of_mut!(S_SIN) as *mut f32;
+        shared_mem!(attn_qkv_prep_ragged_kernel;
+            smem: [f32; 32],
+            s_head: [f32; 256],
+            s_cos: [f32; 64],
+            s_sin: [f32; 64],
+        );
 
         let q_stride = num_q_heads * 2 * head_dim;
         let kv_stride = num_kv_heads * head_dim;
@@ -234,9 +227,10 @@ pub unsafe fn attn_qkv_prep_ragged_kernel(
         }
     }
 }
+}
 
+gpu_kernel! {
 /// hidden[p, d] += sum_k weights[p, k] * pos_embed[indices[p, k], d]. Grid N, block 256.
-#[kernel]
 pub unsafe fn vision_pos_embed_add_kernel(
     hidden: *mut u16,
     pos_embed: *const u16,
@@ -273,9 +267,10 @@ pub unsafe fn vision_pos_embed_add_kernel(
         }
     }
 }
+}
 
+gpu_kernel! {
 /// Vision QKV split + 2D axial RoPE. Grid (N, num_heads), block = head_dim rounded up to a warp.
-#[kernel]
 pub unsafe fn vision_qkv_rope_kernel(
     qkv: *const u16,
     pos_hw: *const i32,
@@ -287,11 +282,6 @@ pub unsafe fn vision_qkv_rope_kernel(
     num_heads: i32,
     head_dim: i32,
 ) {
-    static mut S_Q: SharedArray<f32, 128> = SharedArray::UNINIT;
-    static mut S_K: SharedArray<f32, 128> = SharedArray::UNINIT;
-    static mut S_COS: SharedArray<f32, 64> = SharedArray::UNINIT;
-    static mut S_SIN: SharedArray<f32, 64> = SharedArray::UNINIT;
-
     let p = bid_x();
     let h = bid_y();
     let d = tid();
@@ -299,10 +289,12 @@ pub unsafe fn vision_qkv_rope_kernel(
         return;
     }
     unsafe {
-        let s_q = addr_of_mut!(S_Q) as *mut f32;
-        let s_k = addr_of_mut!(S_K) as *mut f32;
-        let s_cos = addr_of_mut!(S_COS) as *mut f32;
-        let s_sin = addr_of_mut!(S_SIN) as *mut f32;
+        shared_mem!(vision_qkv_rope_kernel;
+            s_q: [f32; 128],
+            s_k: [f32; 128],
+            s_cos: [f32; 64],
+            s_sin: [f32; 64],
+        );
 
         let dim = num_heads * head_dim;
         let base = qkv.add(p as usize * 3 * dim as usize);
@@ -353,4 +345,5 @@ pub unsafe fn vision_qkv_rope_kernel(
             *v_out.add(out_idx) = vv;
         }
     }
+}
 }

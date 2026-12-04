@@ -1,6 +1,6 @@
 use crate::config::VisionConfig;
-use crate::cuda::mlp::Gelu;
-use crate::cuda::{self, CublasContext, CudaSlice, CudaViewMut, RowIndices, SeqLens, Stream, bf16};
+use crate::gpu::mlp::Gelu;
+use crate::gpu::{self, BlasContext, DeviceBuf, DeviceViewMut, RowIndices, SeqLens, Stream, bf16};
 use crate::media::VisionBatchMeta;
 use crate::weights::VisionWeights;
 use anyhow::{Context, Result, bail};
@@ -15,11 +15,11 @@ const fn align128(n: usize) -> usize {
 pub struct VisionScratch {
     pub max_patches: usize,
     pub max_segs: usize,
-    pub d_cu: CudaSlice<i32>,
-    pub d_pos_hw: CudaSlice<i32>,
-    pub d_interp_idx: CudaSlice<i32>,
-    pub d_interp_w: CudaSlice<f32>,
-    pub d_scatter_pos: CudaSlice<i32>,
+    pub d_cu: DeviceBuf<i32>,
+    pub d_pos_hw: DeviceBuf<i32>,
+    pub d_interp_idx: DeviceBuf<i32>,
+    pub d_interp_w: DeviceBuf<f32>,
+    pub d_scatter_pos: DeviceBuf<i32>,
 }
 
 impl VisionScratch {
@@ -32,11 +32,11 @@ impl VisionScratch {
         Ok(Self {
             max_patches,
             max_segs,
-            d_cu: cuda::alloc::<i32>(stream, max_segs + 1)?,
-            d_pos_hw: cuda::alloc::<i32>(stream, max_patches * 2)?,
-            d_interp_idx: cuda::alloc::<i32>(stream, max_patches * 4)?,
-            d_interp_w: cuda::alloc::<f32>(stream, max_patches * 4)?,
-            d_scatter_pos: cuda::alloc::<i32>(stream, max_llm_tokens)?,
+            d_cu: gpu::alloc::<i32>(stream, max_segs + 1)?,
+            d_pos_hw: gpu::alloc::<i32>(stream, max_patches * 2)?,
+            d_interp_idx: gpu::alloc::<i32>(stream, max_patches * 4)?,
+            d_interp_w: gpu::alloc::<f32>(stream, max_patches * 4)?,
+            d_scatter_pos: gpu::alloc::<i32>(stream, max_llm_tokens)?,
         })
     }
 
@@ -91,10 +91,10 @@ pub fn encode_vision_batch(
     vcfg: &VisionConfig,
     vw: &VisionWeights,
     meta: &VisionBatchMeta,
-    work_arena: &mut CudaSlice<bf16>,
+    work_arena: &mut DeviceBuf<bf16>,
     vsc: &mut VisionScratch,
-    mut merged_out: CudaViewMut<'_, bf16>,
-    cublas: &CublasContext,
+    mut merged_out: DeviceViewMut<'_, bf16>,
+    cublas: &BlasContext,
     stream: &Stream,
 ) -> Result<()> {
     let total_n = meta.total_patches;
@@ -171,10 +171,10 @@ fn encode_vision_chunk(
     vw: &VisionWeights,
     meta: &VisionBatchMeta,
     segs: std::ops::Range<usize>,
-    work_arena: &mut CudaSlice<bf16>,
+    work_arena: &mut DeviceBuf<bf16>,
     vsc: &mut VisionScratch,
-    mut merged_out: CudaViewMut<'_, bf16>,
-    cublas: &CublasContext,
+    mut merged_out: DeviceViewMut<'_, bf16>,
+    cublas: &BlasContext,
     stream: &Stream,
 ) -> Result<()> {
     let p_start = meta.cu_seqlens[segs.start] as usize;
@@ -210,7 +210,7 @@ fn encode_vision_chunk(
         .map(|&v| v - p_start as i32)
         .collect();
     let d_cu = SeqLens::write_into(stream, &mut vsc.d_cu, &cu_local)?;
-    cuda::write(
+    gpu::write(
         stream,
         &meta.vision_pos_ids[p_start * 2..p_end * 2],
         vsc.d_pos_hw.as_view_mut(),
@@ -221,7 +221,7 @@ fn encode_vision_chunk(
         &meta.interp_indices[p_start * 4..p_end * 4],
         vw.pos_embed.len() / h,
     )?;
-    cuda::write(
+    gpu::write(
         stream,
         &meta.interp_weights[p_start * 4..p_end * 4],
         vsc.d_interp_w.as_view_mut(),
@@ -232,7 +232,7 @@ fn encode_vision_chunk(
         .iter()
         .map(|&v| bf16::from_f32(v))
         .collect();
-    cuda::write(
+    gpu::write(
         stream,
         &pix_bf16,
         work_arena.slice_mut(o1..o1 + n * patch_dim),
@@ -255,7 +255,7 @@ fn encode_vision_chunk(
                 format!("cuBLAS BF16 GEMM in vision.patch_embed (M={n}, N={h}, K={patch_dim})")
             })?;
     }
-    cuda::norm::add_bias(
+    gpu::norm::add_bias(
         work_arena.slice_mut(..n * h),
         vw.patch_embed_b.as_view(),
         n,
@@ -265,7 +265,7 @@ fn encode_vision_chunk(
     .context("vision.patch_embed.bias")?;
 
     // 2. Bilinear-interpolated learned position embedding
-    cuda::rope::vision_pos_embed_add(
+    gpu::rope::vision_pos_embed_add(
         work_arena.slice_mut(..n * h),
         vw.pos_embed.as_view(),
         &d_interp_idx,
@@ -283,7 +283,7 @@ fn encode_vision_chunk(
         // norm1: hidden [0] -> q_buf [o2]
         {
             let (hidden, mut tail) = work_arena.split_at_mut(o2);
-            cuda::norm::layernorm(
+            gpu::norm::layernorm(
                 hidden.as_view().slice(..n * h),
                 blk.norm1_w.as_view(),
                 blk.norm1_b.as_view(),
@@ -316,7 +316,7 @@ fn encode_vision_chunk(
                     )
                 })?;
         }
-        cuda::norm::add_bias(
+        gpu::norm::add_bias(
             work_arena.slice_mut(o1..o1 + n * 3 * h),
             blk.qkv_b.as_view(),
             n,
@@ -330,7 +330,7 @@ fn encode_vision_chunk(
             let (qkv, mut rest) = tail.split_at_mut(o2 - o1);
             let (mut q, mut rest) = rest.split_at_mut(o3 - o2);
             let (mut k, mut v) = rest.split_at_mut(o4 - o3);
-            cuda::rope::vision_qkv_rope(
+            gpu::rope::vision_qkv_rope(
                 qkv.as_view().slice(..n * 3 * h),
                 vsc.d_pos_hw.slice(..n * 2),
                 q.slice_mut(..n * h),
@@ -349,7 +349,7 @@ fn encode_vision_chunk(
             let (_, mut tail) = work_arena.split_at_mut(o1);
             let (mut attn_out, rest) = tail.split_at_mut(o2 - o1);
             let r = rest.into_view();
-            cuda::attention::vision_attn_varlen(
+            gpu::attention::vision_attn_varlen(
                 r.slice(..n * h),
                 r.slice(o3 - o2..o3 - o2 + n * h),
                 r.slice(o4 - o2..o4 - o2 + n * h),
@@ -379,7 +379,7 @@ fn encode_vision_chunk(
                     format!("cuBLAS BF16 GEMM in vision.attn.proj (M={n}, N={h}, K={h})")
                 })?;
         }
-        cuda::norm::add_bias(
+        gpu::norm::add_bias(
             work_arena.slice_mut(o2..o2 + n * h),
             blk.proj_b.as_view(),
             n,
@@ -389,7 +389,7 @@ fn encode_vision_chunk(
         .context("vision.attn.proj.bias")?;
         {
             let (mut hidden, tail) = work_arena.split_at_mut(o2);
-            cuda::norm::add_inplace(
+            gpu::norm::add_inplace(
                 hidden.slice_mut(..n * h),
                 tail.as_view().slice(..n * h),
                 n * h,
@@ -401,7 +401,7 @@ fn encode_vision_chunk(
         // norm2: hidden [0] -> norm_buf [o1]
         {
             let (hidden, mut norm_buf) = work_arena.split_at_mut(o1);
-            cuda::norm::layernorm(
+            gpu::norm::layernorm(
                 hidden.as_view().slice(..n * h),
                 blk.norm2_w.as_view(),
                 blk.norm2_b.as_view(),
@@ -431,7 +431,7 @@ fn encode_vision_chunk(
                     format!("cuBLAS BF16 GEMM in vision.mlp.fc1 (M={n}, N={inter}, K={h})")
                 })?;
         }
-        cuda::mlp::gelu_bias(
+        gpu::mlp::gelu_bias(
             Gelu::Tanh,
             work_arena.slice_mut(o_mlp..o_mlp + n * inter),
             blk.fc1_b.as_view(),
@@ -458,7 +458,7 @@ fn encode_vision_chunk(
                     format!("cuBLAS BF16 GEMM in vision.mlp.fc2 (M={n}, N={h}, K={inter})")
                 })?;
         }
-        cuda::norm::add_bias(
+        gpu::norm::add_bias(
             work_arena.slice_mut(o1..o1 + n * h),
             blk.fc2_b.as_view(),
             n,
@@ -468,7 +468,7 @@ fn encode_vision_chunk(
         .context("vision.mlp.fc2.bias")?;
         {
             let (mut hidden, tail) = work_arena.split_at_mut(o1);
-            cuda::norm::add_inplace(
+            gpu::norm::add_inplace(
                 hidden.slice_mut(..n * h),
                 tail.as_view().slice(..n * h),
                 n * h,
@@ -483,7 +483,7 @@ fn encode_vision_chunk(
     //    -> fc1 [o_mlp] + bias + exact GELU -> fc2 -> merged_out (in scratch.normed) + bias
     {
         let (hidden, mut norm_buf) = work_arena.split_at_mut(o1);
-        cuda::norm::layernorm(
+        gpu::norm::layernorm(
             hidden.as_view().slice(..n * h),
             vw.merger_norm_w.as_view(),
             vw.merger_norm_b.as_view(),
@@ -512,7 +512,7 @@ fn encode_vision_chunk(
                 format!("cuBLAS BF16 GEMM in vision.merger.fc1 (M={num_merged}, N={merger_in}, K={merger_in})")
             })?;
     }
-    cuda::mlp::gelu_bias(
+    gpu::mlp::gelu_bias(
         Gelu::Exact,
         work_arena.slice_mut(o_mlp..o_mlp + num_merged * merger_in),
         vw.merger_fc1_b.as_view(),
@@ -536,7 +536,7 @@ fn encode_vision_chunk(
                 "cuBLAS BF16 GEMM in vision.merger.fc2 (M={num_merged}, N={out_h}, K={merger_in})"
             )
         })?;
-    cuda::norm::add_bias(
+    gpu::norm::add_bias(
         merged_out.slice_mut(..num_merged * out_h),
         vw.merger_fc2_b.as_view(),
         num_merged,

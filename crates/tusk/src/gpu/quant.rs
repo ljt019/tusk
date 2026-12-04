@@ -1,7 +1,7 @@
 //! Host launchers for crates/tusk-kernels/src/quant.rs.
 
 use super::launch::{Dim3, kernels};
-use super::{CudaView, CudaViewMut, DevPtr, Stream, bf16, check_len, dev_ptr};
+use super::{DevPtr, DeviceView, DeviceViewMut, Stream, bf16, check_len, dev_ptr};
 use anyhow::{Result, bail};
 
 /// Maximum Hadamard block size along K (largest power-of-two factor of K up to this limit).
@@ -23,9 +23,9 @@ pub(crate) const fn hadamard_block_size(k: usize) -> usize {
 
 /// FP8 (e4m3) per-row quantization of weight rows `w[n, k]`: `q` bytes and fp32 `scales[n]`.
 pub fn quantize_rows_fp8(
-    w: CudaView<bf16>,
-    q: CudaViewMut<u8>,
-    scales: CudaViewMut<f32>,
+    w: DeviceView<bf16>,
+    q: DeviceViewMut<u8>,
+    scales: DeviceViewMut<f32>,
     n: usize,
     k: usize,
     stream: &Stream,
@@ -52,9 +52,9 @@ pub fn quantize_rows_fp8(
 /// FP8 per-token quantization of activations `x[m, k]`; rows `[m, m_pad)` of `q`/`scales` are
 /// zeroed.
 pub fn quantize_tokens_fp8(
-    x: CudaView<bf16>,
-    q: CudaViewMut<u8>,
-    scales: CudaViewMut<f32>,
+    x: DeviceView<bf16>,
+    q: DeviceViewMut<u8>,
+    scales: DeviceViewMut<f32>,
     m: usize,
     m_pad: usize,
     k: usize,
@@ -85,9 +85,9 @@ pub fn quantize_tokens_fp8(
 /// block dividing K, capped at 4096); used for both weight rows and activation rows so `x·wᵀ`
 /// is preserved. Rows `[m, m_pad)` are zeroed.
 pub fn hadamard_quantize_rows_int8(
-    x: CudaView<bf16>,
-    q: CudaViewMut<u8>,
-    scales: CudaViewMut<f32>,
+    x: DeviceView<bf16>,
+    q: DeviceViewMut<u8>,
+    scales: DeviceViewMut<f32>,
     m: usize,
     m_pad: usize,
     k: usize,
@@ -145,9 +145,9 @@ pub fn hadamard_quantize_rows_int8(
 /// Generic shared-memory Hadamard rotation + INT8 quantization (also used by tests to verify
 /// bit-equality of the register-resident fast paths).
 pub(crate) fn hadamard_quantize_rows_int8_generic(
-    x: CudaView<bf16>,
-    q: CudaViewMut<u8>,
-    scales: CudaViewMut<f32>,
+    x: DeviceView<bf16>,
+    q: DeviceViewMut<u8>,
+    scales: DeviceViewMut<f32>,
     m: usize,
     m_pad: usize,
     k: usize,
@@ -202,10 +202,10 @@ fn dequant_to_bf16(
 
 /// `out[m, n] = bf16(acc[m, n] * sx[m] * sw[n])`: the INT8 cuBLASLt GEMM's rescale pass.
 pub(crate) fn dequant_i32_to_bf16(
-    acc: CudaView<i32>,
-    sx: CudaView<f32>,
-    sw: CudaView<f32>,
-    out: CudaViewMut<bf16>,
+    acc: DeviceView<i32>,
+    sx: DeviceView<f32>,
+    sw: DeviceView<f32>,
+    out: DeviceViewMut<bf16>,
     m: usize,
     n: usize,
     stream: &Stream,
@@ -223,10 +223,10 @@ pub(crate) fn dequant_i32_to_bf16(
 
 /// As [`dequant_i32_to_bf16`] for an f32 accumulator (cuBLASLt FP8 scalar fallback).
 pub(crate) fn dequant_f32_to_bf16(
-    acc: CudaView<f32>,
-    sx: CudaView<f32>,
-    sw: CudaView<f32>,
-    out: CudaViewMut<bf16>,
+    acc: DeviceView<f32>,
+    sx: DeviceView<f32>,
+    sw: DeviceView<f32>,
+    out: DeviceViewMut<bf16>,
     m: usize,
     n: usize,
     stream: &Stream,

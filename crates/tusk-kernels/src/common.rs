@@ -1,8 +1,12 @@
-//! Shared device helpers (the Rust counterpart of the old common.cuh).
+//! Shared device helpers (target-agnostic across CUDA PTX and ROCm AMDGCN).
 
 #![allow(dead_code)]
 
-use cuda_device::{device, ptx_asm, thread, warp};
+#[allow(unused_imports)]
+pub use crate::arch::{
+    bid_x, bid_y, bid_z, erff, expf, f2i_rn, ln_1pf, nbid_x, nbid_y, ntid, pack_bf2, rsqrtf,
+    shuffle_xor_f32, sincosf_approx, sqrtf, sync, tanhf, tid, to_bf, to_e4m3x2,
+};
 
 pub const QUANT_BF16: i32 = 0;
 pub const QUANT_FP8: i32 = 1;
@@ -15,43 +19,6 @@ pub const HADAMARD_BLOCK: i32 = 4096;
 pub const HADAMARD_MAX_K: i32 = 12288;
 
 // ---------------------------------------------------------------------------------------------
-// Thread indices as i32 (the C++ kernels did all index math in int).
-// ---------------------------------------------------------------------------------------------
-
-#[inline(always)]
-pub fn tid() -> i32 {
-    thread::threadIdx_x() as i32
-}
-#[inline(always)]
-pub fn ntid() -> i32 {
-    thread::blockDim_x() as i32
-}
-#[inline(always)]
-pub fn bid_x() -> i32 {
-    thread::blockIdx_x() as i32
-}
-#[inline(always)]
-pub fn bid_y() -> i32 {
-    thread::blockIdx_y() as i32
-}
-#[inline(always)]
-pub fn bid_z() -> i32 {
-    thread::blockIdx_z() as i32
-}
-#[inline(always)]
-pub fn nbid_x() -> i32 {
-    thread::gridDim_x() as i32
-}
-#[inline(always)]
-pub fn nbid_y() -> i32 {
-    thread::gridDim_y() as i32
-}
-#[inline(always)]
-pub fn sync() {
-    thread::sync_threads();
-}
-
-// ---------------------------------------------------------------------------------------------
 // bf16 / fp8 / int8 conversions
 // ---------------------------------------------------------------------------------------------
 
@@ -61,36 +28,10 @@ pub fn bf(x: u16) -> f32 {
     f32::from_bits((x as u32) << 16)
 }
 
-/// f32 -> bf16 bits, round to nearest even (`__float2bfloat16`: `cvt.rn.bf16.f32`).
-#[inline(always)]
-pub fn to_bf(x: f32) -> u16 {
-    let r: u16;
-    unsafe {
-        ptx_asm!("cvt.rn.bf16.f32 %0, %1;", out("=h") r, in("f") x, options(register_only));
-    }
-    r
-}
-
 /// Round-trip through bf16: `bf16_to_f32(f32_to_bf16(x))`.
 #[inline(always)]
 pub fn round_bf(x: f32) -> f32 {
     bf(to_bf(x))
-}
-
-/// Two f32 -> packed bf16x2 (`__floats2bfloat162_rn(lo, hi)`), `lo` in the low half.
-#[inline(always)]
-pub fn pack_bf2(lo: f32, hi: f32) -> u32 {
-    let r: u32;
-    unsafe {
-        ptx_asm!(
-            "cvt.rn.bf16x2.f32 %0, %1, %2;",
-            out("=r") r,
-            in("f") hi,
-            in("f") lo,
-            options(register_only)
-        );
-    }
-    r
 }
 
 /// Low / high bf16 of a packed pair, as f32 (`__bfloat1622float2`).
@@ -101,30 +42,6 @@ pub fn lo_bf(p: u32) -> f32 {
 #[inline(always)]
 pub fn hi_bf(p: u32) -> f32 {
     f32::from_bits(p & 0xffff_0000)
-}
-
-/// `__float2int_rn`.
-#[inline(always)]
-pub fn f2i_rn(x: f32) -> i32 {
-    let r: i32;
-    unsafe {
-        ptx_asm!("cvt.rni.s32.f32 %0, %1;", out("=r") r, in("f") x, options(register_only));
-    }
-    r
-}
-
-/// Two f32 -> two e4m3 bytes (`__nv_fp8_e4m3(float)` each: round to nearest even, saturate to
-/// finite), `lo` in the low byte. sm_89+ only.
-#[cfg(feature = "fp8")]
-#[inline(always)]
-pub fn to_e4m3x2(lo: f32, hi: f32) -> u16 {
-    cuda_device::convert::cvt_rn_satfinite_e4m3x2_f32(lo, hi)
-}
-#[cfg(not(feature = "fp8"))]
-#[inline(always)]
-pub fn to_e4m3x2(_lo: f32, _hi: f32) -> u16 {
-    unsafe { ptx_asm!("trap;") };
-    0
 }
 
 /// Packs 8 values into 8 FP8 e4m3 or INT8 bytes (as two little-endian words) after clamping
@@ -164,10 +81,10 @@ pub fn clamp(x: f32, m: f32) -> f32 {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Math matching CUDA's
+// Math
 // ---------------------------------------------------------------------------------------------
 
-/// `fmaxf` / `fminf` (PTX `max.f32` / `min.f32`: NaN-ignoring, like C).
+/// `fmaxf` / `fminf` (NaN-ignoring, like C).
 #[inline(always)]
 pub fn fmaxf(a: f32, b: f32) -> f32 {
     a.max(b)
@@ -175,27 +92,6 @@ pub fn fmaxf(a: f32, b: f32) -> f32 {
 #[inline(always)]
 pub fn fminf(a: f32, b: f32) -> f32 {
     a.min(b)
-}
-
-/// `rsqrtf` (`rsqrt.approx.f32`).
-#[inline(always)]
-pub fn rsqrtf(x: f32) -> f32 {
-    cuda_device::float::rsqrt_approx_f32(x)
-}
-
-/// `__sincosf` (`sin.approx.f32` / `cos.approx.f32`).
-#[inline(always)]
-pub fn sincosf_approx(x: f32) -> (f32, f32) {
-    (
-        cuda_device::float::sin_approx_f32(x),
-        cuda_device::float::cos_approx_f32(x),
-    )
-}
-
-/// `expf` (libdevice `__nv_expf`, full precision).
-#[inline(always)]
-pub fn expf(x: f32) -> f32 {
-    x.exp()
 }
 
 #[inline(always)]
@@ -209,36 +105,35 @@ pub fn sigmoid(x: f32) -> f32 {
 /// PyTorch `F.softplus(beta=1, threshold=20)`.
 #[inline(always)]
 pub fn softplus(x: f32) -> f32 {
-    if x > 20.0 { x } else { expf(x).ln_1p() }
+    if x > 20.0 { x } else { ln_1pf(expf(x)) }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Reductions
+// Reductions (wave32 on both NVIDIA and AMD RDNA 3.5)
 // ---------------------------------------------------------------------------------------------
 
 #[inline(always)]
 pub fn warp_sum(mut v: f32) -> f32 {
-    let mut off = 16u32;
-    while off > 0 {
-        v += warp::shuffle_xor_f32(v, off);
-        off >>= 1;
-    }
+    v += shuffle_xor_f32(v, 16);
+    v += shuffle_xor_f32(v, 8);
+    v += shuffle_xor_f32(v, 4);
+    v += shuffle_xor_f32(v, 2);
+    v += shuffle_xor_f32(v, 1);
     v
 }
 
 #[inline(always)]
 pub fn warp_max(mut v: f32) -> f32 {
-    let mut off = 16u32;
-    while off > 0 {
-        v = fmaxf(v, warp::shuffle_xor_f32(v, off));
-        off >>= 1;
-    }
+    v = fmaxf(v, shuffle_xor_f32(v, 16));
+    v = fmaxf(v, shuffle_xor_f32(v, 8));
+    v = fmaxf(v, shuffle_xor_f32(v, 4));
+    v = fmaxf(v, shuffle_xor_f32(v, 2));
+    v = fmaxf(v, shuffle_xor_f32(v, 1));
     v
 }
 
 /// Race-free two-barrier block reduction (blockDim.x a multiple of 32, at most 1024). Each warp
 /// reads `smem[lane]` before the second barrier, so `smem` is free again on return.
-#[device]
 #[inline(always)]
 pub unsafe fn block_sum(v: f32, smem: *mut f32) -> f32 {
     let lane = tid() & 31;
@@ -258,7 +153,6 @@ pub unsafe fn block_sum(v: f32, smem: *mut f32) -> f32 {
     warp_sum(out)
 }
 
-#[device]
 #[inline(always)]
 pub unsafe fn block_max(v: f32, smem: *mut f32) -> f32 {
     let lane = tid() & 31;
@@ -279,7 +173,7 @@ pub unsafe fn block_max(v: f32, smem: *mut f32) -> f32 {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Vector memory access (uint4 / uint2 in the C++)
+// Vector memory access (uint4 / uint2)
 // ---------------------------------------------------------------------------------------------
 
 #[repr(C, align(16))]

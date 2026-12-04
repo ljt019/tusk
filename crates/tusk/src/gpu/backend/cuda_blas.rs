@@ -5,7 +5,7 @@
 //! layouts live in small RAII wrappers; device operands arrive as typed views, and raw addresses
 //! appear only where they are handed to a cuBLAS call.
 
-use super::{CudaSlice, CudaView, CudaViewMut, Stream, bf16, check_len, dev_addr};
+use crate::gpu::{self, DeviceBuf, DeviceView, DeviceViewMut, Stream, bf16, check_len, dev_addr};
 use crate::weights::QuantMode;
 use anyhow::{Context, Result, anyhow, bail};
 use cudarc::cublas::{result as blas_r, sys as blas};
@@ -238,14 +238,14 @@ struct SharedAlgo {
 }
 
 /// Grows an optional scratch buffer to at least `len` elements (contents not preserved).
-fn scratch<'a, T: super::Pod>(
-    buf: &'a mut Option<CudaSlice<T>>,
+fn scratch<'a, T: gpu::Pod>(
+    buf: &'a mut Option<DeviceBuf<T>>,
     len: usize,
     stream: &Stream,
-) -> Result<&'a mut CudaSlice<T>> {
+) -> Result<&'a mut DeviceBuf<T>> {
     if buf.as_ref().is_none_or(|b| b.len() < len) {
         *buf = None;
-        *buf = Some(super::alloc(stream, len)?);
+        *buf = Some(gpu::alloc(stream, len)?);
     }
     Ok(buf.as_mut().unwrap())
 }
@@ -255,32 +255,32 @@ fn scratch<'a, T: super::Pod>(
 struct Inner {
     plans: HashMap<(Kind, usize, usize, usize), Plan>,
     shared: HashMap<(Kind, usize, usize), SharedAlgo>,
-    acc_i32: Option<CudaSlice<i32>>,
-    acc_f32: Option<CudaSlice<f32>>,
-    pad_x: Option<CudaSlice<u8>>,
-    pad_sx: Option<CudaSlice<f32>>,
-    pad_y: Option<CudaSlice<bf16>>,
+    acc_i32: Option<DeviceBuf<i32>>,
+    acc_f32: Option<DeviceBuf<f32>>,
+    pad_x: Option<DeviceBuf<u8>>,
+    pad_sx: Option<DeviceBuf<f32>>,
+    pad_y: Option<DeviceBuf<bf16>>,
     blas_stream: Option<cudarc::driver::sys::CUstream>,
 }
 
 /// cuBLAS / cuBLASLt state (handles, plan cache, shared algorithms, scratch) for one device.
-pub struct CublasContext {
+pub struct BlasContext {
     lt: LtHandle,
     blas: BlasHandle,
     pref: Pref,
     sm: i32,
-    workspace: CudaSlice<u8>,
+    workspace: DeviceBuf<u8>,
     /// A device-resident 1.0f, the unit scale of the FP8 scalar path.
-    one: CudaSlice<f32>,
+    one: DeviceBuf<f32>,
     inner: RefCell<Inner>,
     /// Benchmarks: route W8A8 GEMMs through cuBLASLt + rescale instead of the fused kernel.
-    force_cublaslt: Cell<bool>,
+    force_blas: Cell<bool>,
     pub fp8_outer_vec_supported: bool,
 }
 
 // SAFETY: the handles are used from one thread at a time; the context moves into the GPU worker
 // thread. It is deliberately not Sync (`RefCell`/`Cell` inside).
-unsafe impl Send for CublasContext {}
+unsafe impl Send for BlasContext {}
 
 fn debug_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -316,9 +316,9 @@ fn cu_stream_lt(stream: &Stream) -> lt::cudaStream_t {
     stream.cu_stream() as lt::cudaStream_t
 }
 
-impl CublasContext {
+impl BlasContext {
     pub fn new(device_id: i32) -> Result<Self> {
-        let cx = super::context()?;
+        let cx = super::cuda::raw_context()?;
         if cx.ordinal() != device_id as usize {
             bail!(
                 "cuBLAS context requested on device {device_id}, CUDA is on {}",
@@ -328,11 +328,11 @@ impl CublasContext {
         let (major, minor) = cx.compute_capability()?;
         // The context's own allocations are made once and synchronized; GEMM calls then use them
         // on their own streams.
-        let own = super::new_stream()?;
-        let workspace = super::alloc::<u8>(&own, WORKSPACE_BYTES)?;
-        let one = super::upload(&own, &[1.0f32])?;
+        let own = gpu::new_stream()?;
+        let workspace = gpu::alloc::<u8>(&own, WORKSPACE_BYTES)?;
+        let one = gpu::upload(&own, &[1.0f32])?;
         own.synchronize()?;
-        let mut ctx = CublasContext {
+        let mut ctx = BlasContext {
             lt: LtHandle(lt_r::create_handle().context("cublasLtCreate")?),
             blas: BlasHandle(blas_r::create_handle().context("cublasCreate")?),
             pref: Pref::new()?,
@@ -340,7 +340,7 @@ impl CublasContext {
             workspace,
             one,
             inner: RefCell::new(Inner::default()),
-            force_cublaslt: Cell::new(false),
+            force_blas: Cell::new(false),
             fp8_outer_vec_supported: false,
         };
         // Probe whether cuBLASLt supports OUTER_VEC_32F row-wise FP8 scaling on this GPU/driver.
@@ -379,17 +379,17 @@ impl CublasContext {
     }
 
     /// Benchmarks: route W8A8 GEMMs through cuBLASLt + rescale instead of the fused kernel.
-    pub fn set_force_cublaslt(&self, force: bool) {
-        self.force_cublaslt.set(force);
+    pub fn set_force_blas(&self, force: bool) {
+        self.force_blas.set(force);
     }
 
     /// Row-major BF16 GEMM `y[m, n] = x[m, k] . w[n, k]^T` (fp32 accumulation), with one shared
     /// cuBLASLt algorithm per (n, k) so results do not depend on `m`.
     pub fn gemm_bf16(
         &self,
-        x: CudaView<bf16>,
-        w: CudaView<bf16>,
-        y: CudaViewMut<bf16>,
+        x: DeviceView<bf16>,
+        w: DeviceView<bf16>,
+        y: DeviceViewMut<bf16>,
         m: usize,
         n: usize,
         k: usize,
@@ -401,7 +401,7 @@ impl CublasContext {
         if m == 0 || n == 0 || k == 0 {
             return Ok(());
         }
-        super::context()?;
+        gpu::context()?;
         let (wa, xa, ya) = (dev_addr(&w), dev_addr(&x), dev_addr(&y));
         let ran = self.with_plan(Kind::Bf16, m, n, k, |plan| -> Result<bool> {
             let Some(algo) = plan.algo else {
@@ -437,9 +437,9 @@ impl CublasContext {
     pub fn gemm_w8a8(
         &self,
         mode: QuantMode,
-        (x, sx): (CudaView<u8>, CudaView<f32>),
-        (w, sw): (CudaView<u8>, CudaView<f32>),
-        mut y: CudaViewMut<bf16>,
+        (x, sx): (DeviceView<u8>, DeviceView<f32>),
+        (w, sw): (DeviceView<u8>, DeviceView<f32>),
+        mut y: DeviceViewMut<bf16>,
         m: usize,
         m_cap: usize,
         n: usize,
@@ -460,7 +460,7 @@ impl CublasContext {
             QuantMode::Fp8 => true,
             QuantMode::Bf16 => bail!("W8A8 GEMM needs quantized operands"),
         };
-        super::context()?;
+        gpu::context()?;
         if self.try_fused(
             fp8,
             (x.slice(..), sx.slice(..)),
@@ -519,23 +519,23 @@ impl CublasContext {
 
     /// tusk's own W8A8 GEMM, which fuses the rescale into its epilogue. `false` when cuBLASLt
     /// should run the call: shape not covered, INT8 where cuBLASLt measured faster, FP8 below
-    /// sm_89, or forced (`set_force_cublaslt`, `TUSK_GEMM_BACKEND=cublaslt`).
+    /// sm_89, or forced (`set_force_blas`, `TUSK_GEMM_BACKEND=cublaslt`).
     fn try_fused(
         &self,
         fp8: bool,
-        (x, sx): (CudaView<u8>, CudaView<f32>),
-        (w, sw): (CudaView<u8>, CudaView<f32>),
-        mut y: CudaViewMut<bf16>,
+        (x, sx): (DeviceView<u8>, DeviceView<f32>),
+        (w, sw): (DeviceView<u8>, DeviceView<f32>),
+        mut y: DeviceViewMut<bf16>,
         (m, n, k): (usize, usize, usize),
         stream: &Stream,
     ) -> Result<bool> {
         static FORCED: OnceLock<bool> = OnceLock::new();
         let forced = *FORCED
             .get_or_init(|| std::env::var("TUSK_GEMM_BACKEND").is_ok_and(|v| v == "cublaslt"));
-        if forced || self.force_cublaslt.get() || (fp8 && self.sm < 89) {
+        if forced || self.force_blas.get() || (fp8 && self.sm < 89) {
             return Ok(false);
         }
-        super::gemm_w8a8::gemm_w8a8_fused(
+        gpu::gemm_w8a8::gemm_w8a8_fused(
             self.sm,
             fp8,
             (x.slice(..m * k), sx.slice(..m)),
@@ -807,7 +807,7 @@ impl CublasContext {
     fn padded_x(
         &self,
         inner: &mut Inner,
-        x: CudaView<u8>,
+        x: DeviceView<u8>,
         (m, m_eff, m_cap, k): (usize, usize, usize, usize),
         stream: &Stream,
     ) -> Result<u64> {
@@ -815,16 +815,16 @@ impl CublasContext {
             return Ok(dev_addr(&x.slice(..m_eff * k)));
         }
         let pad = scratch(&mut inner.pad_x, m_eff * k, stream)?;
-        super::copy(stream, x.slice(..m * k), pad.slice_mut(..m * k))?;
-        super::zero(stream, pad.slice_mut(m * k..m_eff * k))?;
+        gpu::copy(stream, x.slice(..m * k), pad.slice_mut(..m * k))?;
+        gpu::zero(stream, pad.slice_mut(m * k..m_eff * k))?;
         Ok(dev_addr(pad))
     }
 
     fn int8_chunk(
         &self,
-        (x, sx): (CudaView<u8>, CudaView<f32>),
-        (w, sw): (CudaView<u8>, CudaView<f32>),
-        mut y: CudaViewMut<bf16>,
+        (x, sx): (DeviceView<u8>, DeviceView<f32>),
+        (w, sw): (DeviceView<u8>, DeviceView<f32>),
+        mut y: DeviceViewMut<bf16>,
         (m, m_cap, n, k): (usize, usize, usize, usize),
         stream: &Stream,
     ) -> Result<()> {
@@ -862,22 +862,14 @@ impl CublasContext {
         }
         let inner = self.inner.borrow();
         let acc = inner.acc_i32.as_ref().unwrap().slice(..m * n);
-        super::quant::dequant_i32_to_bf16(
-            acc,
-            sx.slice(..m),
-            sw,
-            y.slice_mut(..m * n),
-            m,
-            n,
-            stream,
-        )
+        gpu::quant::dequant_i32_to_bf16(acc, sx.slice(..m), sw, y.slice_mut(..m * n), m, n, stream)
     }
 
     fn fp8_scalar_chunk(
         &self,
-        (x, sx): (CudaView<u8>, CudaView<f32>),
-        (w, sw): (CudaView<u8>, CudaView<f32>),
-        mut y: CudaViewMut<bf16>,
+        (x, sx): (DeviceView<u8>, DeviceView<f32>),
+        (w, sw): (DeviceView<u8>, DeviceView<f32>),
+        mut y: DeviceViewMut<bf16>,
         (m, m_cap, n, k): (usize, usize, usize, usize),
         stream: &Stream,
     ) -> Result<()> {
@@ -904,24 +896,16 @@ impl CublasContext {
         let inner = self.inner.borrow();
         let acc = inner.acc_f32.as_ref().unwrap().slice(..m * n);
         // The scalar path consumes the original per-row scales directly.
-        super::quant::dequant_f32_to_bf16(
-            acc,
-            sx.slice(..m),
-            sw,
-            y.slice_mut(..m * n),
-            m,
-            n,
-            stream,
-        )
+        gpu::quant::dequant_f32_to_bf16(acc, sx.slice(..m), sw, y.slice_mut(..m * n), m, n, stream)
     }
 
     /// The cuBLASLt outer-vector-scaled FP8 path. `false` when this shape should use the scalar
     /// path instead.
     fn fp8_outer_vec(
         &self,
-        (x, sx): (CudaView<u8>, CudaView<f32>),
-        (w, sw): (CudaView<u8>, CudaView<f32>),
-        mut y: CudaViewMut<bf16>,
+        (x, sx): (DeviceView<u8>, DeviceView<f32>),
+        (w, sw): (DeviceView<u8>, DeviceView<f32>),
+        mut y: DeviceViewMut<bf16>,
         (m, m_cap, n, k): (usize, usize, usize, usize),
         stream: &Stream,
     ) -> Result<bool> {
@@ -937,8 +921,8 @@ impl CublasContext {
             if copyback {
                 let x_use = self.padded_x(inner, x, (m, m_eff, m_cap, k), stream)?;
                 let pad_sx = scratch(&mut inner.pad_sx, m_eff, stream)?;
-                super::copy(stream, sx.slice(..m), pad_sx.slice_mut(..m))?;
-                super::zero(stream, pad_sx.slice_mut(m..m_eff))?;
+                gpu::copy(stream, sx.slice(..m), pad_sx.slice_mut(..m))?;
+                gpu::zero(stream, pad_sx.slice_mut(m..m_eff))?;
                 let sx_use = dev_addr(pad_sx);
                 let y_use = dev_addr(scratch(&mut inner.pad_y, m_eff * n, stream)?);
                 (x_use, sx_use, y_use)
@@ -968,7 +952,7 @@ impl CublasContext {
                 if copyback {
                     let inner = self.inner.borrow();
                     let py = inner.pad_y.as_ref().unwrap().slice(..m * n);
-                    super::copy(stream, py, y.slice_mut(..m * n))?;
+                    gpu::copy(stream, py, y.slice_mut(..m * n))?;
                 }
                 Ok(true)
             }

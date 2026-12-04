@@ -1,12 +1,12 @@
 #![allow(dead_code)]
 #![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
-//! tusk's CUDA host layer, built on cudarc (driver API, cuBLAS, cuBLASLt; all loaded at run time).
+//! tusk's GPU host layer, backed by CUDA (`cudarc`) or ROCm (`rocm-rs`) behind `backend/`.
 //!
-//! The process uses one device: [`init_device`] retains its primary context, and every helper
-//! here binds that context to the calling thread before touching the driver, so engine worker
-//! threads and test threads can use it freely.
+//! The process uses one device: [`init_device`] binds it, and every helper here ensures the
+//! calling thread is bound before touching the runtime, so engine worker threads and test
+//! threads can use it freely.
 pub mod attention;
-mod cublaslt;
+mod backend;
 pub mod gdn;
 pub mod gemm_w8a8;
 pub mod launch;
@@ -15,18 +15,20 @@ pub mod norm;
 pub mod quant;
 pub mod rope;
 
-pub use cublaslt::CublasContext;
+pub use backend::{
+    BlasContext, DeviceBuf, DeviceView, DeviceViewMut, Pinned, Pod, Stream, device_identity,
+    init_device, mem_info, mem_info_raw, new_stream,
+};
+pub use half::bf16;
 
 use anyhow::{Result, anyhow, bail};
-use cudarc::driver::{CudaContext, result, sys};
+use backend::RawDevicePtr;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
-static CONTEXT: OnceLock<Arc<CudaContext>> = OnceLock::new();
 static SEALED_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// RAII guard that forbids any new `cuda::alloc` or `cuda::grow_pinned` while held.
+/// RAII guard that forbids any new `gpu::alloc` or `gpu::grow_pinned` while held.
 /// `ElephantEngine` acquires one at the end of `load()` so the request path is mechanically
 /// guaranteed to do zero runtime device allocations.
 pub struct SealGuard;
@@ -46,132 +48,54 @@ impl Drop for SealGuard {
 
 fn check_unsealed(what: &str) -> Result<()> {
     if SEALED_COUNT.load(Ordering::Acquire) > 0 {
-        bail!("{what}: CUDA allocation attempted after engine VRAM seal");
+        bail!("{what}: GPU allocation attempted after engine VRAM seal");
     }
     Ok(())
 }
 
-/// The process's CUDA context, bound to the calling thread.
-pub fn context() -> Result<&'static Arc<CudaContext>> {
-    let ctx = CONTEXT
-        .get()
-        .ok_or_else(|| anyhow!("CUDA used before init_device"))?;
-    ctx.bind_to_thread()?;
-    Ok(ctx)
+/// Ensures the process's GPU context/device is bound to the calling thread.
+pub fn context() -> Result<()> {
+    backend::bind_context()
 }
 
 #[derive(Debug, Clone)]
 pub struct GpuInfo {
     pub device_id: i32,
-    pub sm_major: i32,
-    pub sm_minor: i32,
+    /// Human-readable architecture tag (e.g. `"sm_86"`, `"sm_89"`, `"gfx1151"`).
+    pub arch: String,
+    /// Numeric architecture code (`86`/`89`/`120` on CUDA; `1151` on `gfx1151` ROCm).
+    pub arch_code: i32,
     pub sm_count: i32,
     pub free_bytes: usize,
     pub total_bytes: usize,
 }
 
 impl GpuInfo {
-    pub fn sm_code(&self) -> i32 {
-        self.sm_major * 10 + self.sm_minor
+    pub fn arch_code(&self) -> i32 {
+        self.arch_code
     }
 
     pub fn supports_native_fp8(&self) -> bool {
-        self.sm_code() >= 89
+        #[cfg(feature = "cuda")]
+        {
+            self.arch_code >= 89
+        }
+        #[cfg(feature = "rocm")]
+        {
+            false
+        }
     }
 }
 
-pub fn init_device(device_id: i32) -> Result<GpuInfo> {
-    let ctx = match CONTEXT.get() {
-        Some(ctx) => {
-            if ctx.ordinal() != device_id as usize {
-                bail!(
-                    "CUDA already initialised on device {}, cannot switch to {device_id}",
-                    ctx.ordinal()
-                );
-            }
-            ctx
-        }
-        None => {
-            let ctx = CudaContext::new(device_id as usize)?;
-            // tusk orders all work on one stream per engine; cudarc's per-buffer events would
-            // only add driver calls to every launch.
-            // SAFETY: tusk orders every buffer's uses on one stream itself (or synchronizes).
-            unsafe { ctx.disable_event_tracking() };
-            let _ = CONTEXT.set(ctx);
-            CONTEXT.get().unwrap()
-        }
-    };
-    ctx.bind_to_thread()?;
-    let (major, minor) = ctx.compute_capability()?;
-    let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
-    let (free, total) = mem_info()?;
-    Ok(GpuInfo {
-        device_id,
-        sm_major: major,
-        sm_minor: minor,
-        sm_count: sms,
-        free_bytes: free,
-        total_bytes: total,
-    })
-}
-
-/// Free and total device memory. Unused memory cached by the stream-ordered pool is released
-/// first, so "free" matches what plain cudaMalloc/cudaFree accounting would report.
-/// Used during startup sizing only (not on the request hot path).
-pub fn mem_info() -> Result<(usize, usize)> {
-    let ctx = context()?;
-    // SAFETY: the default pool of the bound context's device; trimming only releases unused memory.
-    unsafe {
-        let mut pool = std::ptr::null_mut();
-        sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()).result()?;
-        result::mem_pool::trim_to(pool, 0)?;
-    }
-    Ok(result::mem_get_info()?)
-}
-
-/// Free and total device memory without trimming the stream-ordered memory pool.
-pub fn mem_info_raw() -> Result<(usize, usize)> {
-    context()?;
-    Ok(result::mem_get_info()?)
-}
-
-// ---------------------------------------------------------------------------------------------
-// Device memory: cudarc `CudaSlice<T>` owns it; launchers take `CudaView<T>` / `CudaViewMut<T>`.
-// ---------------------------------------------------------------------------------------------
-
-pub use cudarc::driver::{
-    CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr, DeviceRepr, DeviceSlice,
-    ValidAsZeroBits,
-};
-pub use half::bf16;
-
-/// A stream on the process's context; device buffers keep a handle to the stream they were
-/// allocated on (cudarc frees them in order on it).
-pub type Stream = Arc<CudaStream>;
-
-/// Creates a new stream on the process's CUDA context.
-pub fn new_stream() -> Result<Stream> {
-    Ok(context()?.new_stream()?)
-}
-
-/// Element types that may be allocated uninitialized and copied freely: every bit pattern is a
-/// valid value (integers, floats, bf16).
-pub trait Pod: DeviceRepr + ValidAsZeroBits + bytemuck::Pod + Default + 'static {}
-impl<T: DeviceRepr + ValidAsZeroBits + bytemuck::Pod + Default + 'static> Pod for T {}
-
-/// Allocates `len` zeroed elements on `stream`, from the device's stream-ordered pool: allocation
-/// and the free on drop are ordered with the stream's work, so a buffer can be dropped while
-/// kernels using it are still queued. [`mem_info`] trims the pool first, so free-memory queries
-/// still count only what tusk holds.
-pub fn alloc<T: Pod>(stream: &Stream, len: usize) -> Result<CudaSlice<T>> {
-    check_unsealed("cuda::alloc")?;
-    context()?;
-    Ok(stream.alloc_zeros::<T>(len)?)
+/// Allocates `len` zeroed elements on `stream`.
+pub fn alloc<T: Pod>(stream: &Stream, len: usize) -> Result<DeviceBuf<T>> {
+    check_unsealed("gpu::alloc")?;
+    backend::alloc_zeros(stream, len)
 }
 
 /// A pre-allocated GPU byte slab that hands out bounds- and alignment-checked typed views.
 pub struct ByteSlab {
-    buf: CudaSlice<u8>,
+    buf: DeviceBuf<u8>,
 }
 
 impl ByteSlab {
@@ -186,7 +110,7 @@ impl ByteSlab {
     }
 
     /// Read-only typed view of `elems` elements of `T` starting at `byte_off`.
-    pub fn view<T: Pod>(&self, byte_off: usize, elems: usize) -> Result<CudaView<'_, T>> {
+    pub fn view<T: Pod>(&self, byte_off: usize, elems: usize) -> Result<DeviceView<'_, T>> {
         let size = size_of::<T>();
         let align = align_of::<T>();
         let byte_len = elems
@@ -212,31 +136,31 @@ impl ByteSlab {
     }
 
     /// Mutable typed view over the entire slab as elements of `T` (truncated to whole elements).
-    pub fn as_mut<T: Pod>(&mut self) -> Result<CudaViewMut<'_, T>> {
+    pub fn as_mut<T: Pod>(&mut self) -> Result<DeviceViewMut<'_, T>> {
         let elems = self.buf.len() / size_of::<T>();
-        // SAFETY: CUDA allocations are at least 256-byte aligned, `elems * size_of::<T>() <= len`,
+        // SAFETY: GPU allocations are at least 256-byte aligned, `elems * size_of::<T>() <= len`,
         // every bit pattern is valid (`T: Pod`), and `self.buf` is mutably borrowed for `'_`.
         unsafe { self.buf.transmute_mut::<T>(elems) }
             .ok_or_else(|| anyhow!("ByteSlab::as_mut transmute failed"))
     }
 }
 
-pub fn alloc_zeros<T: Pod>(stream: &Stream, len: usize) -> Result<CudaSlice<T>> {
+pub fn alloc_zeros<T: Pod>(stream: &Stream, len: usize) -> Result<DeviceBuf<T>> {
     alloc(stream, len)
 }
 
 /// A device copy of `data`, complete when this returns.
-pub fn upload<T: Pod>(stream: &Stream, data: &[T]) -> Result<CudaSlice<T>> {
+pub fn upload<T: Pod>(stream: &Stream, data: &[T]) -> Result<DeviceBuf<T>> {
     let mut buf = alloc(stream, data.len())?;
     if !data.is_empty() {
-        stream.memcpy_htod(data, &mut buf)?;
+        backend::memcpy_htod(stream, data, &mut buf.as_view_mut())?;
         stream.synchronize()?;
     }
     Ok(buf)
 }
 
 /// Copies `data` into the start of `dst` (stream-ordered).
-pub fn write<T: Pod>(stream: &Stream, data: &[T], mut dst: CudaViewMut<'_, T>) -> Result<()> {
+pub fn write<T: Pod>(stream: &Stream, data: &[T], mut dst: DeviceViewMut<'_, T>) -> Result<()> {
     if data.len() > dst.len() {
         bail!(
             "host-to-device copy of {} elements into {}",
@@ -245,13 +169,13 @@ pub fn write<T: Pod>(stream: &Stream, data: &[T], mut dst: CudaViewMut<'_, T>) -
         );
     }
     if !data.is_empty() {
-        stream.memcpy_htod(data, &mut dst)?;
+        backend::memcpy_htod(stream, data, &mut dst)?;
     }
     Ok(())
 }
 
 /// Copies the start of `src` into `dst`, waiting for the stream so prior work is included.
-pub fn read<T: Pod>(stream: &Stream, src: CudaView<'_, T>, dst: &mut [T]) -> Result<()> {
+pub fn read<T: Pod>(stream: &Stream, src: DeviceView<'_, T>, dst: &mut [T]) -> Result<()> {
     if dst.len() > src.len() {
         bail!(
             "device-to-host copy of {} elements from {}",
@@ -260,14 +184,14 @@ pub fn read<T: Pod>(stream: &Stream, src: CudaView<'_, T>, dst: &mut [T]) -> Res
         );
     }
     if !dst.is_empty() {
-        stream.memcpy_dtoh(&src.slice(..dst.len()), dst)?;
+        backend::memcpy_dtoh(stream, &src, dst)?;
         stream.synchronize()?;
     }
     Ok(())
 }
 
 /// The first `len` elements of `src` as a `Vec`.
-pub fn download<T: Pod>(stream: &Stream, src: CudaView<'_, T>, len: usize) -> Result<Vec<T>> {
+pub fn download<T: Pod>(stream: &Stream, src: DeviceView<'_, T>, len: usize) -> Result<Vec<T>> {
     let mut v = vec![T::default(); len];
     read(stream, src, &mut v)?;
     Ok(v)
@@ -276,38 +200,38 @@ pub fn download<T: Pod>(stream: &Stream, src: CudaView<'_, T>, len: usize) -> Re
 /// Device-to-device copy of `src` into the start of `dst` (stream-ordered).
 pub fn copy<T: Pod>(
     stream: &Stream,
-    src: CudaView<'_, T>,
-    mut dst: CudaViewMut<'_, T>,
+    src: DeviceView<'_, T>,
+    mut dst: DeviceViewMut<'_, T>,
 ) -> Result<()> {
     if src.len() > dst.len() {
         bail!("device copy of {} elements into {}", src.len(), dst.len());
     }
     if !src.is_empty() {
-        stream.memcpy_dtod(&src, &mut dst)?;
+        backend::memcpy_dtod(stream, &src, &mut dst)?;
     }
     Ok(())
 }
 
 /// Zeroes `dst` (stream-ordered).
-pub fn zero<T: Pod>(stream: &Stream, mut dst: CudaViewMut<'_, T>) -> Result<()> {
+pub fn zero<T: Pod>(stream: &Stream, mut dst: DeviceViewMut<'_, T>) -> Result<()> {
     if !dst.is_empty() {
-        stream.memset_zeros(&mut dst)?;
+        backend::memset_zeros(stream, &mut dst)?;
     }
     Ok(())
 }
 
 /// Makes `buf` hold at least `len` elements. Contents are not preserved. The old allocation is
 /// released first, so growing never needs old + new memory at once; on failure `buf` is empty.
-pub fn grow<T: Pod>(stream: &Stream, buf: &mut CudaSlice<T>, len: usize) -> Result<()> {
+pub fn grow<T: Pod>(stream: &Stream, buf: &mut DeviceBuf<T>, len: usize) -> Result<()> {
     if len <= buf.len() {
         return Ok(());
     }
-    *buf = stream.null()?;
+    *buf = backend::alloc_empty(stream)?;
     *buf = alloc(stream, len)?;
     Ok(())
 }
 
-/// A raw device pointer passed to PTX kernel `.param .u64 .ptr` arguments (distinct from `i64`
+/// A raw device pointer passed to GPU kernel pointer arguments (distinct from `i64`
 /// scalar parameters so pointer and integer arguments cannot be swapped at compile time).
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
@@ -317,18 +241,18 @@ impl DevPtr {
     pub(crate) const NULL: Self = Self(0);
 }
 
-/// Raw device address of any view or slice (zero-overhead because event tracking is disabled).
-pub(crate) fn dev_addr<T>(v: &impl DevicePtr<T>) -> u64 {
-    v.device_ptr(v.stream()).0
+/// Raw device address of any view or buffer.
+pub(crate) fn dev_addr<T>(v: &impl RawDevicePtr<T>) -> u64 {
+    v.raw_dev_addr()
 }
 
-/// Device pointer of any view or slice, for typed kernel launches.
-pub(crate) fn dev_ptr<T>(v: &impl DevicePtr<T>) -> DevPtr {
+/// Device pointer of any view or buffer, for typed kernel launches.
+pub(crate) fn dev_ptr<T>(v: &impl RawDevicePtr<T>) -> DevPtr {
     DevPtr(dev_addr(v))
 }
 
 /// `Some(view)` as a device pointer, `None` as null (kernels treat null as "absent").
-pub(crate) fn opt_ptr<T>(v: &Option<impl DevicePtr<T>>) -> DevPtr {
+pub(crate) fn opt_ptr<T>(v: &Option<impl RawDevicePtr<T>>) -> DevPtr {
     v.as_ref().map_or(DevPtr::NULL, dev_ptr)
 }
 
@@ -346,7 +270,7 @@ pub(crate) fn check_len(what: &str, have: usize, need: usize) -> Result<()> {
 
 /// Device row indices verified on the host to all lie in `0..row_limit`.
 pub struct RowIndices<'a> {
-    view: CudaView<'a, i32>,
+    view: DeviceView<'a, i32>,
     row_limit: usize,
 }
 
@@ -354,7 +278,7 @@ impl<'a> RowIndices<'a> {
     /// Validates `indices` against `row_limit` and writes them into `dst` (stream-ordered).
     pub fn write_into(
         stream: &Stream,
-        dst: &'a mut CudaSlice<i32>,
+        dst: &'a mut DeviceBuf<i32>,
         indices: &[i32],
         row_limit: usize,
     ) -> Result<Self> {
@@ -381,7 +305,7 @@ impl<'a> RowIndices<'a> {
 
 /// Owned [`RowIndices`] buffer for one-off uploads.
 pub struct RowIndicesBuf {
-    buf: CudaSlice<i32>,
+    buf: DeviceBuf<i32>,
     row_limit: usize,
 }
 
@@ -413,7 +337,7 @@ fn check_row_indices(indices: &[i32], row_limit: usize) -> Result<()> {
 
 /// Device `cu_seqlens` (`[num_seqs + 1]`) verified on the host to start at 0 and be non-decreasing.
 pub struct SeqLens<'a> {
-    view: CudaView<'a, i32>,
+    view: DeviceView<'a, i32>,
     num_seqs: usize,
     total_tokens: usize,
     max_seq_len: usize,
@@ -423,7 +347,7 @@ impl<'a> SeqLens<'a> {
     /// Validates `cu_seqlens` and writes them into `dst` (stream-ordered).
     pub fn write_into(
         stream: &Stream,
-        dst: &'a mut CudaSlice<i32>,
+        dst: &'a mut DeviceBuf<i32>,
         cu_seqlens: &[i32],
     ) -> Result<Self> {
         let (num_seqs, total_tokens, max_seq_len) = check_cu_seqlens(cu_seqlens)?;
@@ -455,7 +379,7 @@ impl<'a> SeqLens<'a> {
 
 /// Owned [`SeqLens`] buffer for one-off uploads.
 pub struct SeqLensBuf {
-    buf: CudaSlice<i32>,
+    buf: DeviceBuf<i32>,
     num_seqs: usize,
     total_tokens: usize,
     max_seq_len: usize,
@@ -498,7 +422,7 @@ fn check_cu_seqlens(cu: &[i32]) -> Result<(usize, usize, usize)> {
 
 /// Device `token_to_branch` map verified to match a `cu_seqlens` layout.
 pub struct TokToBranch<'a> {
-    view: CudaView<'a, i32>,
+    view: DeviceView<'a, i32>,
     num_branches: usize,
 }
 
@@ -506,7 +430,7 @@ impl<'a> TokToBranch<'a> {
     /// Validates `tok2br` against `cu_seqlens` and writes it into `dst` (stream-ordered).
     pub fn write_into(
         stream: &Stream,
-        dst: &'a mut CudaSlice<i32>,
+        dst: &'a mut DeviceBuf<i32>,
         cu_seqlens: &[i32],
         tok2br: &[i32],
     ) -> Result<Self> {
@@ -546,14 +470,14 @@ impl<'a> TokToBranch<'a> {
 /// Device `prefix_lens` (`[num_branches]`, all `>= 0`) paired with its host slice so
 /// [`PtrPacker::push_scaled`] validates K/V cache buffers against the exact lengths uploaded.
 pub struct PrefixLens<'a> {
-    view: CudaView<'a, i32>,
+    view: DeviceView<'a, i32>,
     host: &'a [i32],
 }
 
 impl<'a> PrefixLens<'a> {
     pub fn write_into(
         stream: &Stream,
-        dst: &'a mut CudaSlice<i32>,
+        dst: &'a mut DeviceBuf<i32>,
         lens: &'a [i32],
     ) -> Result<Self> {
         for (i, &l) in lens.iter().enumerate() {
@@ -604,7 +528,7 @@ impl<'buf> PtrPacker<'buf> {
     /// Appends one device address per view, checking that every view holds at least `min_elems`.
     pub fn push_fixed<T: 'buf>(
         &mut self,
-        views: impl IntoIterator<Item = CudaView<'buf, T>>,
+        views: impl IntoIterator<Item = DeviceView<'buf, T>>,
         min_elems: usize,
     ) -> Result<PtrSlot<T>> {
         let offset = self.addrs.len();
@@ -629,7 +553,7 @@ impl<'buf> PtrPacker<'buf> {
     /// `lens[i] * stride` elements (e.g. per-branch KV caches of varying `prefix_len`).
     pub fn push_scaled<T: 'buf>(
         &mut self,
-        views: impl IntoIterator<Item = CudaView<'buf, T>>,
+        views: impl IntoIterator<Item = DeviceView<'buf, T>>,
         lens: &PrefixLens<'_>,
         stride: usize,
     ) -> Result<PtrSlot<T>> {
@@ -668,7 +592,7 @@ impl<'buf> PtrPacker<'buf> {
     pub fn write_into<'tbl>(
         self,
         stream: &Stream,
-        dst: &'tbl mut CudaSlice<u64>,
+        dst: &'tbl mut DeviceBuf<u64>,
     ) -> Result<PackedPtrs<'buf, 'tbl>> {
         write(stream, &self.addrs, dst.as_view_mut())?;
         Ok(PackedPtrs {
@@ -680,7 +604,7 @@ impl<'buf> PtrPacker<'buf> {
 
 /// Device-resident packed pointer tables whose pointed-to buffers stay borrowed for `'buf`.
 pub struct PackedPtrs<'buf, 'tbl> {
-    table: CudaView<'tbl, u64>,
+    table: DeviceView<'tbl, u64>,
     _bufs: PhantomData<&'buf ()>,
 }
 
@@ -698,7 +622,7 @@ impl<'buf, 'tbl> PackedPtrs<'buf, 'tbl> {
 /// `min_elems` elements (or `prefix_lens[i] * min_elems` for scaled KV tables), borrowing
 /// the targets for `'buf`.
 pub struct PtrTable<'buf, 'tbl, T> {
-    view: CudaView<'tbl, u64>,
+    view: DeviceView<'tbl, u64>,
     min_elems: usize,
     _bufs: PhantomData<&'buf T>,
 }
@@ -717,27 +641,13 @@ impl<T> PtrTable<'_, '_, T> {
     }
 }
 
-/// Page-locked host staging memory (e.g. the CPU-resident embed_tokens gather).
-pub type Pinned<T = bf16> = cudarc::driver::PinnedHostSlice<T>;
-
 /// Makes `buf` hold at least `len` page-locked elements (contents not preserved).
 pub fn grow_pinned<T: Pod>(buf: &mut Option<Pinned<T>>, len: usize) -> Result<()> {
     if len == 0 || buf.as_ref().is_some_and(|b| b.len() >= len) {
         return Ok(());
     }
-    check_unsealed("cuda::grow_pinned")?;
+    check_unsealed("gpu::grow_pinned")?;
     *buf = None;
-    // SAFETY: page-locked elements; every bit pattern is a valid `T` (`Pod`).
-    *buf = Some(unsafe { context()?.alloc_pinned::<T>(len) }?);
+    *buf = Some(backend::alloc_pinned::<T>(len)?);
     Ok(())
-}
-
-/// The device's name and the driver's CUDA version (e.g. 12090), for keying per-device tuning.
-pub fn device_identity() -> Result<(String, i32)> {
-    let ctx = context()?;
-    let name = ctx.name()?;
-    let mut version = 0;
-    // SAFETY: writes one int.
-    unsafe { sys::cuDriverGetVersion(&mut version).result()? };
-    Ok((name, version))
 }

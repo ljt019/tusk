@@ -1,8 +1,8 @@
 mod cache;
 mod config;
-mod cuda;
 mod engine;
 mod gemm_tune;
+mod gpu;
 mod media;
 mod metrics;
 mod prompt;
@@ -397,11 +397,11 @@ fn main() -> Result<()> {
         }
 
         Command::TuneGemm { device, out } => {
-            let gpu = cuda::init_device(device)?;
+            let gpu = gpu::init_device(device)?;
             let id = gemm_tune::device_id(&gpu)?;
             info!(
-                "tuning W8A8 GEMMs on {} (sm_{}, driver {})",
-                id.name, id.sm, id.driver
+                "tuning W8A8 GEMMs on {} ({}, driver {})",
+                id.name, gpu.arch, id.driver
             );
             let table = gemm_tune::tune(&gpu, &mut |line| info!("{line}"))?;
             let path = out.unwrap_or_else(|| gemm_tune::cache_path(&id));

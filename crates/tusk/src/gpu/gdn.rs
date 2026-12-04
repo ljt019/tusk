@@ -2,7 +2,7 @@
 
 use super::launch::kernels;
 use super::{
-    CudaView, CudaViewMut, DevPtr, PtrTable, SeqLens, Stream, TokToBranch, bf16, check_len,
+    DevPtr, DeviceView, DeviceViewMut, PtrTable, SeqLens, Stream, TokToBranch, bf16, check_len,
     dev_ptr, opt_ptr,
 };
 use anyhow::{Result, bail};
@@ -12,11 +12,11 @@ const GDN_V_TILE: u32 = 32;
 
 /// `a[t, v] = x[t] . wa[v]`, `b[t, v] = x[t] . wb[v]` (the GDN decay/beta projections).
 pub fn gdn_ab_proj(
-    x: CudaView<bf16>,
-    wa: CudaView<bf16>,
-    wb: CudaView<bf16>,
-    out_a: CudaViewMut<bf16>,
-    out_b: CudaViewMut<bf16>,
+    x: DeviceView<bf16>,
+    wa: DeviceView<bf16>,
+    wb: DeviceView<bf16>,
+    out_a: DeviceViewMut<bf16>,
+    out_b: DeviceViewMut<bf16>,
     t: usize,
     v: usize,
     h: usize,
@@ -48,10 +48,10 @@ pub fn gdn_ab_proj(
 
 /// Outputs of the causal depthwise conv1d: q/k `[T, key_dim]`, v/z `[T, value_dim]`.
 pub struct ConvOut<'a> {
-    pub q: CudaViewMut<'a, bf16>,
-    pub k: CudaViewMut<'a, bf16>,
-    pub v: CudaViewMut<'a, bf16>,
-    pub z: CudaViewMut<'a, bf16>,
+    pub q: DeviceViewMut<'a, bf16>,
+    pub k: DeviceViewMut<'a, bf16>,
+    pub v: DeviceViewMut<'a, bf16>,
+    pub z: DeviceViewMut<'a, bf16>,
 }
 
 impl ConvOut<'_> {
@@ -66,9 +66,9 @@ impl ConvOut<'_> {
 /// Causal depthwise conv1d (kernel 4) + SiLU over a prefix's `qkvz` rows, writing the last three
 /// conv inputs to `conv_state_out` (`[3, conv_dim]`, zeroed for an empty prefix).
 pub fn gdn_conv1d_prefix(
-    qkvz: CudaView<bf16>,
-    conv_w: CudaView<bf16>,
-    conv_state_out: Option<CudaViewMut<bf16>>,
+    qkvz: DeviceView<bf16>,
+    conv_w: DeviceView<bf16>,
+    conv_state_out: Option<DeviceViewMut<bf16>>,
     out: ConvOut,
     t: usize,
     key_dim: usize,
@@ -112,8 +112,8 @@ pub fn gdn_conv1d_prefix(
 /// Ragged multi-prefix causal depthwise conv1d (kernel 4) + SiLU + QKV split; each prefix starts
 /// with zero conv history and saves its last 3 inputs into `conv_state_ptrs[b]` (`[conv_dim, 3]`).
 pub fn gdn_conv1d_prefix_ragged(
-    qkvz: CudaView<bf16>,
-    conv_w: CudaView<bf16>,
+    qkvz: DeviceView<bf16>,
+    conv_w: DeviceView<bf16>,
     cu_seqlens: &SeqLens,
     token_to_branch: &TokToBranch,
     conv_state_ptrs: PtrTable<bf16>,
@@ -171,8 +171,8 @@ pub fn gdn_conv1d_prefix_ragged(
 
 /// The conv1d for ragged suffix branches, each continuing its prefix's conv state.
 pub fn gdn_conv1d_suffix_ragged(
-    qkvz: CudaView<bf16>,
-    conv_w: CudaView<bf16>,
+    qkvz: DeviceView<bf16>,
+    conv_w: DeviceView<bf16>,
     cu_seqlens: &SeqLens,
     token_to_branch: &TokToBranch,
     prefix_conv_ptrs: PtrTable<bf16>,
@@ -226,20 +226,20 @@ pub fn gdn_conv1d_suffix_ragged(
 
 /// Inputs of [`gdn_recurrence`] (token-major, branches packed back to back).
 pub struct RecurrenceIn<'a> {
-    pub q: CudaView<'a, bf16>,
-    pub k: CudaView<'a, bf16>,
-    pub v: CudaView<'a, bf16>,
-    pub a_proj: CudaView<'a, bf16>,
-    pub b_proj: CudaView<'a, bf16>,
-    pub a_log: CudaView<'a, bf16>,
-    pub dt_bias: CudaView<'a, bf16>,
+    pub q: DeviceView<'a, bf16>,
+    pub k: DeviceView<'a, bf16>,
+    pub v: DeviceView<'a, bf16>,
+    pub a_proj: DeviceView<'a, bf16>,
+    pub b_proj: DeviceView<'a, bf16>,
+    pub a_log: DeviceView<'a, bf16>,
+    pub dt_bias: DeviceView<'a, bf16>,
 }
 
 /// Destination for each branch's final `[num_v_heads, 128, 128]` recurrent state.
 pub enum RecurrenceFinalState<'a, 'buf, 'tbl> {
     None,
     /// Single contiguous `[num_branches, num_v_heads, 128, 128]` buffer.
-    Contiguous(CudaViewMut<'a, f32>),
+    Contiguous(DeviceViewMut<'a, f32>),
     /// Per-branch scattered `[num_v_heads, 128, 128]` buffers (e.g. disjoint prefix slab spans).
     Scattered(PtrTable<'buf, 'tbl, f32>),
 }
@@ -250,7 +250,7 @@ pub fn gdn_recurrence(
     cu_seqlens: &SeqLens,
     init_state_ptrs: Option<PtrTable<f32>>,
     final_state: RecurrenceFinalState,
-    out: CudaViewMut<bf16>,
+    out: DeviceViewMut<bf16>,
     num_k_heads: usize,
     num_v_heads: usize,
     stream: &Stream,
