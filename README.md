@@ -8,9 +8,16 @@ Inference engine built for Base Labs' SystemOne decision model family: **`basela
 |---|---|---|---|
 | `baselabs/joey-1` | 2B | 2.85 GiB | Fits with GPU embeddings & full 16k context on 12 GB GPUs |
 | `baselabs/elephant-1` | 9B | 7.31 GiB (`--cpu-embed`) / 9.20 GiB | Default model |
-| `baselabs/mammoth-1` | 27B | 25.95 GiB | Fits on 48 GB (L40S / RTX 6000 Ada) and 96 GB (RTX PRO 6000 Blackwell) |
+| `baselabs/mammoth-1` | 27B | 25.95 GiB | Fits on 48 GB+ NVIDIA GPUs and 64–128 GB Strix Halo systems |
 
-Supported NVIDIA GPUs: **Ampere (`sm_86`, INT8)**, **Ada (`sm_89`, INT8 or FP8)**, and **Blackwell (`sm_120`, INT8 or FP8)**. No other platforms are supported yet. Strix Halo support is planned.
+| Platform | Arch | Backend | Precisions |
+|---|---|---|---|
+| NVIDIA Ampere | `sm_86` | CUDA | INT8, BF16 |
+| NVIDIA Ada | `sm_89` | CUDA | INT8, FP8, BF16 |
+| NVIDIA Blackwell | `sm_120` | CUDA | INT8, FP8, BF16 |
+| AMD Strix Halo (RDNA 3.5) | `gfx1151` | ROCm 7 | INT8, BF16 |
+
+CUDA is the default backend. For ROCm, build with `--no-default-features --features rocm` (uses `amdhip64` and `rocblas` via [`rocm-rs`](https://crates.io/crates/rocm-rs)). No metal support is planned because I don't have access to any Mac devices at the moment.
 
 ### VRAM budgeting
 
@@ -21,10 +28,11 @@ Tusk pre-allocates a fixed VRAM budget at startup via `--gpu-memory-utilization`
 `tusk tune-gemm` times every INT8/FP8 GEMM variant on your GPU (about 30 s) and caches the fastest
 choice per shape in `~/.cache/tusk/` (or `$XDG_CACHE_HOME/tusk/`), keyed by GPU model and driver.
 All variants give bit-identical results, so tuning only changes speed. The other commands use the
-cached table when one matches and the built-in table otherwise. Re-run it after a driver or tusk
-upgrade.
+cached table when one matches and the built-in table otherwise (built-in tables cover `sm_86`, `sm_89`, `sm_120`, and `gfx1151`). Re-run it after a driver or tusk upgrade.
 
 ## Quick start
+
+### NVIDIA (CUDA)
 
 ```bash
 nix develop
@@ -38,7 +46,23 @@ The default build is a fatbin for `sm_86`, `sm_89`, and `sm_120`. For a faster s
 TUSK_CUDA_ARCHS=86 cargo build --release
 ```
 
-The GPU kernels live in `crates/tusk-kernels` and are compiled to PTX by [cuda-oxide](https://github.com/NVIDIA/cuda-rust); `crates/tusk/build.rs` runs `cargo oxide build`, turns the PTX into a cubin per arch with `ptxas`, and embeds the fatbin. The kernels need Rust 1.99.1 with `rustc-dev` and `llvm-tools` (pinned in `crates/tusk-kernels/rust-toolchain.toml`; the server crate itself builds on any recent stable) and `cargo-oxide`; `nix develop` provides all of it.
+### AMD (ROCm / Strix Halo)
+
+```bash
+nix develop .#rocm
+cargo build --release --no-default-features --features rocm
+./target/release/tusk serve --model baselabs/elephant-1 --quant int8 --gpu-memory-utilization 0.65 --host 0.0.0.0 --port 8000
+```
+
+Outside Nix, set `ROCM_PATH=/opt/rocm` (or colon-separated `ROCM_LIB_DIRS`) and `SKIP_BINDGEN=1` so `rocm-rs` uses its pre-generated bindings and `build.rs` links `amdhip64` and `rocblas` directly. Override the target GPU architecture with `TUSK_ROCM_ARCH` (defaults to `gfx1151`).
+
+### Kernel architecture
+
+All GPU kernels live in `crates/tusk-kernels` and share the model-level implementations (`gdn`, `mlp`, `norm`, `quant`, `rope`, and generic attention) behind a target-primitive seam (`src/arch/`), specializing only tensor-core FlashAttention-2 and fused W8A8 GEMM per hardware target:
+- **CUDA:** compiled to PTX by [cuda-oxide](https://github.com/NVIDIA/cuda-rust); `crates/tusk/build.rs` runs `cargo oxide build`, compiles cubins per arch with `ptxas`, and embeds a fatbin.
+- **ROCm:** compiled directly to AMDGCN HSACO (`rustc --target amdgcn-amd-amdhsa -Z build-std=core`) with native RDNA 3.5 `v_wmma_f32_16x16x16_bf16` FlashAttention-2 and `v_wmma_i32_16x16x16_iu8` fused W8A8 GEMM; `crates/tusk/build.rs` parses the emitted LLVM IR to generate typed host launch wrappers and static LDS sizing.
+
+Both backends use Rust 1.99.1 with `rust-src`, `rustc-dev`, and `llvm-tools` (pinned in `crates/tusk-kernels/rust-toolchain.toml` and provided by `nix develop` / `nix develop .#rocm`).
 
 ### Image and video inputs
 
@@ -61,7 +85,8 @@ Remote `http(s)` URLs are **off by default**. Enable them with `--allow-remote-m
 ## Testing and verification
 
 ```bash
-cargo test                      # unit + CUDA GPU kernel tests
+cargo test --release -- --test-threads=1                                         # CUDA unit + GPU kernel tests
+cargo test --release --no-default-features --features rocm -- --test-threads=1   # ROCm unit + GPU kernel tests
 ./target/release/tusk verify    # end-to-end cache/batch/slot/vision verification
 ./target/release/tusk bench     # cold prefill, warm cache scaling, multimodal bench
 ```
