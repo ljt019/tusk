@@ -1,8 +1,6 @@
 # Tusk
 
-100% pure [Blood](https://github.com/anomalyco/blood) GPU inference engine — host runtime, CUDA/cuBLASLt driver, zero-fork GPU kernel compiler, and all 92 CUDA + 68 ROCm GPU kernels — built for Base Labs' SystemOne decision model family: **`baselabs/joey-1`** (2B), **`baselabs/elephant-1`** (9B), and **`baselabs/mammoth-1`** (27B).
-
-Zero C/C++ shims, zero `std.Unsafe`, zero Blood compiler fork, and bit-exact (`0.000e+00`) determinism across prefix caching, ragged multi-branch suffix batching, ragged multi-prefix prefill, and multimodal ViT vision inputs.
+GPU inference engine for host runtime, written in [Blood](https://github.com/anomalyco/blood), built for Base Labs' SystemOne decision model family: **`baselabs/joey-1`** (2B), **`baselabs/elephant-1`** (9B), and **`baselabs/mammoth-1`** (27B).
 
 ## Supported models & hardware
 
