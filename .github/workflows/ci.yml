@@ -37,15 +37,23 @@ jobs:
             libcublas-dev-"${CUDA_VERSION}" \
             cuda-driver-dev-"${CUDA_VERSION}" \
             clang-21 llvm-21 lld-21
+          # Expose the CUDA driver stub as libcuda.so.1 via ldconfig so native CPU test binaries
+          # linked against libcuda/libcublas start even when Blood clears LD_LIBRARY_PATH.
+          sudo ln -sf "${CUDA_HOME}/lib64/stubs/libcuda.so" "${CUDA_HOME}/lib64/stubs/libcuda.so.1"
+          printf '%s\n%s\n' "${CUDA_HOME}/lib64" "${CUDA_HOME}/lib64/stubs" \
+            | sudo tee /etc/ld.so.conf.d/cuda-ci.conf >/dev/null
+          sudo ldconfig
           echo "${CUDA_HOME}/bin" >> "$GITHUB_PATH"
 
-      - name: Install Blood
+      - name: Install Blood & fetch packages
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
           sh install.sh
           rm -f install.sh
           echo "$HOME/.blood" >> "$GITHUB_PATH"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood:$HOME/.blood/bin:$PATH"
+          blood pkg fetch
 
       - name: Compile GPU kernels & check workspace
         env:
@@ -75,7 +83,14 @@ jobs:
           BLOOD_CC: /usr/bin/clang-21
           LIBRARY_PATH: /usr/local/cuda-12.9/lib64/stubs:/usr/local/cuda-12.9/lib64
         run: |
-          blood test pkg/tusk_kernels --engine vm
-          blood test pkg/tusk/schema_tests.blood pkg/tusk/prompt_tests.blood pkg/tusk/media_tests.blood \
-            pkg/tusk/cache_tests.blood pkg/tusk/metrics_tests.blood pkg/tusk/cli_tests.blood \
-            pkg/tusk/scheduler_plan_tests.blood pkg/tusk/server_tests.blood pkg/tusk/verify_tests.blood --engine vm
+          (cd pkg/tusk_kernels && blood test)
+          blood test \
+            pkg/tusk/schema_tests.blood \
+            pkg/tusk/prompt_tests.blood \
+            pkg/tusk/media_tests.blood \
+            pkg/tusk/cache_tests.blood \
+            pkg/tusk/metrics_tests.blood \
+            pkg/tusk/cli_tests.blood \
+            pkg/tusk/scheduler_plan_tests.blood \
+            pkg/tusk/server_tests.blood \
+            pkg/tusk/verify_tests.blood

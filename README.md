@@ -39,6 +39,7 @@ The workspace consists of four packages under `pkg/`:
 
 ```bash
 nix develop
+blood pkg fetch
 mkdir -p target/release
 blood build tusk.main --release -o target/release/tusk
 ./target/release/tusk serve --host 0.0.0.0 --port 8000

@@ -36,6 +36,7 @@ ARG TUSK_CUDA_ARCHS="86;89;120"
 ENV TUSK_CUDA_ARCHS=${TUSK_CUDA_ARCHS}
 
 RUN mkdir -p target/release \
+    && blood pkg fetch \
     && blood run tusk_gpu_cc.main -- \
          --kernels-dir pkg/tusk_kernels \
          --out-dir target/tusk_gpu_cc/cuda \
