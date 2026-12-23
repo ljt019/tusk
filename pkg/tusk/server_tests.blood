@@ -1,0 +1,356 @@
+namespace tusk
+
+/// Requests the mock backend saw, and whether its GPU worker answers.
+priv shareable service SvtCtl {
+    fn set_worker_up(up: bool);
+    fn worker_up() -> bool;
+    /// Notes the options of a `decide` call.
+    fn saw(debias: u64, debug: bool);
+    fn last_seen() -> (u64, bool);
+    /// Blocks until `n` calls have arrived, for up to ten seconds.
+    fn wait_for_calls(n: u64) -> bool;
+}
+
+priv fn svt_seen() -> Mutex<(u64, bool)> { Mutex.new((0, false)) }
+
+priv layer SvtCtlMem: SvtCtl {
+    let up: Atomic<bool> = Atomic.new(true)
+    let seen: Mutex<(u64, bool)> = svt_seen()
+    let calls: Atomic<u64> = Atomic.new(0u64)
+
+    fn set_worker_up(now: bool) { up.store(now, std.sync.Ordering.Release) }
+    fn worker_up() -> bool { up.load(std.sync.Ordering.Acquire) }
+    fn saw(debias: u64, debug: bool) { seen.with { mut s => s = (debias, debug) } }
+    fn last_seen() -> (u64, bool) { seen.with { mut s => s } }
+    fn wait_for_calls(n: u64) -> bool {
+        let _ = calls.fetch_add(1, std.sync.Ordering.AcqRel)
+        let pause = std.sync.WaitFlag.new()
+        defer pause.close()
+        for _ in 0..1000 {
+            if calls.load(std.sync.Ordering.Acquire) >= n { return true }
+            let _ = pause.wait_timeout(10_000_000)
+        }
+        false
+    }
+}
+
+/// Answers "yes" with 0.75 to every question. A state of "media", "crash" or "together" makes it
+/// fail as the engine does, or wait for a second call to be running.
+priv layer SvtBackend: DecisionBackend needs { SvtCtl } {
+    fn engine_info() -> EngineInfo {
+        EngineInfo {
+            model_path: "/models/elephant",
+            model_type: "qwen3_5",
+            gpu_arch: "sm_120",
+            quant_mode: "fp8",
+            fp8_outer_vec: true,
+            cpu_embed: false,
+            multimodal: true,
+            attention: "block",
+            readout: "last",
+            calibration: "identity",
+            resident_vram_bytes: 3 * 1024 * 1024 * 1024 / 2,
+            scratch_vram_bytes: 1024,
+            prefix_pool_bytes: 512,
+            vram_budget_bytes: 2_000_000_000,
+            gpu_memory_utilization: 0.5,
+            num_quantized_layers: 24,
+            fork_mode: "batched",
+            fork_max_abs_diff: .Some(0.25),
+        }
+    }
+    fn queue_depth() -> u64 { 3 }
+    fn worker_stats() -> MetricsWorkerInfo fails { BackendError } {
+        if !SvtCtl.worker_up() { fail BackendError { msg: "GPU worker is gone" } }
+        let mib: u64 = 1024 * 1024
+        let cache = CacheStats { hits: 2, misses: 1, evictions: 4, entries: 5, used_bytes: 6 * mib, max_bytes: 7 * mib, pool_bytes: 8 * mib }
+        MetricsWorkerInfo { gpu_total_bytes: 1000, gpu_free_bytes: 400, cache }
+    }
+    fn decide(req: SystemOneRequest, debias: u64, debug: bool) -> DecisionReply fails { BackendError } {
+        SvtCtl.saw(debias, debug)
+        match req.state.as_str() ?? "" {
+            "media" => fail BackendError { msg: "too many images: limit is 4" },
+            "crash" => fail BackendError { msg: "CUDA error 700" },
+            "together" => {
+                if !SvtCtl.wait_for_calls(2) { fail BackendError { msg: "ran alone" } }
+            }
+            _ => {}
+        }
+        let answers: Map<str, Answer> = Map.new()
+        for entry in req.questions { answers.insert(entry.0.clone(), make_noul(0.75)) }
+        let meta = std.json.object()
+        meta.push("debias", std.json.Value.from_u64(debias))
+        DecisionReply {
+            response: SystemOneResponse { model: "internal", answers, usage: Usage { input_tokens: 7, output_tokens: 1 } },
+            meta: meta.finish(),
+        }
+    }
+}
+
+priv fn svt_config() -> ServerConfig {
+    ServerConfig {
+        host: "127.0.0.1",
+        port: 0,
+        model_name: "base-labs/elephant-1",
+        aliases: build_model_aliases("base-labs/elephant-1", "/models/elephant", []),
+        default_debias: 3,
+        tusk_version: "0.4.0",
+    }
+}
+
+priv fn svt_post(target: str, body: str) -> http.TestReq { http.TestReq.post(target).body_json(body) }
+
+priv fn svt_body(state: str) -> str {
+    "{\"state\":\"$state\",\"questions\":{\"q\":{\"type\":\"noul\"}}}"
+}
+
+/// The `detail` entry a refused body is answered with.
+priv fn svt_detail(msg: str, kind: str) -> str {
+    "{\"detail\":[{\"loc\":[\"body\"],\"msg\":${std.json.encode(msg)},\"type\":\"$kind\"}]}"
+}
+
+/// Sends `req` through the HTTP parser and router to the handler, without a socket.
+priv fn svt_call(req: http.TestReq, metrics: Mutex<MetricsRecorder>) -> http.TestRes needs { DecisionBackend, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let config = svt_config()
+    provide { ServerExchange(config, metrics) } { http.call_exchange(req, http.Config { max_body: MAX_BODY_BYTES }) }
+}
+
+priv fn svt_close(move metrics: Mutex<MetricsRecorder>) { MetricsRecorder.close(Mutex.into_inner(move metrics)) }
+
+test "health reports the engine and its prefix cache" {
+    provide { SvtCtlMem, SvtBackend, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty } {
+        let metrics = Mutex.new(MetricsRecorder.new())
+        defer svt_close(move metrics)
+        let res = svt_call(http.TestReq.get("/health"), metrics)
+        assert res.status == 200
+        assert res.content_type() == .Some("application/json")
+        assert res.body_text()? == "{\"status\":\"ok\",\"engine\":\"tusk\",\"model\":\"base-labs/elephant-1\",\"prompt_version\":\"qev-labels-v2\",\"gpu_arch\":\"sm_120\",\"quant_mode\":\"fp8\",\"fp8_outer_vec\":true,\"cpu_embed\":false,\"multimodal\":true,\"attention\":\"block\",\"readout\":\"last\",\"fork_mode\":\"batched\",\"fork_max_abs_diff\":0.25,\"calibration\":\"identity\",\"resident_vram_gib\":1.5,\"vram_budget_gib\":1.863,\"gpu_memory_utilization\":0.5,\"prefix_cache\":{\"entries\":5,\"used_mb\":6,\"max_mb\":7,\"pool_mb\":8,\"hits\":2,\"misses\":1,\"evictions\":4,\"hit_rate\":0.6667}}"
+
+        SvtCtl.set_worker_up(false)
+        let down = svt_call(http.TestReq.get("/health"), metrics)
+        assert down.status == 503
+        assert down.body_text()? == "{\"status\":\"unavailable\",\"error\":\"GPU worker is gone\"}"
+    }
+}
+
+test "models lists the served model, then its sorted aliases" {
+    provide { SvtCtlMem, SvtBackend, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty } {
+        let metrics = Mutex.new(MetricsRecorder.new())
+        defer svt_close(move metrics)
+        let res = svt_call(http.TestReq.get("/v1/models"), metrics)
+        assert res.status == 200
+        let listed: ModelMetadataList = res.json()?
+        let names = [m.name.clone() for m in listed.models]
+        assert names == ["base-labs/elephant-1", "/models/elephant", "elephant", "elephant-1", "jev-latest"]
+        assert listed.models[0].description == "tusk base-labs/elephant-1 decision model (qwen3_5, fp8, block)"
+        assert listed.models[4] == ModelMetadata {
+            name: "jev-latest",
+            description: "alias for base-labs/elephant-1",
+            release_date: "2026-10-21",
+        }
+    }
+}
+
+test "systemone answers with metadata, request id and timing" {
+    provide { SvtCtlMem, SvtBackend, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Fs.Empty } {
+        let metrics = Mutex.new(MetricsRecorder.new())
+        defer svt_close(move metrics)
+        let ask = svt_post("/v1/systemone?debug=1&debias=2", svt_body("s")).header("X-Typesafe-Request-Id", "req-42")
+        let res = svt_call(ask, metrics)
+        assert res.status == 200
+        assert res.body_text()? == "{\"model\":\"base-labs/elephant-1\",\"answers\":{\"q\":{\"type\":\"noul\",\"noul\":0.75}},\"usage\":{\"input_tokens\":7,\"output_tokens\":1},\"qev\":{\"debias\":2}}"
+        assert SvtCtl.last_seen() == (2, true)
+        assert res.header("x-typesafe-request-id") == .Some("req-42")
+        assert res.header("x-tusk-server-time-ms") == .Some("0.00")
+        assert res.header("x-qev-server-time-ms") == .Some("0.00")
+
+        let first = svt_call(svt_post("/v1/systemone", svt_body("s")), metrics)
+        let second = svt_call(svt_post("/v1/systemone", svt_body("s")), metrics)
+        assert SvtCtl.last_seen() == (3, false)
+        let id = first.header("x-typesafe-request-id") ?? ""
+        assert id.len() == 21 && id.starts_with("tusk-") && std.enc.is_lower_hex(id[5..])
+        assert second.header("x-typesafe-request-id") != .Some(id)
+    }
+}
+
+test "systemone reads debug and debias as the Rust server does" {
+    provide { SvtCtlMem, SvtBackend, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty } {
+        let metrics = Mutex.new(MetricsRecorder.new())
+        defer svt_close(move metrics)
+        for (query, debias, debug) in [
+            ("?debug=", 3u64, false),
+            ("?debug=0", 3u64, false),
+            ("?debug=FALSE&debias=0", 1u64, false),
+            ("?debug=yes&other=x&debias=9", 9u64, true),
+        ] {
+            assert svt_call(svt_post("/v1/systemone$query", svt_body("s")), metrics).status == 200
+            assert SvtCtl.last_seen() == (debias, debug)
+        }
+        assert svt_call(svt_post("/v1/systemone?debias=two", svt_body("s")), metrics).body_text()? == "Failed to deserialize query string: invalid query parameter 'debias': expected a whole number"
+        assert svt_call(svt_post("/v1/systemone?debias=1&debias=2", svt_body("s")), metrics).status == 400
+    }
+}
+
+test "systemone refuses bad requests and reports engine failures" {
+    provide { SvtCtlMem, SvtBackend, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty } {
+        let metrics = Mutex.new(MetricsRecorder.new())
+        defer svt_close(move metrics)
+        let malformed = svt_call(svt_post("/v1/systemone", "{\"state\":").header("x-typesafe-request-id", "bad-1"), metrics)
+        assert malformed.status == 422
+        assert malformed.body_text()?.starts_with("{\"detail\":[{\"loc\":[\"body\"],\"msg\":\"invalid JSON: ")
+        assert malformed.body_text()?.ends_with("\"type\":\"json_invalid\"}]}")
+        assert malformed.header("x-typesafe-request-id") == .Some("bad-1")
+        assert malformed.header("x-tusk-server-time-ms") is .Some(_)
+
+        let empty = svt_call(svt_post("/v1/systemone", "{\"state\":\"s\",\"questions\":{}}"), metrics)
+        assert empty.status == 422
+        assert empty.body_text()? == svt_detail("at least one question is required", "value_error")
+
+        let other = "{\"model\":\"gpt\",\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"noul\"}}}"
+        let unknown = svt_call(svt_post("/v1/systemone", other), metrics)
+        assert unknown.status == 404
+        let why = "model \"gpt\" is not served; available: base-labs/elephant-1 plus aliases [\"/models/elephant\", \"base-labs/elephant-1\", \"elephant\", \"elephant-1\", \"jev-latest\"]"
+        assert unknown.body_text()? == "{\"detail\":${std.json.encode(why)}}"
+        assert svt_call(svt_post("/v1/systemone", other.replace("gpt", "")), metrics).status == 200
+        assert svt_call(svt_post("/v1/systemone", other.replace("gpt", "elephant")), metrics).status == 200
+
+        let media = svt_call(svt_post("/v1/systemone", svt_body("media")), metrics)
+        assert media.status == 422
+        assert media.body_text()? == svt_detail("too many images: limit is 4", "value_error")
+        let crash = svt_call(svt_post("/v1/systemone", svt_body("crash")), metrics)
+        assert crash.status == 500
+        assert crash.body_text()? == svt_detail("CUDA error 700", "value_error")
+    }
+}
+
+test "a body over 64 MiB is refused" {
+    provide { SvtCtlMem, SvtBackend, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty } {
+        let metrics = Mutex.new(MetricsRecorder.new())
+        defer svt_close(move metrics)
+        let fits = svt_body("x".repeat(MAX_BODY_BYTES - svt_body("").len()))
+        assert svt_call(svt_post("/v1/systemone", fits), metrics).status == 200
+        assert svt_call(svt_post("/v1/systemone", "$fits "), metrics).status == 413
+    }
+}
+
+test "metrics count every request, including ones no route answers" {
+    provide { SvtCtlMem, SvtBackend, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty } {
+        let metrics = Mutex.new(MetricsRecorder.new())
+        defer svt_close(move metrics)
+        assert svt_call(http.TestReq.get("/health"), metrics).status == 200
+        assert svt_call(svt_post("/v1/systemone", "{"), metrics).status == 422
+        assert svt_call(http.TestReq.get("/nope"), metrics).status == 404
+        let wrong = svt_call(http.TestReq.get("/v1/systemone"), metrics)
+        assert wrong.status == 405 && wrong.header("allow") == .Some("POST")
+
+        let res = svt_call(http.TestReq.get("/metrics"), metrics)
+        assert res.status == 200
+        assert res.content_type() == .Some("text/plain; version=0.0.4; charset=utf-8")
+        let text = res.body_text()?
+        for line in [
+            "tusk_info{model=\"base-labs/elephant-1\",engine=\"tusk\",version=\"0.4.0\",quant=\"fp8\",attention=\"block\",fork_mode=\"batched\",gpu_arch=\"sm_120\"} 1\n",
+            "tusk_requests_total{path=\"/health\",method=\"GET\",status=\"200\"} 1\n",
+            "tusk_requests_total{path=\"/v1/systemone\",method=\"POST\",status=\"422\"} 1\n",
+            "tusk_requests_total{path=\"/v1/systemone\",method=\"GET\",status=\"405\"} 1\n",
+            "tusk_requests_total{path=\"*\",method=\"GET\",status=\"404\"} 1\n",
+            "tusk_request_duration_seconds_bucket{path=\"/health\",le=\"0.005\"} 1\n",
+            "tusk_in_flight 0\n",
+            "tusk_queue_depth 3\n",
+            "tusk_worker_up 1\n",
+            "tusk_prefix_cache_hits_total 2\n",
+            "tusk_prefix_cache_misses_total 1\n",
+            "tusk_prefix_cache_bytes 6291456\n",
+        ] {
+            assert text.contains(line)
+        }
+
+        SvtCtl.set_worker_up(false)
+        let down = svt_call(http.TestReq.get("/metrics"), metrics).body_text()?
+        assert down.contains("tusk_worker_up 0\n")
+        assert !down.contains("tusk_prefix_cache_")
+        assert down.contains("tusk_requests_total{path=\"/metrics\",method=\"GET\",status=\"200\"} 1\n")
+    }
+}
+
+/// Sends `head` and `body` to the server on `port` as one HTTP/1.1 request and returns the whole
+/// reply, or "failed" when the connection broke.
+priv fn svt_fetch(port: u16, head: str, body: str) -> str needs { std.sys.Net } {
+    try {
+        let conn = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move conn)
+        let text = "$head HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        std.sys.Net.send(conn, text)?
+        let reply = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(conn, mut reply, 65_536)? > 0 {}
+        reply.to_str()?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => "failed",
+    }
+}
+
+test "a bound server answers over TCP and runs decisions side by side" {
+    provide { SvtCtlMem, SvtBackend, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Two decisions can only overlap where two workers can run.
+        let overlap = http.WorkerPool.max_workers() >= 2
+        let config = svt_config()
+        let metrics = Mutex.new(MetricsRecorder.new())
+        defer svt_close(move metrics)
+        let (server, handle) = bind_http(config.host, config.port)?
+        defer handle.release()
+        let port = handle.port()
+        assert port != 0
+        let replies = scope {
+            let client = fork {
+                let state = if overlap { "together" } else { "s" }
+                let (a, b) = all {
+                    svt_fetch(port, "POST /v1/systemone", svt_body(state)),
+                    svt_fetch(port, "POST /v1/systemone", svt_body(state)),
+                }
+                let replies = [a, b, svt_fetch(port, "GET /health", ""), svt_fetch(port, "HEAD /health", ""), svt_fetch(port, "GET /nope", ""), svt_fetch(port, "GET /metrics", ""), svt_fetch(port, "POST /v1/systemone", svt_body("x".repeat(2_097_152)))]
+                handle.shutdown()
+                replies
+            }
+            let served = try serve_bound(move server, config, metrics)
+            let replies = std.tasks.Task.join_ok(move client)
+            assert served is .Ok(_)
+            replies
+        }
+        for i in 0..2 {
+            assert replies[i].starts_with("HTTP/1.1 200 OK\r\n")
+            assert replies[i].contains("x-typesafe-request-id: tusk-")
+            assert replies[i].contains("x-tusk-server-time-ms: ")
+            assert replies[i].ends_with(",\"qev\":{\"debias\":3}}")
+        }
+        assert replies[2].contains("Content-Type: application/json\r\n")
+        assert replies[2].contains("{\"status\":\"ok\"")
+        assert replies[3].starts_with("HTTP/1.1 200 OK\r\n") && replies[3].ends_with("\r\n\r\n")
+        assert replies[4].starts_with("HTTP/1.1 404 ")
+        assert replies[5].contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n")
+        assert replies[5].contains("tusk_requests_total{path=\"/v1/systemone\",method=\"POST\",status=\"200\"} 2\n")
+        assert replies[5].contains("tusk_requests_total{path=\"*\",method=\"GET\",status=\"404\"} 1\n")
+        assert replies[6].starts_with("HTTP/1.1 200 OK\r\n")
+    }
+}
+
+test "a bind address must be an IPv4 address" {
+    provide { std.sys.Net.Live } {
+        let why = try {
+            let (server, handle) = bind_http("localhost", 8000)?
+            server.close()
+            handle.release()
+            ""
+        } catch { ServeError { msg } => msg.clone() }
+        assert why == "invalid bind address localhost:8000"
+    }
+}
+
+test "aliases cover the short names of the model" {
+    let names = build_model_aliases("base-labs/elephant-1-mini", "./raw", ["  extra ", " ", "jev-latest"]).items()
+    names.sort()
+    assert names == ["./raw", "base-labs/elephant-1-mini", "elephant", "elephant-1-mini", "extra", "jev-latest"]
+
+    // No short name after a trailing slash, and no stem before a leading dash.
+    assert build_model_aliases("dir/", "dir/", []).len() == 2
+    assert build_model_aliases("-x", "-x", []).len() == 2
+    assert build_model_aliases("plain", "plain", []).len() == 2
+}

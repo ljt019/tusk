@@ -1,0 +1,210 @@
+/// Entry point for the `tusk` inference CLI and HTTP server.
+namespace tusk
+
+priv struct MainError {
+    msg: str
+}
+
+@derive(std.Json)
+priv struct AskOutput {
+    model: str
+    answers: Map<str, Answer>
+    usage: Usage
+    qev: std.json.Value
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } fails { MainError } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail MainError { msg: "failed to write stdout: $kind" }
+    }
+}
+
+priv fn read_ask_input(input: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { MainError } {
+    if input == "-" {
+        try {
+            let bytes = std.sys.Stdio.read_all_bytes(MAX_BODY_BYTES)?
+            bytes.into_vec()
+        } catch {
+            std.sys.IoError { kind, .. } => fail MainError { msg: "failed to read stdin: $kind" }
+        }
+    } else {
+        try {
+            std.sys.Fs.read(input)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail MainError { msg: "failed to read $input: $kind" }
+        }
+    }
+}
+
+priv fn run_serve_cmd(
+    eargs: EngineCliConfig,
+    host: str,
+    port: u16,
+    model_name: Option<str>,
+    aliases: Vec<str>,
+    debias: u64,
+    max_batch_requests: u64,
+)
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { MainError } {
+    let engine = match move (try ElephantEngine.load(EngineConfig.from_cli(eargs))) {
+        .Ok(e) => e,
+        .Err(e) => fail MainError { msg: e.msg },
+    }
+    let resolved_model = match model_name {
+        .Some(name) => name.clone(),
+        .None => eargs.model_spec.clone(),
+    }
+    let alias_set = build_model_aliases(resolved_model, eargs.model_spec, aliases)
+    let config = ServerConfig {
+        host: host.clone(),
+        port,
+        model_name: resolved_model,
+        aliases: alias_set,
+        default_debias: std.num.max<u64>(debias, 1),
+        tusk_version: TUSK_VERSION.clone(),
+    }
+    let metrics = Mutex.new(MetricsRecorder.new())
+    let served = try serve_with_scheduler(move engine, std.num.max<u64>(max_batch_requests, 1), config, metrics)
+    MetricsRecorder.close(Mutex.into_inner(move metrics))
+    if move served is .Err(e) { fail MainError { msg: e.msg } }
+}
+
+priv fn run_ask_cmd(eargs: EngineCliConfig, input: str, debias: u64, debug: bool)
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { MainError } {
+    let raw = read_ask_input(input)?
+    let req = match move (try SystemOneRequest.from_json(raw)) {
+        .Ok(r) => r,
+        .Err(e) => fail MainError { msg: "failed to parse SystemOneRequest JSON: ${e.message()}" },
+    }
+    let engine = match move (try ElephantEngine.load(EngineConfig.from_cli(eargs))) {
+        .Ok(e) => e,
+        .Err(e) => fail MainError { msg: e.msg },
+    }
+    let result = try engine.decide(move req, std.num.max<u64>(debias, 1), debug)
+    engine.close()
+    let reply = match move result {
+        .Ok(r) => r,
+        .Err(e) => fail MainError { msg: e.msg },
+    }
+    let out = AskOutput {
+        model: eargs.model_spec.clone(),
+        answers: reply.response.answers,
+        usage: reply.response.usage,
+        qev: reply.meta,
+    }
+    write_stdout_line(std.json.encode_pretty(out))?
+}
+
+priv fn run_bench_cmd(eargs: EngineCliConfig, iters: u64, warmup: u64, no_vision_bench: bool)
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { MainError } {
+    let engine = match move (try ElephantEngine.load(EngineConfig.from_cli(eargs))) {
+        .Ok(e) => e,
+        .Err(e) => fail MainError { msg: e.msg },
+    }
+    let result = try run_bench(mut engine, std.num.max<u64>(iters, 1), warmup, !no_vision_bench)
+    engine.close()
+    if move result is .Err(e) { fail MainError { msg: e.msg } }
+}
+
+priv fn run_verify_cmd(eargs: EngineCliConfig, oracle: Option<str>, max_logit_tol: f64, max_prob_tol: f64)
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { MainError } {
+    let engine = match move (try ElephantEngine.load(EngineConfig.from_cli(eargs))) {
+        .Ok(e) => e,
+        .Err(e) => fail MainError { msg: e.msg },
+    }
+    let result = try run_verify(mut engine, oracle, max_logit_tol, max_prob_tol)
+    engine.close()
+    if move result is .Err(e) { fail MainError { msg: e.msg } }
+}
+
+priv fn run_tune_gemm_cmd(device: i32, out: Option<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tusk_gpu.CudaSys } fails { MainError } {
+    let rt = match move (try tusk_gpu.init_device(device)) {
+        .Ok(r) => r,
+        .Err(e) => fail MainError { msg: e.msg },
+    }
+    defer rt.close()
+    let bundle = match move (try KernelBundle.load(rt)) {
+        .Ok(b) => b,
+        .Err(e) => fail MainError { msg: e.msg },
+    }
+    defer bundle.close(rt)
+    let id = match move (try tune_device_id(rt)) {
+        .Ok(d) => d,
+        .Err(e) => fail MainError { msg: e.msg },
+    }
+    std.sys.Stdio.eprintln("tuning W8A8 GEMMs on ${id.name} (${rt.info.arch}, driver ${id.driver})")
+    let table = match move (try run_tune_gemm(rt, bundle.kernels, { line => std.sys.Stdio.eprintln(line) })) {
+        .Ok(t) => t,
+        .Err(e) => fail MainError { msg: e.msg },
+    }
+    let path = out ?? tune_cache_path(id)
+    if (try save_tune_file(table, path)) is .Err(e) { fail MainError { msg: e.msg } }
+    write_stdout_line(path)?
+}
+
+priv fn run_cli(args: [str]) -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } {
+    let cmd = match move (try parse_cli(args)) {
+        .Ok(c) => c,
+        .Err(CliError { msg, show_help, show_version }) => {
+            if show_version {
+                if (try write_stdout_line("tusk $TUSK_VERSION")) is .Err(e) {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    return 1u8
+                }
+                return 0u8
+            }
+            if show_help && msg.is_empty() {
+                if (try write_stdout_line(cli_usage())) is .Err(e) {
+                    std.sys.Stdio.eprintln("error: ${e.msg}")
+                    return 1u8
+                }
+                return 0u8
+            }
+            if !msg.is_empty() { std.sys.Stdio.eprintln("error: $msg") }
+            if show_help { std.sys.Stdio.eprintln(cli_usage()) }
+            return 2u8
+        }
+    }
+    let res = match move cmd {
+        .Serve { engine, host, port, model_name, aliases, debias, max_batch_requests } =>
+            try run_serve_cmd(engine, host, port, model_name, aliases, debias, max_batch_requests),
+        .Ask { engine, input, debias, debug } => try run_ask_cmd(engine, input, debias, debug),
+        .Bench { engine, iters, warmup, no_vision_bench } =>
+            try run_bench_cmd(engine, iters, warmup, no_vision_bench),
+        .Verify { engine, oracle, max_logit_tol, max_prob_tol } =>
+            try run_verify_cmd(engine, oracle, max_logit_tol, max_prob_tol),
+        .TuneGemm { device, out } => try run_tune_gemm_cmd(device, out),
+    }
+    match move res {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.msg}")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tusk_gpu.CudaSys } {
+        run_cli(std.os.args())
+    }
+}

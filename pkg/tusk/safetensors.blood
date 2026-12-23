@@ -1,0 +1,514 @@
+/// Safetensors checkpoints: the header index, uploads to the GPU, and BF16 tensors read from disk
+/// on demand.
+namespace tusk
+
+/// Why a checkpoint could not be read or uploaded.
+pub struct WeightsError {
+    pub msg: str
+}
+
+/// Where a tensor's bytes are.
+pub struct TensorLoc {
+    /// Index of the shard file in the store.
+    pub shard: u64
+    /// From the start of the shard file.
+    pub offset: u64
+    /// In bytes.
+    pub len: u64
+    pub shape: Vec<u64>
+    /// As the header spells it, e.g. `"BF16"`.
+    pub dtype: str
+}
+
+priv const MAX_HEADER_BYTES: u64 = 100 * 1024 * 1024
+priv const UPLOAD_CHUNK_BYTES: u64 = 32 * 1024 * 1024
+priv const ST_BF16_BYTES: u64 = 2
+/// Vocabulary rows that one worker reads and scores at a time.
+priv const MASS_CHUNK_ROWS: u64 = 256
+
+priv fn unreadable(path: str, kind: std.sys.IoKind) -> WeightsError {
+    WeightsError { msg: "failed to read $path: $kind" }
+}
+
+priv fn open_for_read(path: str) -> std.os.Fd needs { std.sys.Fs } fails { WeightsError } {
+    try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { kind, .. } => fail unreadable(path, kind) }
+}
+
+/// Element count of `loc`, which must be BF16.
+priv fn bf16_elems(loc: TensorLoc) -> u64 fails { WeightsError } {
+    if loc.dtype != "BF16" || loc.len % ST_BF16_BYTES != 0 {
+        fail WeightsError { msg: "expected a BF16 tensor, got ${loc.len} bytes of ${loc.dtype}" }
+    }
+    loc.len / ST_BF16_BYTES
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tensors left on disk
+// ---------------------------------------------------------------------------------------------
+
+/// A BF16 tensor left on disk. It is a plain value with no open file, so it can be stored and shared
+/// between threads. For many reads, `open` it once and pass the descriptor to `read_bytes`, which
+/// any number of threads may do at the same time.
+pub struct FileTensor {
+    /// The shard file.
+    pub path: str
+    /// Byte offset of element 0 in the shard.
+    pub offset: u64
+    pub elems: u64
+}
+
+/// Opens the shard. Close the result with `std.sys.Fs.close_quiet`.
+pub fn FileTensor.open(t: FileTensor) -> std.os.Fd needs { std.sys.Fs } fails { WeightsError } {
+    open_for_read(t.path)?
+}
+
+/// Replaces `into` with the little-endian bytes of `count` elements from `elem_off`. `fd` comes from
+/// `open`; its file position is neither used nor moved.
+pub fn FileTensor.read_bytes(
+    t: FileTensor, fd: std.os.Fd, elem_off: u64, count: u64, mut into: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { WeightsError } {
+    if elem_off > t.elems || count > t.elems - elem_off {
+        fail WeightsError { msg: "tensor read of $count elements at $elem_off exceeds ${t.elems} elements" }
+    }
+    read_exact_into(fd, t.path, t.offset + elem_off * ST_BF16_BYTES, count * ST_BF16_BYTES, mut into)?
+}
+
+/// Replaces `into` with exactly `len` bytes of `fd` from `at`.
+priv fn read_exact_into(
+    fd: std.os.Fd, path: str, at: u64, len: u64, mut into: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { WeightsError } {
+    into.clear()
+    let got = try { std.sys.Fs.read_at(fd, at, len, mut into)? } catch {
+        std.sys.IoError { kind, .. } => fail unreadable(path, kind)
+    }
+    if got != len { fail WeightsError { msg: "failed to read $path: file ends at ${at + got}" } }
+}
+
+/// The raw BF16 bits of `count` elements from `elem_off`.
+pub fn FileTensor.read_bf16_at(
+    t: FileTensor, elem_off: u64, count: u64,
+) -> Vec<u16> needs { std.sys.Fs } fails { WeightsError } {
+    // Checked before allocating, so a wild `count` fails instead of exhausting memory.
+    if count > t.elems {
+        fail WeightsError { msg: "tensor read of $count elements exceeds ${t.elems} elements" }
+    }
+    let out: Vec<u16> = Vec.filled(count, 0)
+    t.read_bf16_into(elem_off, mut out)?
+    out
+}
+
+/// Fills `dst` with the raw BF16 bits of the elements from `elem_off`.
+pub fn FileTensor.read_bf16_into(
+    t: FileTensor, elem_off: u64, mut dst: [u16],
+) needs { std.sys.Fs } fails { WeightsError } {
+    let fd = t.open()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    t.read_bytes(fd, elem_off, dst.len(), mut bytes)?
+    let src = bytes.view_of()
+    for i in 0..dst.len() { dst[i] = std.bytes.load_u16_le(src, i * ST_BF16_BYTES) }
+}
+
+/// The full `lm_head.weight` (`[vocab_size, hidden_size]` BF16) on disk, read only for debug output.
+pub struct CpuLmHead {
+    pub table: FileTensor
+    pub vocab_size: u64
+    pub hidden_size: u64
+}
+
+/// `ln(sum(exp(x)))` over the values seen so far is `max + ln(sum)`.
+@derive(Copy)
+priv struct LogSum {
+    max: f64
+    sum: f64
+}
+
+priv const LOG_SUM_EMPTY: LogSum = LogSum { max: std.f64.NEG_INFINITY, sum: 0.0 }
+
+priv fn log_sum_push(mut s: LogSum, x: f64) {
+    if x > s.max {
+        s.sum = s.sum * (s.max - x).exp() + 1.0
+        s.max = x
+    } else {
+        s.sum += (x - s.max).exp()
+    }
+}
+
+priv fn log_sum_merge(a: LogSum, b: LogSum) -> LogSum {
+    if a.max == std.f64.NEG_INFINITY {
+        b
+    } else if b.max == std.f64.NEG_INFINITY {
+        a
+    } else if a.max >= b.max {
+        LogSum { max: a.max, sum: a.sum + b.sum * (b.max - a.max).exp() }
+    } else {
+        LogSum { max: b.max, sum: b.sum + a.sum * (a.max - b.max).exp() }
+    }
+}
+
+/// Share of the full-vocabulary probability that falls on the slots:
+/// `exp(logsumexp(slot_logits) - logsumexp(all logits))`, in `0..=1`. Scores every vocabulary row on
+/// the CPU, in parallel; the result does not depend on the number of threads.
+pub fn CpuLmHead.compute_allowed_mass(
+    head: CpuLmHead, h_f32: [f32], slot_logits: [f64],
+) -> f64 needs { std.sys.Fs, std.tasks.Tasks } fails { WeightsError } {
+    let hidden = head.hidden_size
+    if h_f32.len() != hidden {
+        fail WeightsError { msg: "hidden state has ${h_f32.len()} values, lm_head takes $hidden" }
+    }
+    if head.vocab_size.saturating_mul(hidden) != head.table.elems {
+        fail WeightsError {
+            msg: "lm_head holds ${head.table.elems} elements, not ${head.vocab_size} x $hidden"
+        }
+    }
+    let chunks = (head.vocab_size + MASS_CHUNK_ROWS - 1) / MASS_CHUNK_ROWS
+    let workers = std.num.min<u64>(std.tasks.Tasks.width(), chunks)
+    let fd = head.table.open()?
+    defer std.sys.Fs.close_quiet(move fd)
+    // Workers keep one sum per chunk, and the merge below runs in chunk order, so how the chunks
+    // are divided cannot change the rounding.
+    let parts = std.tasks.run_workers(workers) { w =>
+        try score_chunks(head, fd, h_f32, w * chunks / workers, (w + 1) * chunks / workers)
+    }
+    let all = LOG_SUM_EMPTY
+    for part in parts {
+        match part {
+            .Ok(sums) => for s in sums { all = log_sum_merge(all, s) },
+            .Err(e) => fail WeightsError { msg: e.msg.clone() },
+        }
+    }
+    let lse_all = all.max + all.sum.ln()
+
+    let slot_max = std.f64.NEG_INFINITY
+    for z in slot_logits { slot_max = slot_max.max(z) }
+    let slot_sum = 0.0f64
+    for z in slot_logits { slot_sum += (z - slot_max).exp() }
+    let lse_slot = slot_max + slot_sum.ln()
+    (lse_slot - lse_all).exp().clamp(0.0, 1.0)
+}
+
+/// The sum of each chunk of rows in `first..end`.
+priv fn score_chunks(
+    head: CpuLmHead, fd: std.os.Fd, h: [f32], first: u64, end: u64,
+) -> Vec<LogSum> needs { std.sys.Fs } fails { WeightsError } {
+    let row_bytes = h.len() * ST_BF16_BYTES
+    let out: Vec<LogSum> = Vec.with_capacity(end - first)
+    let bytes = std.bytes.Bytes.new()
+    for chunk in first..end {
+        let row0 = chunk * MASS_CHUNK_ROWS
+        let rows = std.num.min<u64>(head.vocab_size - row0, MASS_CHUNK_ROWS)
+        head.table.read_bytes(fd, row0 * h.len(), rows * h.len(), mut bytes)?
+        let src = bytes.view_of()
+        let sum = LOG_SUM_EMPTY
+        for r in 0..rows { log_sum_push(mut sum, dot_bf16(h, src[r * row_bytes..(r + 1) * row_bytes]).to_f64()) }
+        out.push(sum)
+    }
+    out
+}
+
+/// `h . row` in `f32`, summed left to right as the Rust engine does. `row` is little-endian BF16.
+priv fn dot_bf16(h: [f32], row: [u8]) -> f32 {
+    let dot = 0.0f32
+    for i in 0..h.len() { dot += h[i] * tusk_gpu.bf16_to_f32(std.bytes.load_u16_le(row, i * ST_BF16_BYTES)) }
+    dot
+}
+
+// ---------------------------------------------------------------------------------------------
+// The checkpoint
+// ---------------------------------------------------------------------------------------------
+
+/// An open checkpoint: its shard files and the index of every tensor in them.
+pub linear struct SafetensorsStore {
+    priv paths: Vec<str>
+    priv files: Vec<std.os.Fd>
+    priv index: Map<str, TensorLoc>
+    /// Reused by every upload.
+    priv staging: std.bytes.Bytes
+}
+
+/// Opens `model.safetensors`, or else the shards that `model.safetensors.index.json` lists, in
+/// `model_dir`, and checks every header entry against its file. `close` the result.
+pub fn SafetensorsStore.open(model_dir: str) -> SafetensorsStore needs { std.sys.Fs } fails { WeightsError } {
+    let paths = shard_paths(model_dir)?
+    let files: Vec<std.os.Fd> = Vec.new_linear()
+    let index: Map<str, TensorLoc> = Map.new()
+    for shard in 0..paths.len() {
+        match move (try open_shard(paths[shard], shard, mut index)) {
+            .Ok(fd) => files.push_linear(move fd),
+            .Err(e) => {
+                close_all(move files)
+                fail e
+            }
+        }
+    }
+    SafetensorsStore { paths, files, index, staging: std.bytes.Bytes.new() }
+}
+
+/// Closes the shard files.
+pub fn SafetensorsStore.close(move store: SafetensorsStore) needs { std.sys.Fs } {
+    let SafetensorsStore { paths: _, files, index: _, staging: _ } = move store
+    close_all(move files)
+}
+
+priv fn close_all(move files: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    files.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn shard_paths(model_dir: str) -> Vec<str> needs { std.sys.Fs } fails { WeightsError } {
+    let single = std.path.join(model_dir, "model.safetensors")
+    if path_kind(single) is .Some(_) { return [single] }
+    let index_path = std.path.join(model_dir, "model.safetensors.index.json")
+    if path_kind(index_path) is .None {
+        fail WeightsError {
+            msg: "neither model.safetensors nor model.safetensors.index.json found in $model_dir"
+        }
+    }
+    let json = try { std.sys.Fs.read(index_path)? } catch { std.sys.IoError { kind, .. } => fail unreadable(index_path, kind) }
+    let names = match move (try parse_shard_names(json)) {
+        .Ok(names) => names,
+        .Err(e) => fail WeightsError { msg: "failed to parse $index_path: ${e.format()}" },
+    }
+    let paths: Vec<str> = []
+    for name in names { paths.push(std.path.join(model_dir, name)) }
+    paths
+}
+
+/// The distinct shard names in `weight_map`, sorted.
+priv fn parse_shard_names(json: [u8]) -> Vec<str> fails { std.json.Bad } {
+    let seen: Set<str> = Set.new()
+    let names: Vec<str> = []
+    let weight_map = std.json.Cursor.new(json).field("weight_map")?
+    while weight_map.next_field()? is .Some(f) {
+        let name = f.value.as_str()?
+        if seen.insert(name.clone()) { names.push(name) }
+    }
+    names.sort()
+    names
+}
+
+priv fn open_shard(
+    path: str, shard: u64, mut index: Map<str, TensorLoc>,
+) -> std.os.Fd needs { std.sys.Fs } fails { WeightsError } {
+    let fd = open_for_read(path)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    index_shard(fd, path, shard, mut index)?
+    fd
+}
+
+/// Adds every tensor in the header of `fd` to `index`.
+priv fn index_shard(
+    fd: std.os.Fd, path: str, shard: u64, mut index: Map<str, TensorLoc>,
+) needs { std.sys.Fs } fails { WeightsError } {
+    let file_len = try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { kind, .. } => fail unreadable(path, kind) }
+    if file_len < 8 { fail WeightsError { msg: "safetensors shard $path is truncated (<8 bytes)" } }
+    let header = std.bytes.Bytes.new()
+    read_exact_into(fd, path, 0, 8, mut header)?
+    let header_len = std.bytes.load_u64_le(header, 0)
+    if header_len > MAX_HEADER_BYTES || header_len > file_len - 8 {
+        fail WeightsError { msg: "safetensors shard $path has invalid header length $header_len" }
+    }
+    read_exact_into(fd, path, 8, header_len, mut header)?
+    let entries = match move (try parse_header(header)) {
+        .Ok(entries) => entries,
+        .Err(e) => fail WeightsError { msg: "invalid safetensors header in $path: ${e.format()}" },
+    }
+    let data_base = 8 + header_len
+    for e in entries {
+        let HeaderEntry { name, dtype, shape, start, end } = e
+        if start > end || end > file_len - data_base {
+            fail WeightsError { msg: "tensor $name offsets $start..$end out of bounds in $path" }
+        }
+        let expected = tensor_bytes(name, shape, dtype)?
+        if end - start != expected {
+            fail WeightsError {
+                msg: "tensor $name byte length ${end - start} != expected $expected ($shape $dtype)"
+            }
+        }
+        index.insert(
+            name.clone(),
+            TensorLoc { shard, offset: data_base + start, len: expected, shape: shape.clone(), dtype: dtype.clone() },
+        )
+    }
+}
+
+/// One tensor as the header states it. `start..end` counts from the end of the header.
+priv struct HeaderEntry {
+    name: str
+    dtype: str
+    shape: Vec<u64>
+    start: u64
+    end: u64
+}
+
+priv fn parse_header(json: [u8]) -> Vec<HeaderEntry> fails { std.json.Bad } {
+    let entries: Vec<HeaderEntry> = []
+    let root = std.json.Cursor.new(json)
+    while root.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if name == "__metadata__" { continue }
+        let field = f.value.field("data_offsets")?
+        let offsets: Vec<u64> = field.decode()?
+        if offsets.len() != 2 {
+            fail std.json.Bad { at: field.offset(), field: .Some("data_offsets"), expected: "2 offsets", found: .OpenList }
+        }
+        entries.push(HeaderEntry {
+            name,
+            dtype: f.value.field("dtype")?.as_str()?,
+            shape: f.value.field("shape")?.decode()?,
+            start: offsets[0],
+            end: offsets[1],
+        })
+    }
+    if !root.at_end() {
+        fail std.json.Bad { at: root.offset(), expected: "the end of the header", found: .Other }
+    }
+    entries
+}
+
+priv fn tensor_bytes(name: str, shape: [u64], dtype: str) -> u64 fails { WeightsError } {
+    let bytes: u64 = match dtype {
+        "BOOL" | "U8" | "I8" | "F8_E5M2" | "F8_E4M3" => 1,
+        "I16" | "U16" | "F16" | "BF16" => 2,
+        "I32" | "U32" | "F32" => 4,
+        "I64" | "U64" | "F64" => 8,
+        _ => fail WeightsError { msg: "tensor $name has unsupported safetensors dtype $dtype" },
+    }
+    for d in shape {
+        bytes = bytes.checked_mul(d) ?? fail WeightsError { msg: "tensor $name shape overflows" }
+    }
+    bytes
+}
+
+pub fn SafetensorsStore.has(store: SafetensorsStore, name: str) -> bool { store.index.contains(name) }
+
+/// Every tensor name, in header order.
+pub fn SafetensorsStore.all_keys(store: SafetensorsStore) -> Vec<str> { store.index.keys() }
+
+pub fn SafetensorsStore.tensor_loc(store: SafetensorsStore, name: str) -> TensorLoc fails { WeightsError } {
+    store.index.get(name) ?? fail WeightsError { msg: "missing tensor $name in checkpoint" }
+}
+
+/// The BF16 tensor `name`, left on disk, and its shape. It stays readable after the store closes.
+pub fn SafetensorsStore.file_tensor(
+    store: SafetensorsStore, name: str,
+) -> (FileTensor, Vec<u64>) fails { WeightsError } {
+    let loc = store.tensor_loc(name)?
+    let elems = bf16_elems(loc)?
+    (FileTensor { path: store.paths[loc.shard].clone(), offset: loc.offset, elems }, loc.shape.clone())
+}
+
+/// Copies the BF16 tensor at `loc` to the elements of `dst` from `elem_off`, complete on return.
+pub fn SafetensorsStore.stream_bf16_into(
+    mut store: SafetensorsStore,
+    loc: TensorLoc,
+    stream: tusk_gpu.Stream,
+    dst: tusk_gpu.DeviceView,
+    elem_off: u64,
+) needs { std.sys.Fs, tusk_gpu.CudaSys } fails { WeightsError } {
+    let elems = bf16_elems(loc)?
+    try {
+        let room = dst.slice_elems(ST_BF16_BYTES, elem_off, elems)?
+        let done: u64 = 0
+        while done < loc.len {
+            let len = std.num.min<u64>(loc.len - done, UPLOAD_CHUNK_BYTES)
+            read_exact_into(
+                store.files.view_linear()[loc.shard],
+                store.paths[loc.shard],
+                loc.offset + done,
+                len,
+                mut store.staging,
+            )?
+            tusk_gpu.write_bytes(stream, store.staging, room.slice_bytes(done, len)?)?
+            stream.synchronize()?
+            done += len
+        }
+    } catch {
+        tusk_gpu.GpuError { msg } => fail WeightsError { msg: "uploading a tensor: $msg" }
+        WeightsError { msg } => fail WeightsError { msg }
+    }
+}
+
+priv fn alloc_bf16(
+    rt: tusk_gpu.GpuRuntime, stream: tusk_gpu.Stream, elems: u64,
+) -> tusk_gpu.DeviceBuf needs { tusk_gpu.CudaSys } fails { WeightsError } {
+    try { tusk_gpu.alloc_zeros(rt, stream, elems * ST_BF16_BYTES)? } catch {
+        tusk_gpu.GpuError { msg } => fail WeightsError { msg }
+    }
+}
+
+/// A new device copy of the BF16 tensor `name`.
+pub fn SafetensorsStore.upload_bf16(
+    mut store: SafetensorsStore, rt: tusk_gpu.GpuRuntime, name: str, stream: tusk_gpu.Stream,
+) -> tusk_gpu.DeviceBuf needs { std.sys.Fs, tusk_gpu.CudaSys } fails { WeightsError } {
+    let loc = store.tensor_loc(name)?
+    let buf = alloc_bf16(rt, stream, bf16_elems(loc)?)?
+    errdefer tusk_gpu.free_buf(rt, move buf)
+    store.stream_bf16_into(loc, stream, buf.view_all(), 0)?
+    buf
+}
+
+/// Row-wise concatenation of 2D tensors that share their column count.
+priv struct ConcatPlan {
+    locs: Vec<TensorLoc>
+    rows: u64
+    cols: u64
+}
+
+priv fn plan_concat(store: SafetensorsStore, names: [str]) -> ConcatPlan fails { WeightsError } {
+    let plan = ConcatPlan { locs: [], rows: 0, cols: 0 }
+    for name in names {
+        let loc = store.tensor_loc(name)?
+        let _ = bf16_elems(loc)?
+        if loc.shape.len() != 2 {
+            fail WeightsError { msg: "expected a 2D linear tensor for $name, got ${loc.shape}" }
+        }
+        if plan.locs.is_empty() { plan.cols = loc.shape[1] }
+        if loc.shape[1] != plan.cols {
+            fail WeightsError {
+                msg: "mismatched in_features concatenating $name: ${plan.cols} vs ${loc.shape[1]}"
+            }
+        }
+        plan.rows += loc.shape[0]
+        plan.locs.push(loc)
+    }
+    if plan.locs.is_empty() { fail WeightsError { msg: "no tensors to concatenate" } }
+    plan
+}
+
+priv fn stream_concat(
+    mut store: SafetensorsStore, plan: ConcatPlan, stream: tusk_gpu.Stream, dst: tusk_gpu.DeviceView,
+) needs { std.sys.Fs, tusk_gpu.CudaSys } fails { WeightsError } {
+    let elem_off: u64 = 0
+    for loc in plan.locs {
+        store.stream_bf16_into(loc, stream, dst, elem_off)?
+        elem_off += loc.len / ST_BF16_BYTES
+    }
+}
+
+/// Stacks the BF16 `[out_i, in]` tensors `names` into the start of `staging`, growing it when it is
+/// too small, and returns `(sum of out_i, in)`.
+pub fn SafetensorsStore.upload_bf16_concat(
+    mut store: SafetensorsStore,
+    rt: tusk_gpu.GpuRuntime,
+    names: [str],
+    stream: tusk_gpu.Stream,
+    mut staging: tusk_gpu.DeviceBuf,
+) -> (u64, u64) needs { std.sys.Fs, tusk_gpu.CudaSys } fails { WeightsError } {
+    let plan = plan_concat(store, names)?
+    try { tusk_gpu.grow(rt, stream, mut staging, plan.rows * plan.cols * ST_BF16_BYTES)? } catch {
+        tusk_gpu.GpuError { msg } => fail WeightsError { msg }
+    }
+    stream_concat(mut store, plan, stream, staging.view_all())?
+    (plan.rows, plan.cols)
+}
+
+/// `upload_bf16_concat` into a new buffer of exactly the stacked size.
+pub fn SafetensorsStore.upload_bf16_concat_new(
+    mut store: SafetensorsStore, rt: tusk_gpu.GpuRuntime, names: [str], stream: tusk_gpu.Stream,
+) -> (tusk_gpu.DeviceBuf, u64, u64) needs { std.sys.Fs, tusk_gpu.CudaSys } fails { WeightsError } {
+    let plan = plan_concat(store, names)?
+    let buf = alloc_bf16(rt, stream, plan.rows * plan.cols)?
+    errdefer tusk_gpu.free_buf(rt, move buf)
+    stream_concat(mut store, plan, stream, buf.view_all())?
+    (buf, plan.rows, plan.cols)
+}

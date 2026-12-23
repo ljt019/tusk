@@ -1,0 +1,675 @@
+namespace tusk
+
+// These run on CUDA device 0, or are plain arithmetic.
+
+/// A device with the kernels loaded. Buffers from `put_*` and `zeros` last until `close`.
+priv struct GotRig {
+    rt: tusk_gpu.GpuRuntime
+    stream: tusk_gpu.Stream
+    bundle: KernelBundle
+    made: Vec<tusk_gpu.DeviceBuf>
+}
+
+priv fn GotRig.open() -> GotRig needs { std.sys.Env, std.sys.Fs, tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let rt = tusk_gpu.init_device(0)?
+    let stream = rt.new_stream()?
+    let bundle = KernelBundle.load(rt)?
+    GotRig { rt, stream, bundle, made: [] }
+}
+
+priv fn GotRig.close(move r: GotRig) needs { tusk_gpu.CudaSys } {
+    let GotRig { rt, stream, bundle, made } = move r
+    free_all(rt, move made)
+    bundle.close(rt)
+    stream.close()
+    rt.close()
+}
+
+priv fn GotRig.keep(mut r: GotRig, move buf: tusk_gpu.DeviceBuf) -> tusk_gpu.DeviceView {
+    let view = buf.view_all()
+    r.made.push(move buf)
+    view
+}
+
+priv fn GotRig.zeros(
+    mut r: GotRig, bytes: u64,
+) -> tusk_gpu.DeviceView needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    r.keep(tusk_gpu.alloc_zeros(r.rt, r.stream, bytes)?)
+}
+
+priv fn GotRig.put_bf16(
+    mut r: GotRig, data: [u16],
+) -> tusk_gpu.DeviceView needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    r.keep(tusk_gpu.upload_u16(r.rt, r.stream, data)?)
+}
+
+priv fn GotRig.put_f32(
+    mut r: GotRig, data: [f32],
+) -> tusk_gpu.DeviceView needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    r.keep(tusk_gpu.upload_f32(r.rt, r.stream, data)?)
+}
+
+priv fn GotRig.put_i32(
+    mut r: GotRig, data: [i32],
+) -> tusk_gpu.DeviceView needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    r.keep(tusk_gpu.upload_i32(r.rt, r.stream, data)?)
+}
+
+/// INT8 bytes and scales of random `[rows, k]` BF16 rows.
+priv fn GotRig.put_int8(
+    mut r: GotRig, seed: u64, scale: f32, rows: u64, k: u64,
+) -> (tusk_gpu.DeviceView, tusk_gpu.DeviceView) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let x = r.put_bf16(tune_bf16(rows * k, seed, scale))?
+    let q = r.zeros(rows * k)?
+    let scales = r.zeros(rows * F32_BYTES)?
+    hadamard_quantize_rows_int8(r.bundle.kernels, x, q, scales, rows, rows, k, r.stream)?
+    (q, scales)
+}
+
+/// Whether `got` is `want` up to BF16 rounding, with room for a few roundings.
+priv fn got_close(got: f64, want: f64) -> bool { (got - want).abs() <= 0.012 * want.abs() + 0.001 }
+
+priv fn got_f64(bits: u16) -> f64 { tusk_gpu.bf16_to_f32(bits).to_f64() }
+
+priv fn got_i8(byte: u8) -> f64 { if byte >= 128 { byte.to_f64() - 256.0 } else { byte.to_f64() } }
+
+/// Zero-centered RMSNorm of one row.
+priv fn got_rmsnorm(x: [f64], weight: [u16], eps: f64) -> Vec<f64> {
+    let sum: f64 = 0.0
+    for v in x { sum += v * v }
+    let inv = 1.0 / (sum / x.len().to_f64() + eps).sqrt()
+    [x[j] * inv * (1.0 + got_f64(weight[j])) for j in 0..x.len()]
+}
+
+priv fn got_tune_failure<T>(move r: Result<T, TuneError>) -> str {
+    match move r {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+}
+
+priv fn got_gpu_failure<T>(move r: Result<T, tusk_gpu.GpuError>) -> str {
+    match move r {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loading and GEMMs
+// ---------------------------------------------------------------------------------------------
+
+test "KernelBundle.load finds all 92 kernels" {
+    provide { std.sys.Host, tusk_gpu.CudaSys } {
+        // `Kernels.load` fails on the first missing entry point.
+        let r = GotRig.open()?
+        ensure_rope_freqs(mut r.bundle, r.rt, r.stream, 64, 10000000.0)?
+        ensure_rope_freqs(mut r.bundle, r.rt, r.stream, 36, 10000.0)?
+        ensure_rope_freqs(mut r.bundle, r.rt, r.stream, 64, 10000000.0)?
+        assert r.bundle.rope_freqs.len() == 2
+        assert r.bundle.vram_bytes() == (32 + 18) * F32_BYTES
+        r.close()
+    }
+}
+
+test "the fused INT8 GEMM and cuBLASLt give the same bits" {
+    provide { std.sys.Host, tusk_gpu.CudaSys } {
+        let r = GotRig.open()?
+        let blas = tusk_gpu.BlasContext.new(r.rt)?
+        let (n, k) = (4096u64, 4096u64)
+        let (w, sw) = r.put_int8(1, 0.05, n, k)?
+        let selector = GemmSelector.new()
+        for m in [1u64, 17, 64] {
+            let cap = (m + 3) / 4 * 4
+            let raw = r.put_bf16(tune_bf16(m * k, 2 + m, 1.0))?
+            let (x, sx) = (r.zeros(cap * k)?, r.zeros(cap * F32_BYTES)?)
+            hadamard_quantize_rows_int8(r.bundle.kernels, raw, x, sx, m, cap, k, r.stream)?
+            let y = r.zeros(cap * n * BF16_BYTES)?
+
+            // Otherwise the dispatch below would compare cuBLASLt with itself.
+            assert selector.choose(r.rt.info.arch_code, false, m, n, k) is .Some(_)
+            blas.force_blas = false
+            gemm_w8a8_dispatch(
+                r.rt, mut blas, selector, r.bundle.kernels, .Int8, x, sx, w, sw, y, m, cap, n, k, r.stream,
+            )?
+            let fused = tusk_gpu.download_u16(r.stream, y, m * n)?
+            tusk_gpu.zero_bytes(r.stream, y)?
+            blas.force_blas = true
+            // With and without rows to spare for padding.
+            for m_cap in [cap, m] {
+                gemm_w8a8_dispatch(
+                    r.rt, mut blas, selector, r.bundle.kernels, .Int8, x, sx, w, sw, y, m, m_cap, n, k, r.stream,
+                )?
+                assert tusk_gpu.download_u16(r.stream, y, m * n)? == fused
+            }
+            let nonzero: u64 = 0
+            for v in fused { if v & 0x7fff != 0 { nonzero += 1 } }
+            assert nonzero > m * n * 9 / 10
+
+            for i in 0..w8a8_num_configs() {
+                tusk_gpu.zero_bytes(r.stream, y)?
+                assert gemm_w8a8_config(r.bundle.kernels, false, i, x, sx, w, sw, y, m, n, k, r.stream)?
+                assert tusk_gpu.download_u16(r.stream, y, m * n)? == fused
+            }
+        }
+        blas.destroy(r.rt)
+        r.close()
+    }
+}
+
+test "the INT8 GEMM approximates the BF16 one" {
+    provide { std.sys.Host, tusk_gpu.CudaSys } {
+        let r = GotRig.open()?
+        let blas = tusk_gpu.BlasContext.new(r.rt)?
+        let (m, n, k) = (5u64, 2048u64, 2048u64)
+        let x = r.put_bf16(tune_bf16(m * k, 2, 1.0))?
+        let w = r.put_bf16(tune_bf16(n * k, 1, 0.05))?
+        let (xq, sx) = r.put_int8(2, 1.0, m, k)?
+        let (wq, sw) = r.put_int8(1, 0.05, n, k)?
+        let y = r.zeros(m * n * BF16_BYTES)?
+        blas.gemm_bf16(x, w, y, m, n, k, r.stream)?
+        let exact = tusk_gpu.download_u16(r.stream, y, m * n)?
+        gemm_w8a8_dispatch(
+            r.rt, mut blas, GemmSelector.new(), r.bundle.kernels, .Int8, xq, sx, wq, sw, y, m, m, n, k, r.stream,
+        )?
+        let quantized = tusk_gpu.download_u16(r.stream, y, m * n)?
+        let (err, total) = (0.0f64, 0.0f64)
+        for i in 0..m * n {
+            let d = got_f64(quantized[i]) - got_f64(exact[i])
+            err += d * d
+            total += got_f64(exact[i]) * got_f64(exact[i])
+        }
+        assert err < total * 0.001
+        blas.destroy(r.rt)
+        r.close()
+    }
+}
+
+test "GEMM dispatch refuses bad operands" {
+    provide { std.sys.Host, tusk_gpu.CudaSys } {
+        let r = GotRig.open()?
+        let blas = tusk_gpu.BlasContext.new(r.rt)?
+        let buf = r.zeros(64 * 1024)?
+        let short = buf.slice_bytes(0, 100)?
+        let s = GemmSelector.new()
+        assert got_gpu_failure(
+            try gemm_w8a8_dispatch(r.rt, mut blas, s, r.bundle.kernels, .Int8, short, buf, buf, buf, buf, 2, 2, 64, 64, r.stream),
+        ).contains("W8A8 GEMM x")
+        assert got_gpu_failure(
+            try gemm_w8a8_dispatch(r.rt, mut blas, s, r.bundle.kernels, .Bf16, buf, buf, buf, buf, buf, 2, 2, 64, 64, r.stream),
+        ).contains("quantized operands")
+        assert got_gpu_failure(
+            try gemm_w8a8_config(r.bundle.kernels, false, 18, buf, buf, buf, buf, buf, 2, 64, 64, r.stream),
+        ).contains("no configuration 18")
+        // 48 columns do not fill a 64-wide tile.
+        assert !gemm_w8a8_config(r.bundle.kernels, false, 5, buf, buf, buf, buf, buf, 2, 48, 64, r.stream)?
+        blas.destroy(r.rt)
+        r.close()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Selection and tuning
+// ---------------------------------------------------------------------------------------------
+
+test "the selector follows its tables, tuned cells first" {
+    let s = GemmSelector.new()
+    assert s.choose(86, false, 16, 12288, 4096) == .Some(15)
+    assert s.choose(86, false, 128, 12288, 4096) is .None
+    assert s.choose(86, false, 32, 12288, 4096) == .Some(15)
+    assert s.choose(86, false, 33, 12288, 4096) == .Some(10)
+    assert s.choose(86, false, 100_000, 12288, 4096) == .Some(2)
+    assert s.choose(89, true, 100_000, 640, 640) == .Some(14)
+    assert s.choose(86, false, 16, 640, 640) is .None
+
+    s.set_tuned(false, 0, 0, .None)?
+    assert s.choose(86, false, 16, 12288, 4096) is .None
+    s.set_tuned(false, 0, 2, .Some(7))?
+    assert s.choose(86, false, 128, 12288, 4096) == .Some(7)
+    assert got_gpu_failure(try s.set_tuned(true, 0, 0, .None)).contains("always uses the fused kernel")
+    assert got_gpu_failure(try s.set_tuned(false, 15, 0, .Some(1))).contains("no cell (15, 0)")
+    assert got_gpu_failure(try s.set_tuned(false, 0, 0, .Some(18))).contains("no configuration 18")
+
+    assert prefill_batch_token_cap(s, 86, .Int8) == 1024
+    assert prefill_batch_token_cap(s, 89, .Fp8) == 2048
+    assert prefill_batch_token_cap(s, 120, .Fp8) == 4096
+    s.set_prefill_cap(false, 512)?
+    assert prefill_batch_token_cap(s, 86, .Int8) == 512
+    assert prefill_batch_token_cap(s, 89, .Fp8) == 2048
+    assert got_gpu_failure(try s.set_prefill_cap(false, 0)).contains("must be > 0")
+}
+
+test "choose_prefill_cap tracks the GPU's knee" {
+    let ms: Vec<u64> = [16, 63, 128, 256, 629, 1024, 2105, 4096]
+    // Roofline model: t(M) = ridge + M, so 90% of the peak is at M = 9 * ridge.
+    for (ridge, cap) in [(30.0f64, 512u64), (100.0, 1024), (220.0, 2048), (600.0, 4096)] {
+        let row: Vec<f64> = [ridge + m.to_f64() for m in ms]
+        let timings: Vec<Vec<f64>> = [row.clone() for _ in 0..15]
+        assert choose_prefill_cap(ms, timings) == cap
+        // One family when the shapes are not in fives.
+        assert choose_prefill_cap(ms, timings[0..3]) == cap
+    }
+    assert choose_prefill_cap([], []) == 2048
+    assert choose_prefill_cap(ms, []) == 2048
+    assert choose_prefill_cap([16, 63], [[0.0, 0.0]]) == 2048
+}
+
+priv fn got_tune_file(id: DeviceId) -> TuneFile {
+    TuneFile {
+        format: TUNE_FORMAT,
+        gpu: id.name.clone(),
+        sm: id.sm,
+        driver: id.driver,
+        tusk_version: TUSK_VERSION,
+        int8: [Vec.filled(8, 4i32) for _ in 0..15],
+        fp8: .None,
+        prefill_cap_int8: .Some(512),
+        prefill_cap_fp8: .None,
+    }
+}
+
+test "tuning files without prefill caps still parse" {
+    let raw = "{\"format\": 2, \"gpu\": \"Test GPU\", \"sm\": 89, \"driver\": 12090, \"tusk_version\": \"0.2.0\", \"int8\": [], \"fp8\": null}"
+    let f = std.json.decode<TuneFile>(raw)?
+    assert f.prefill_cap_int8 is .None && f.prefill_cap_fp8 is .None && f.fp8 is .None
+    assert f.gpu == "Test GPU" && f.sm == 89
+    let whole = got_tune_file(DeviceId { name: "A \"GPU\"", sm: 86, driver: 1 })
+    assert std.json.decode<TuneFile>(std.json.encode_pretty(whole))? == whole
+}
+
+test "apply_tuning checks dimensions" {
+    let s = GemmSelector.new()
+    let id = DeviceId { name: "x", sm: 86, driver: 1 }
+    let f = got_tune_file(id)
+    apply_tuning(mut s, f)?
+    assert s.choose(86, false, 128, 12288, 4096) == .Some(4)
+    assert prefill_batch_token_cap(s, 86, .Int8) == 512
+    f.int8[3][7] = -1
+    apply_tuning(mut s, f)?
+    assert s.choose(86, false, 5000, 24576, 4096) is .None
+    let _ = f.int8[14].pop()?
+    assert got_tune_failure(try apply_tuning(mut s, f)) == "GEMM tuning table has the wrong dimensions"
+    let g = got_tune_file(id)
+    g.fp8 = .Some([])
+    assert got_tune_failure(try apply_tuning(mut s, g)) == "GEMM tuning table has the wrong dimensions"
+}
+
+test "a saved tuning table applies only to the device and version it was made for" {
+    provide { std.sys.Host, tusk_gpu.CudaSys } {
+        let rt = tusk_gpu.init_device(0)?
+        defer rt.close()
+        let dir = std.r#test.TempDir.with_prefix("tusk-tune")?
+        defer dir.close_quiet()
+        let vars = std.sys.EnvMap.empty().set("XDG_CACHE_HOME", dir.path())?
+        provide { std.sys.Env = std.sys.Env.Fixed(move vars) } {
+            let id = tune_device_id(rt)?
+            let path = tune_cache_path(id)
+            assert path.starts_with("${dir.path()}/tusk/gemm-nvidia-") && path.ends_with("-driver${id.driver}.json")
+            let s = GemmSelector.new()
+            assert load_and_apply_tuning(mut s, rt)? is .None
+            let f = got_tune_file(id)
+            save_tune_file(f, path)?
+            assert load_and_apply_tuning(mut s, rt)? == .Some(path.clone())
+            assert s.choose(86, false, 128, 12288, 4096) == .Some(4)
+
+            let fresh = GemmSelector.new()
+            f.tusk_version = "0.3.9"
+            save_tune_file(f, path)?
+            assert load_and_apply_tuning(mut fresh, rt)? is .None
+            assert fresh.choose(86, false, 128, 12288, 4096) is .None
+            std.sys.write_text(path, "{")?
+            assert got_tune_failure(try load_and_apply_tuning(mut fresh, rt)).contains("failed to parse")
+        }
+    }
+}
+
+test "tuning a shape times every option" {
+    provide { std.sys.Host, tusk_gpu.CudaSys } {
+        let r = GotRig.open()?
+        let lines: Vec<str> = []
+        let f = run_tune_shapes(r.rt, r.bundle.kernels, [(2048, 2048)], [16, 63]) { line => lines.push(line.clone()) }?
+        assert f.int8.len() == 1 && f.int8[0].len() == 2
+        for cell in f.int8[0] { assert cell >= -1 && cell < 18 }
+        assert f.fp8.is_some() == r.rt.info.supports_native_fp8()
+        assert f.prefill_cap_int8 == .Some(512)
+        assert lines[0].starts_with("int8 N= 2048 K= 2048 M=  16: fused cfg ")
+        assert lines[lines.len() - 1].starts_with("prefill_batch_token_cap: int8=512")
+        r.close()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vision
+// ---------------------------------------------------------------------------------------------
+
+priv fn got_vision_config() -> VisionConfig {
+    VisionConfig {
+        depth: 27,
+        hidden_size: 1152,
+        intermediate_size: 4304,
+        num_heads: 16,
+        in_channels: 3,
+        patch_size: 16,
+        temporal_patch_size: 2,
+        spatial_merge_size: 2,
+        num_position_embeddings: 2304,
+        out_hidden_size: 4096,
+        rope_parameters: VisionRopeParameters { rope_theta: 10000.0 },
+    }
+}
+
+test "vision arena sizes" {
+    let c = got_vision_config()
+    // Attention dominates: hidden, QKV, then Q, K and V.
+    assert vision_arena_bf16_elems(c, 4) == 4608 + 13824 + 3 * 4608
+    assert vision_arena_bf16_elems(c, 1) == 1152 + 3456 + 3 * 1152
+    assert vision_arena_bf16_elems(c, 0) == 0
+    let wide = VisionConfig { intermediate_size: 16384, ..got_vision_config() }
+    assert vision_arena_bf16_elems(wide, 4) == 4608 + 4608 + 65536
+    // Regions round up to 128 elements: 100, 300 and 100 become 128, 384 and 128.
+    let odd = VisionConfig { hidden_size: 100, intermediate_size: 100, patch_size: 2, ..got_vision_config() }
+    assert vision_arena_bf16_elems(odd, 1) == 128 + 384 + 3 * 128
+
+    let s = VisionScratch.estimate_bytes(1000, 7, 250)
+    assert s == (8 + 2000 + 4000 + 250) * 4 + 4000 * 4
+}
+
+test "the largest vision chunk fits its arena" {
+    let c = got_vision_config()
+    assert max_vision_chunk_patches(c, 0) == 0
+    assert max_vision_chunk_patches(c, 639) == 0
+    assert max_vision_chunk_patches(c, 640 + 4 * 7 * 1152 - 1) == 0
+    assert max_vision_chunk_patches(c, 640 + 4 * 7 * 1152) == 4
+    for arena in [100_000u64, 1_000_003, 16_777_216, 50_000_001] {
+        let n = max_vision_chunk_patches(c, arena)
+        assert n > 0 && n % 4 == 0
+        assert vision_arena_bf16_elems(c, n) <= arena
+        assert (n + 8) * 7 * 1152 > arena - 640
+    }
+}
+
+/// Random weights for `c`, uploaded.
+priv fn got_vision_weights(
+    r: GotRig, c: VisionConfig,
+) -> VisionWeights needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let (h, inter, d) = (c.hidden_size, c.intermediate_size, c.merger_in_dim())
+    let blocks: Vec<VisionBlockWeights> = []
+    for i in 0..c.depth {
+        blocks.push(VisionBlockWeights {
+            norm1_w: r.random(10 + i, h)?,
+            norm1_b: r.random(20 + i, h)?,
+            qkv_w: r.random(30 + i, 3 * h * h)?,
+            qkv_b: r.random(40 + i, 3 * h)?,
+            proj_w: r.random(50 + i, h * h)?,
+            proj_b: r.random(60 + i, h)?,
+            norm2_w: r.random(70 + i, h)?,
+            norm2_b: r.random(80 + i, h)?,
+            fc1_w: r.random(90 + i, inter * h)?,
+            fc1_b: r.random(100 + i, inter)?,
+            fc2_w: r.random(110 + i, h * inter)?,
+            fc2_b: r.random(120 + i, h)?,
+        })
+    }
+    VisionWeights {
+        patch_embed_w: r.random(1, h * c.patch_input_dim())?,
+        patch_embed_b: r.random(2, h)?,
+        pos_embed: r.random(3, c.num_position_embeddings * h)?,
+        blocks,
+        merger_norm_w: r.random(4, h)?,
+        merger_norm_b: r.random(5, h)?,
+        merger_fc1_w: r.random(6, d * d)?,
+        merger_fc1_b: r.random(7, d)?,
+        merger_fc2_w: r.random(8, c.out_hidden_size * d)?,
+        merger_fc2_b: r.random(9, c.out_hidden_size)?,
+    }
+}
+
+priv fn GotRig.random(
+    r: GotRig, seed: u64, len: u64,
+) -> tusk_gpu.DeviceBuf needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    tusk_gpu.upload_u16(r.rt, r.stream, tune_bf16(len, seed, 0.2))?
+}
+
+test "vision chunks give the same bits as one pass" {
+    provide { std.sys.Host, tusk_gpu.CudaSys } {
+        let r = GotRig.open()?
+        let blas = tusk_gpu.BlasContext.new(r.rt)?
+        let c = VisionConfig {
+            depth: 2, hidden_size: 128, intermediate_size: 256, num_heads: 2, patch_size: 4,
+            num_position_embeddings: 64, out_hidden_size: 192, ..got_vision_config()
+        }
+        let vw = got_vision_weights(r, c)?
+        ensure_rope_freqs(mut r.bundle, r.rt, r.stream, c.head_dim() / 2, c.rope_parameters.rope_theta)?
+        // Three images: 4x4, 2x4 and 6x4 patches.
+        let (n, cu) = (48u64, [0i32, 16, 24, 48])
+        let meta = VisionBatchMeta {
+            total_patches: n,
+            total_llm_tokens: n / 4,
+            pixel_values: [tusk_gpu.bf16_to_f32(v) for v in tune_bf16(n * c.patch_input_dim(), 77, 1.0)],
+            cu_seqlens: [v for v in cu],
+            vision_pos_ids: [(i / 2 % 6).to_i32() for i in 0..n * 2],
+            interp_indices: [(i * 7 % 64).to_i32() for i in 0..n * 4],
+            interp_weights: [0.25f32 for _ in 0..n * 4],
+            grids: [[1, 4, 4], [1, 2, 4], [1, 6, 4]],
+        }
+        let vsc = VisionScratch.alloc(r.rt, r.stream, 64, 8, 64)?
+        assert vsc.vram_bytes() == VisionScratch.estimate_bytes(64, 8, 64)
+        let out_len = n / 4 * 192
+        let out = r.zeros(out_len * BF16_BYTES)?
+        let big = r.zeros((640 + 48 * 7 * 128) * BF16_BYTES)?
+        r.rt.seal()
+        encode_vision_batch(c, vw, meta, big, vsc, out, mut blas, r.bundle, r.stream)?
+        let whole = tusk_gpu.download_u16(r.stream, out, out_len)?
+        let finite = true
+        let largest: f64 = 0.0
+        for v in whole {
+            finite = finite && v & 0x7f80 != 0x7f80
+            largest = std.num.max(largest, got_f64(v).abs())
+        }
+        assert finite && largest > 0.01
+
+        // Room for 24 patches: the first two images, then the third.
+        let small = big.slice_elems(BF16_BYTES, 0, 640 + 24 * 7 * 128)?
+        assert max_vision_chunk_patches(c, small.len_of(BF16_BYTES)) == 24
+        tusk_gpu.zero_bytes(r.stream, out)?
+        encode_vision_batch(c, vw, meta, small, vsc, out, mut blas, r.bundle, r.stream)?
+        assert tusk_gpu.download_u16(r.stream, out, out_len)? == whole
+
+        let tiny = big.slice_elems(BF16_BYTES, 0, 640 + 20 * 7 * 128)?
+        assert got_gpu_failure(try encode_vision_batch(c, vw, meta, tiny, vsc, out, mut blas, r.bundle, r.stream))
+            .contains("single vision image/frame (24 patches) exceeds")
+        let none = big.slice_elems(BF16_BYTES, 0, 700)?
+        assert got_gpu_failure(try encode_vision_batch(c, vw, meta, none, vsc, out, mut blas, r.bundle, r.stream))
+            .contains("too small for even one merged patch")
+        let short = out.slice_elems(BF16_BYTES, 0, out_len - 1)?
+        assert got_gpu_failure(try encode_vision_batch(c, vw, meta, big, vsc, short, mut blas, r.bundle, r.stream))
+            .contains("vision merged_out too small")
+        r.rt.unseal()
+        vsc.close(r.rt)
+        vw.close(r.rt)
+        blas.destroy(r.rt)
+        r.close()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Kernels
+// ---------------------------------------------------------------------------------------------
+
+test "Hadamard INT8 kernels agree with the generic one and zero the padding" {
+    provide { std.sys.Host, tusk_gpu.CudaSys } {
+        let r = GotRig.open()?
+        let (m, pad) = (3u64, 4u64)
+        for k in [1024u64, 2048, 3072, 4096, 5120, 6144, 8192, 12288, 17408, 1536] {
+            let x = r.put_bf16(tune_bf16(m * k, k, 1.0))?
+            // Dirty outputs, so that zeroing shows.
+            let q = r.put_bf16(tune_bf16(pad * k / 2, 9, 1.0))?
+            let s = r.put_f32(Vec.filled(pad, 7.0f32))?
+            hadamard_quantize_rows_int8(r.bundle.kernels, x, q, s, m, pad, k, r.stream)?
+            let bytes = tusk_gpu.download_bytes(r.stream, q, pad * k)?
+            let scales = tusk_gpu.download_f32(r.stream, s, pad)?
+            let dirty: u64 = 0
+            for b in bytes[m * k..pad * k] { if b != 0 { dirty += 1 } }
+            assert dirty == 0 && scales[m] == 0.0f32
+
+            hadamard_quantize_rows_int8_generic(
+                r.bundle.kernels, x, q, s, m, pad, k, hadamard_block_size(k), r.stream,
+            )?
+            assert tusk_gpu.download_bytes(r.stream, q, pad * k)? == bytes
+            assert tusk_gpu.download_f32(r.stream, s, pad)? == scales
+
+            // A rotation keeps each row's length.
+            let host = tune_bf16(m * k, k, 1.0)
+            for i in 0..m {
+                let (before, after) = (0.0f64, 0.0f64)
+                for j in i * k..(i + 1) * k {
+                    before += got_f64(host[j]) * got_f64(host[j])
+                    let v = got_i8(bytes[j]) * scales[i].to_f64()
+                    after += v * v
+                }
+                assert got_close(after, before)
+            }
+        }
+        r.close()
+    }
+}
+
+test "rmsnorm_zc_fused adds the delta, normalizes and quantizes" {
+    provide { std.sys.Host, tusk_gpu.CudaSys } {
+        let r = GotRig.open()?
+        let (m, h) = (5u64, 2048u64)
+        let (rh, dh, wh) = (tune_bf16(m * h, 3, 2.0), tune_bf16(m * h, 4, 0.5), tune_bf16(h, 5, 0.3))
+        let (residual, delta, weight) = (r.put_bf16(rh)?, r.put_bf16(dh)?, r.put_bf16(wh)?)
+        let out = r.zeros(m * h * BF16_BYTES)?
+        let (q, scales) = (r.zeros(8 * h)?, r.zeros(8 * F32_BYTES)?)
+        rmsnorm_zc_fused(
+            r.bundle.kernels, residual, .Some(delta), weight, .Some(out),
+            .Some(QuantOut { mode: .Int8, q, scales }), m, 8, h, 0.000001, r.stream,
+        )?
+        let got = tusk_gpu.download_u16(r.stream, out, m * h)?
+        let sum = tusk_gpu.download_u16(r.stream, residual, m * h)?
+        let bytes = tusk_gpu.download_bytes(r.stream, q, 8 * h)?
+        let sc = tusk_gpu.download_f32(r.stream, scales, 8)?
+        for i in 0..m {
+            let row: Vec<f64> = [got_f64(rh[j]) + got_f64(dh[j]) for j in i * h..(i + 1) * h]
+            let want = got_rmsnorm(row, wh, 0.000001)
+            for j in 0..h {
+                assert got_close(got_f64(sum[i * h + j]), row[j])
+                assert got_close(got_f64(got[i * h + j]), want[j])
+                let back = got_i8(bytes[i * h + j]) * sc[i].to_f64()
+                assert (back - want[j]).abs() <= 0.52 * sc[i].to_f64() + 0.012 * want[j].abs()
+            }
+        }
+        for i in m..8 { assert sc[i] == 0.0f32 }
+        assert got_gpu_failure(
+            try rmsnorm_zc_fused(r.bundle.kernels, residual, .None, weight, .None, .None, m, m, h, 0.1, r.stream),
+        ) == "rmsnorm: no output"
+        r.close()
+    }
+}
+
+test "attn_qkv_prep splits, normalizes and rotates" {
+    provide { std.sys.Host, tusk_gpu.CudaSys } {
+        let r = GotRig.open()?
+        let (t, qh, kvh, hd, rd) = (4u64, 2u64, 1u64, 64u64, 32u64)
+        let theta: f64 = 10000.0
+        let width = (2 * qh + 2 * kvh) * hd
+        let (raw, qw, kw) = (tune_bf16(t * width, 6, 1.0), tune_bf16(hd, 7, 0.2), tune_bf16(hd, 8, 0.2))
+        let (rawv, qwv, kwv) = (r.put_bf16(raw)?, r.put_bf16(qw)?, r.put_bf16(kw)?)
+        let pos = r.put_i32([0, 1, 2, 50])?
+        let (q, gate) = (r.zeros(t * qh * hd * 2)?, r.zeros(t * qh * hd * 2)?)
+        let (k, v) = (r.zeros(t * kvh * hd * 2)?, r.zeros(t * kvh * hd * 2)?)
+        let shape = QkvPrepShape {
+            t, num_q_heads: qh, num_kv_heads: kvh, head_dim: hd, rotary_dim: rd, sec1: 6, sec2: 11,
+            rope_theta: theta, eps: 0.000001, kv_head_major: false,
+        }
+        assert got_gpu_failure(
+            try attn_qkv_prep(r.bundle, shape, rawv, qwv, kwv, pos, pos, pos, q, gate, k, v, r.stream),
+        ).contains("were not precomputed")
+        ensure_rope_freqs(mut r.bundle, r.rt, r.stream, rd, theta)?
+        attn_qkv_prep(r.bundle, shape, rawv, qwv, kwv, pos, pos, pos, q, gate, k, v, r.stream)?
+        let q_got = tusk_gpu.download_u16(r.stream, q, t * qh * hd)?
+        let gate_got = tusk_gpu.download_u16(r.stream, gate, t * qh * hd)?
+        let k_got = tusk_gpu.download_u16(r.stream, k, t * hd)?
+        let v_got = tusk_gpu.download_u16(r.stream, v, t * hd)?
+        let positions = [0.0f64, 1.0, 2.0, 50.0]
+        for i in 0..t {
+            let p = positions[i]
+            let base = i * width
+            for head in 0..qh {
+                let at = base + head * 2 * hd
+                let x: Vec<f64> = [got_f64(b) for b in raw[at..at + hd]]
+                let want = got_rope(got_rmsnorm(x, qw, 0.000001), rd, p, theta)
+                let o = (i * qh + head) * hd
+                for j in 0..hd { assert (got_f64(q_got[o + j]) - want[j]).abs() < 0.03 }
+                assert gate_got[o..o + hd] == raw[at + hd..at + 2 * hd]
+            }
+            let at = base + 2 * qh * hd
+            let x: Vec<f64> = [got_f64(b) for b in raw[at..at + hd]]
+            let want = got_rope(got_rmsnorm(x, kw, 0.000001), rd, p, theta)
+            for j in 0..hd { assert (got_f64(k_got[i * hd + j]) - want[j]).abs() < 0.03 }
+            assert v_got[i * hd..(i + 1) * hd] == raw[at + hd..at + 2 * hd]
+        }
+        r.close()
+    }
+}
+
+/// RoPE at position `p`: dimension `j` pairs with `j + rotary_dim / 2`.
+priv fn got_rope(x: [f64], rotary_dim: u64, p: f64, theta: f64) -> Vec<f64> {
+    let out: Vec<f64> = [v for v in x]
+    let half = rotary_dim / 2
+    for j in 0..half {
+        let angle = p / theta.pow(2.0 * j.to_f64() / rotary_dim.to_f64())
+        out[j] = x[j] * angle.cos() - x[j + half] * angle.sin()
+        out[j + half] = x[j + half] * angle.cos() + x[j] * angle.sin()
+    }
+    out
+}
+
+test "swiglu_quant multiplies silu(gate) by up" {
+    provide { std.sys.Host, tusk_gpu.CudaSys } {
+        let r = GotRig.open()?
+        let (m, inter) = (3u64, 6144u64)
+        let host = tune_bf16(m * 2 * inter, 12, 3.0)
+        let gate_up = r.put_bf16(host)?
+        let out = r.zeros(m * inter * BF16_BYTES)?
+        let (q, scales) = (r.zeros(4 * inter)?, r.zeros(4 * F32_BYTES)?)
+        swiglu_quant(
+            r.bundle.kernels, gate_up, .Some(out), .Some(QuantOut { mode: .Int8, q, scales }), m, 4, inter, r.stream,
+        )?
+        let got = tusk_gpu.download_u16(r.stream, out, m * inter)?
+        let bytes = tusk_gpu.download_bytes(r.stream, q, 4 * inter)?
+        let sc = tusk_gpu.download_f32(r.stream, scales, 4)?
+        for i in 0..m {
+            for j in 0..inter {
+                let g = got_f64(host[i * 2 * inter + j])
+                let want = g / (1.0 + (-g).exp()) * got_f64(host[(i * 2 + 1) * inter + j])
+                assert got_close(got_f64(got[i * inter + j]), want)
+                let back = got_i8(bytes[i * inter + j]) * sc[i].to_f64()
+                assert (back - want).abs() <= 0.52 * sc[i].to_f64() + 0.012 * want.abs() + 0.001
+            }
+        }
+        assert sc[3] == 0.0f32
+        r.close()
+    }
+}
+
+test "slot_readout_f32 is a dot product" {
+    provide { std.sys.Host, tusk_gpu.CudaSys } {
+        let r = GotRig.open()?
+        let (b, slots, h) = (3u64, 5u64, 2048u64)
+        let hh: Vec<f32> = [tusk_gpu.bf16_to_f32(v) for v in tune_bf16(b * h, 13, 1.0)]
+        let wh: Vec<f32> = [tusk_gpu.bf16_to_f32(v) for v in tune_bf16(slots * h, 14, 0.1)]
+        let (hv, wv, logits) = (r.put_f32(hh)?, r.put_f32(wh)?, r.zeros(b * slots * F32_BYTES)?)
+        slot_readout_f32(r.bundle.kernels, hv, wv, logits, b, slots, h, r.stream)?
+        let got = tusk_gpu.download_f32(r.stream, logits, b * slots)?
+        for i in 0..b {
+            for s in 0..slots {
+                let want: f64 = 0.0
+                for j in 0..h { want += hh[i * h + j].to_f64() * wh[s * h + j].to_f64() }
+                assert (got[i * slots + s].to_f64() - want).abs() < 0.0001
+            }
+        }
+        r.close()
+    }
+}

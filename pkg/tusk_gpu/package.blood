@@ -1,0 +1,17 @@
+Package {
+    name: "tusk_gpu"
+    version: "0.4.0"
+    ffi: Ffi {
+        symbols: [
+            "cu*",
+            "cublas*",
+            "malloc",
+            "free",
+            "memcpy",
+            "strlen",
+        ]
+        linux: Link {
+            libs: ["cuda", "cublas", "cublasLt"]
+        }
+    }
+}

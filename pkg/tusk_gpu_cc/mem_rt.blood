@@ -1,0 +1,119 @@
+/// Loads and stores, which differ between CUDA and ROCm only in how a shared address becomes a
+/// pointer, and the pieces both runtimes write their definitions with.
+namespace tusk_gpu_cc
+
+/// A device operation's prototype, split into its parts.
+pub struct Proto {
+    pub ret: str
+    pub name: str
+    pub params: str
+}
+
+/// Reads `i32 tid()` or `float fmaxf(float %a, float %b)`. The return type is one word.
+pub fn Proto.parse(text: str) -> Proto {
+    let space = text.find(" ") ?? 0
+    let open = text.find("(") ?? text.len()
+    Proto {
+        ret: text[..space].clone(),
+        name: text[space + 1..open].clone(),
+        params: text[open + 1..text.len() - 1].clone(),
+    }
+}
+
+/// The definition of the operation `proto` declares. `body` is its instructions, one per line.
+pub fn op_def(proto: str, body: str) -> str {
+    let p = Proto.parse(proto)
+    let tail = if p.ret == "void" { "\n  ret void" } else { "" }
+    "define internal ${p.ret} @$OP_PREFIX${p.name}(${p.params}) alwaysinline convergent nounwind {\n$body$tail\n}\n"
+}
+
+/// Loads `n` 4-byte fields of the struct at `ptr` as `%<prefix>0..`.
+pub fn load_fields(prefix: str, ptr: str, n: u64, ty: str) -> str {
+    let out = ""
+    for i in 0..n {
+        out.push("  %${prefix}p$i = getelementptr i8, ptr $ptr, i64 ${i * 4}\n")
+        out.push("  %$prefix$i = load $ty, ptr %${prefix}p$i, align 4\n")
+    }
+    out
+}
+
+/// Stores the `n` fields of the aggregate `%r` to the struct at `ptr`.
+pub fn store_result(ptr: str, n: u64, ty: str) -> str {
+    let aggregate = result_type(n, ty)
+    let out = ""
+    for i in 0..n {
+        out.push("  %r$i = extractvalue $aggregate %r, $i\n")
+        out.push("  %rp$i = getelementptr i8, ptr $ptr, i64 ${i * 4}\n")
+        out.push("  store $ty %r$i, ptr %rp$i, align 4${if i + 1 < n { "\n" } else { "" }}")
+    }
+    out
+}
+
+/// `{ ty, ty, .. }` with `n` fields.
+pub fn result_type(n: u64, ty: str) -> str {
+    let fields: Vec<str> = [ty.clone() for _ in 0..n]
+    "{ ${std.text.join(fields, ", ")} }"
+}
+
+/// What a scalar load or store called `ld_<suffix>` moves.
+priv fn scalar_type(suffix: str) -> Option<str> {
+    match suffix {
+        "u8" | "i8" => .Some("i8"),
+        "u16" => .Some("i16"),
+        "u32" | "i32" => .Some("i32"),
+        "u64" => .Some("i64"),
+        "f32" => .Some("float"),
+        _ => .None,
+    }
+}
+
+priv fn type_bytes(ty: str) -> u64 {
+    match ty {
+        "i8" => 1,
+        "i16" => 2,
+        "i64" => 8,
+        _ => 4,
+    }
+}
+
+/// The definition of the load or store `op`, whose name ends in `.global` or `.shared`; `.None`
+/// for any other operation.
+pub fn mem_op(op: str, rocm: bool) -> Option<str> {
+    let dot = std.text.rfind(op, ".") ?? return .None
+    let name = op[..dot]
+    let shared = op[dot..] == ".shared"
+    let space: str = if shared { "3" } else { "1" }
+    let pointer = if shared && rocm {
+        "  %base32 = trunc i64 %base to i32\n  %b = inttoptr i32 %base32 to ptr addrspace(3)\n"
+    } else {
+        "  %b = inttoptr i64 %base to ptr addrspace($space)\n"
+    }
+    // Each access is `unit` (what the index counts), `ty` (what moves) and its alignment.
+    let (unit, ty, align): (str, str, u64) = match name {
+        "ld_u32_at_u16" | "st_u32_at_u16" => ("i16", "i32", 4),
+        "ld4_u16" | "st4_u16" => ("i16", "<4 x i32>", 16),
+        "ld4_u8" | "st4_u8" => ("i8", "<4 x i32>", 16),
+        "ld4_f32" | "st4_f32" => ("float", "<4 x float>", 16),
+        "st2_u8" => ("i8", "<2 x i32>", 8),
+        _ => match scalar_type(name[(name.find("_") ?? return .None) + 1..]) {
+            .Some(t) => (t.clone(), t.clone(), type_bytes(t)),
+            .None => return .None,
+        }
+    }
+    let place = "$pointer  %p = getelementptr $unit, ptr addrspace($space) %b, i64 %i\n"
+    let slot = "ptr addrspace($space) %p, align $align"
+    if name == "st2_u8" {
+        let pair = "  %v0 = insertelement <2 x i32> poison, i32 %lo, i64 0\n  %v = insertelement <2 x i32> %v0, i32 %hi, i64 1\n"
+        return .Some(op_def("void $op(i64 %base, i64 %i, i32 %lo, i32 %hi)", "$place$pair  store $ty %v, $slot"))
+    }
+    if name.starts_with("ld4_") {
+        return .Some(op_def("void $op(i64 %base, i64 %i, ptr %out)", "$place  %v = load $ty, $slot\n  store $ty %v, ptr %out, align 4"))
+    }
+    if name.starts_with("st4_") {
+        return .Some(op_def("void $op(i64 %base, i64 %i, ptr %in)", "$place  %v = load $ty, ptr %in, align 4\n  store $ty %v, $slot"))
+    }
+    if name.starts_with("ld_") {
+        return .Some(op_def("$ty $op(i64 %base, i64 %i)", "$place  %v = load $ty, $slot\n  ret $ty %v"))
+    }
+    .Some(op_def("void $op(i64 %base, i64 %i, $ty %v)", "$place  store $ty %v, $slot"))
+}

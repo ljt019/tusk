@@ -1,0 +1,54 @@
+namespace tusk_kernels.softmath
+
+/// Hashes `f`'s result bits (FNV-1a) over every 4099th f32 bit pattern, NaN results as one value.
+/// The expected hashes are those of `libm` 0.2.16 and the Rust ROCm kernels' conversions.
+@overflow(wrap)
+priv fn hash_all(f: f32 -> f32) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let i: u64 = 0
+    while i <= 0xffff_ffff {
+        let y = f(std.f32.from_bits(i.to_u32()))
+        let bits: u32 = if y.is_nan() { 0x7fc0_0000 } else { y.to_bits() }
+        h = (h ^ bits.to_u64()) * 0x100_0000_01b3
+        i += 4099
+    }
+    h
+}
+
+/// `x`'s bits as a number, so integer results go through `hash_all` unchanged.
+priv fn raw(x: u16) -> f32 {
+    std.f32.from_bits(x.to_u32())
+}
+
+test "ln_1pf matches libm" {
+    assert hash_all({ x => ln_1pf(x) }) == 0x3bdc_ac7c_827f_7f42
+}
+
+test "erff matches libm" {
+    assert hash_all({ x => erff(x) }) == 0xccde_1d67_0d83_de5f
+}
+
+test "tanhf matches libm" {
+    assert hash_all({ x => tanhf(x) }) == 0x70b0_5611_7b49_779b
+}
+
+test "sin_approx matches libm" {
+    assert hash_all({ x => sin_approx(x) }) == 0x5b24_537e_98a4_a686
+}
+
+test "cos_approx matches libm" {
+    assert hash_all({ x => cos_approx(x) }) == 0xbd49_329a_f2b2_20cb
+}
+
+test "to_bf matches the Rust kernels" {
+    assert hash_all({ x => raw(to_bf(x)) }) == 0x5abe_9057_1b58_ac0f
+}
+
+test "to_e4m3x2 matches the Rust kernels" {
+    assert hash_all({ x => raw(to_e4m3x2(x, 0.0)) }) == 0x94e7_d0db_a9c8_52f8
+    assert to_e4m3x2(1.0, -448.0) == 0xfe38
+}
+
+test "pack_bf2 puts lo in the low half" {
+    assert pack_bf2(1.0, -2.0) == 0xc000_3f80
+}

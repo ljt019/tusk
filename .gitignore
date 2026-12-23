@@ -1,14 +1,16 @@
 /target
+/.blood
 result
 result-*
 *.profraw
 *.cubin
 *.ptx
+*.hsaco
 .DS_Store
 __pycache__/
 *.pyc
 .venv/
 runs/
 parity_*.json
+oracle*.json
 .env
-/crates/tusk-kernels/target

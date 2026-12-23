@@ -1,0 +1,128 @@
+namespace tusk
+
+priv fn sct_close(a: f64, b: f64) -> bool { (a - b).abs() < 1e-12 }
+
+/// The message `body` is refused with by parsing or validation, or "" when it is accepted.
+priv fn sct_refusal(body: str) -> str {
+    try {
+        let r = SystemOneRequest.from_json(std.bytes.of_str(body))?
+        r.validate()?
+        ""
+    } catch { e => e.message() }
+}
+
+/// A request whose one question `q` is a choice or score with `n` entries.
+priv fn sct_sized(kind: str, n: u64) -> str {
+    let entries = if kind == "choice" {
+        "{${std.text.join(["\"o$i\":\"\"" for i in 0..n], ",")}}"
+    } else {
+        "[${std.text.join(["\"l$i\"" for i in 0..n], ",")}]"
+    }
+    "{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"$kind\",\"criteria\":$entries}}}"
+}
+
+test "choice confidence exact" {
+    assert sct_close(choice_confidence([0.25, 0.25, 0.25, 0.25]), 0.0)
+    assert sct_close(choice_confidence([1.0, 0.0, 0.0, 0.0]), 1.0)
+    assert sct_close(choice_confidence([0.86, 0.01, 0.04, 0.09]), (0.86 - 0.25) / 0.75)
+    assert choice_confidence([1.0]) == 1.0
+}
+
+test "score confidence exact" {
+    // Uniform over 3 levels: mode 0 (first tie), centre 1, so max(0, 1 - 1.5).
+    assert sct_close(score_confidence([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]), 0.0)
+    // Certain of level 2.
+    assert sct_close(score_confidence([0.0, 0.0, 1.0]), 1.0)
+    // Mode 1, distance 0.1 + 0.2 = 0.3, uniform distance 2/3: 1 - 0.45.
+    assert sct_close(score_confidence([0.1, 0.7, 0.2]), 0.55)
+    assert sct_close(expected_score([0.1, 0.7, 0.2]), 1.1)
+}
+
+test "make answers" {
+    let .Choice { choice, confidence, probabilities } = make_choice(["billing", "tech"], [0.9, 0.1]) else { fail NotFound {} }
+    assert choice == "billing"
+    assert confidence == 0.8
+    assert probabilities.get("billing")? == 0.9
+
+    let levels: Vec<std.json.Value> = [.Str("low"), .Str("mid"), .Str("high")]
+    let .Score { score, confidence: sure, legend, .. } = make_score(levels, [0.1, 0.7, 0.2]) else { fail NotFound {} }
+    assert score == 1.1
+    assert sure == 0.55
+    assert std.json.encode(legend) == "{\"0\":\"low\",\"1\":\"mid\",\"2\":\"high\"}"
+}
+
+/// The expected texts are what the Rust server's serde_json writes.
+test "answers encode like the Rust server" {
+    assert std.json.encode(make_noul(0.25)) == "{\"type\":\"noul\",\"noul\":0.25}"
+    assert std.json.encode(make_choice(["b", "a"], [0.75, 0.25]))
+        == "{\"type\":\"choice\",\"choice\":\"b\",\"probabilities\":{\"b\":0.75,\"a\":0.25},\"confidence\":0.5}"
+    let levels: Vec<std.json.Value> = [.Str("low"), .Null]
+    assert std.json.encode(make_score(levels, [0.0, 1.0]))
+        == "{\"type\":\"score\",\"score\":1.0,\"legend\":{\"0\":\"low\",\"1\":null},\"probabilities\":{\"0\":0.0,\"1\":1.0},\"confidence\":1.0}"
+}
+
+test "softmax sums to one and temperature flattens" {
+    let sharp = softmax([1000.0, 999.0, -1000.0], 1.0)
+    assert sct_close(sharp[0] + sharp[1] + sharp[2], 1.0)
+    assert sharp[0] > 0.73 && sharp[0] < 0.74
+    let flat = softmax([1000.0, 999.0, -1000.0], 1000.0)
+    assert flat[0] < sharp[0]
+}
+
+test "round6 rounds to six places" {
+    assert round6(0.123_456_4) == 0.123_456
+    assert round6(0.123_456_6) == 0.123_457
+    assert round6(1.0) == 1.0
+}
+
+test "requests keep question and option order" {
+    let r = SystemOneRequest.from_json(std.bytes.of_str(r#"
+        {"questions": {
+            "z": {"criteria": {"y": "Y", "b": null, "a": [1]}, "type": "choice", "instructions": "Pick"},
+            "a": {"type": "score", "criteria": ["lo", "hi"]},
+            "m": {"type": "noul", "criteria": {"true": "T"}}
+         },
+         "state": {"k": 1}, "model": "elephant-1",
+         "media": [{"type": "image", "url": "u"}, {"type": "video", "frames": [{"path": "f"}], "fps": 2}]}
+    "#))?
+    r.validate()?
+    assert r.model == "elephant-1"
+    assert [q.0.clone() for q in r.questions] == ["z", "a", "m"]
+    assert [q.1.kind() for q in r.questions] == ["choice", "score", "noul"]
+    let .Choice { criteria, .. } = r.questions[0].1 else { fail NotFound {} }
+    assert [c.0.clone() for c in criteria] == ["y", "b", "a"]
+    let .Noul { instructions, criteria: .Some(c) } = r.questions[2].1 else { fail NotFound {} }
+    assert instructions is .None
+    assert c.yes is .Some(.Str(_))
+    assert c.no is .None
+    assert r.media.len() == 2
+    let .Video { frames, fps } = r.media[1] else { fail NotFound {} }
+    assert frames.len() == 1
+    assert fps == .Some(2.0)
+}
+
+test "a repeated key keeps its place and takes the last value" {
+    let r = SystemOneRequest.from_json(std.bytes.of_str(
+        r#"{"state":1,"questions":{"a":{"type":"noul"},"b":{"type":"noul"},"a":{"type":"score","criteria":["x","y"]}}}"#
+    ))?
+    assert [q.0.clone() for q in r.questions] == ["a", "b"]
+    assert r.questions[0].1.kind() == "score"
+}
+
+test "validation limits" {
+    assert sct_refusal(sct_sized("choice", MAX_CHOICE_OPTIONS)) == ""
+    assert sct_refusal(sct_sized("score", MAX_SCORE_LEVELS)) == ""
+    for body in [
+        "{\"state\":\"s\",\"questions\":{}}",
+        sct_sized("choice", 0),
+        sct_sized("choice", MAX_CHOICE_OPTIONS + 1),
+        sct_sized("score", 0),
+        sct_sized("score", MAX_SCORE_LEVELS + 1),
+        "{\"questions\":{\"q\":{\"type\":\"noul\"}}",
+        "{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"essay\"}}}",
+        "[]",
+        "",
+    ] {
+        assert sct_refusal(body) != ""
+    }
+}

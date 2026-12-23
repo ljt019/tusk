@@ -1,0 +1,189 @@
+namespace tusk
+
+priv fn mt_info(move worker: Option<MetricsWorkerInfo>) -> MetricsSnapshotInfo {
+    MetricsSnapshotInfo {
+        model_name: "base\"labs\\el\nephant",
+        version: "0.4.0",
+        quant_mode: "nf4",
+        attention: "block_bidirectional",
+        fork_mode: "native",
+        gpu_arch: "sm_86",
+        queue_depth: 3,
+        resident_vram_bytes: 1000,
+        vram_budget_bytes: 2000,
+        prefix_pool_bytes: 500,
+        worker,
+    }
+}
+
+priv fn mt_worker() -> MetricsWorkerInfo {
+    let cache = CacheStats { hits: 5, misses: 6, evictions: 7, entries: 8, used_bytes: 90, max_bytes: 100, pool_bytes: 100 }
+    MetricsWorkerInfo { gpu_total_bytes: 24_000, gpu_free_bytes: 4_000, cache }
+}
+
+test "unknown paths collapse" {
+    assert normalize_path("/v1/systemone") == "/v1/systemone"
+    assert normalize_path("/wp-admin.php") == "*"
+    assert normalize_path("") == "*"
+}
+
+test "unknown methods collapse" {
+    assert normalize_method("GET") == "GET"
+    assert normalize_method("POST") == "POST"
+    assert normalize_method("PROPFIND") == "OTHER"
+    assert normalize_method("CUSTOM_EXT") == "OTHER"
+}
+
+test "histogram buckets are cumulative" {
+    provide { std.sys.Clock.Fixed } {
+        let m = MetricsRecorder.new()
+        defer MetricsRecorder.close(move m)
+        m.observe("/health", "GET", 200, 0.003)
+        m.observe("/health", "GET", 200, 0.2)
+        m.observe("/health", "GET", 200, 100.0)
+        let .Some(h) = m.durations("/health") else { fail NotFound {} }
+        // At most 0.005, 0.25 and 60 s; the 100 s request is only in +Inf.
+        assert h.counts[0] == 1
+        assert h.counts[5] == 2
+        assert h.counts[12] == 2
+        assert h.count == 3
+        assert m.durations("/metrics") is .None
+    }
+}
+
+test "label escaping" {
+    assert escape_label("a\"b\\c") == "a\\\"b\\\\c"
+    assert escape_label("x\ny") == "x\\ny"
+}
+
+test "in flight excludes metrics scrapes" {
+    provide { std.sys.Clock.Fixed } {
+        let m = MetricsRecorder.new()
+        defer MetricsRecorder.close(move m)
+        m.request_started("/v1/systemone")
+        m.request_started("/wp-admin.php")
+        m.request_started("/metrics")
+        assert m.in_flight() == 2
+        m.request_finished("/v1/systemone")
+        m.request_finished("/metrics")
+        assert m.in_flight() == 1
+    }
+}
+
+test "observations from many tasks all count" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let m = MetricsRecorder.new()
+        defer MetricsRecorder.close(move m)
+        let ids: Vec<u64> = Vec.from_fn(200, { i => i })
+        std.tasks.par_for(ids, { i =>
+            m.request_started("/health")
+            m.observe("/health", "GET", if i % 2 == 0 { 200u16 } else { 503u16 }, 0.01)
+            m.request_finished("/health")
+        })
+        let .Some(h) = m.durations("/health") else { fail NotFound {} }
+        assert h.count == 200 && h.counts[1] == 200 && h.counts[0] == 0
+        assert m.in_flight() == 0
+        let text = render_prometheus(m, mt_info(move Option<MetricsWorkerInfo>.None), ProcessStats {})
+        assert text.contains("tusk_requests_total{path=\"/health\",method=\"GET\",status=\"200\"} 100\n")
+        assert text.contains("tusk_requests_total{path=\"/health\",method=\"GET\",status=\"503\"} 100\n")
+    }
+}
+
+test "proc parsing" {
+    assert parse_status_rss("Name:\tx\nVmHWM:\t  9 kB\nVmRSS:\t  1234 kB\nThreads:\t1\n") == .Some(1234 * 1024)
+    assert parse_status_rss("Name:\tx\n") is .None
+    // The command name may itself hold spaces and parentheses.
+    assert parse_stat_cpu("12 (a ) b) R 1 2 3 4 5 6 7 8 9 10 250 125 0 0 20") == .Some(3.75)
+    assert parse_stat_cpu("12 (a) R 1 2") is .None
+    assert parse_stat_cpu("") is .None
+}
+
+test "process stats read this process" {
+    provide { std.sys.Host } {
+        let p = process_stats()
+        let linux = std.os.target() is .Linux
+        assert linux == (p.rss_bytes is .Some(_))
+        assert linux == (p.cpu_seconds is .Some(_))
+    }
+}
+
+test "render emits every series in exposition format" {
+    provide { std.sys.Clock.Fixed } {
+        let m = MetricsRecorder.new()
+        defer MetricsRecorder.close(move m)
+        m.request_started("/v1/systemone")
+        m.observe("/v1/systemone", "POST", 200, 0.5)
+        m.observe("/v1/systemone", "POST", 200, 1.5)
+        m.observe("/nope", "BREW", 404, 0.001)
+        m.observe("/v1/systemone", "GET", 405, 0.25)
+        let process = ProcessStats { rss_bytes: .Some(4096), cpu_seconds: .Some(1.25) }
+        let text = render_prometheus(m, mt_info(.Some(mt_worker())), process)
+
+        let head = """
+            # HELP tusk_info Engine identity; always 1.
+            # TYPE tusk_info gauge
+            tusk_info{model="base\\"labs\\\\el\\nephant",engine="tusk",version="0.4.0",quant="nf4",attention="block_bidirectional",fork_mode="native",gpu_arch="sm_86"} 1
+            # HELP tusk_start_time_seconds Process start time (Unix seconds).
+            # TYPE tusk_start_time_seconds gauge
+            tusk_start_time_seconds 0
+            # HELP tusk_in_flight HTTP requests being handled now, excluding /metrics scrapes.
+            # TYPE tusk_in_flight gauge
+            tusk_in_flight 1
+            # HELP tusk_queue_depth Messages waiting for the GPU worker.
+            # TYPE tusk_queue_depth gauge
+            tusk_queue_depth 3
+            # HELP tusk_requests_total HTTP requests by path, method and status.
+            # TYPE tusk_requests_total counter
+            tusk_requests_total{path="*",method="OTHER",status="404"} 1
+            tusk_requests_total{path="/v1/systemone",method="GET",status="405"} 1
+            tusk_requests_total{path="/v1/systemone",method="POST",status="200"} 2
+            # HELP tusk_request_duration_seconds Time from request start to response start, by path.
+            # TYPE tusk_request_duration_seconds histogram
+            tusk_request_duration_seconds_bucket{path="*",le="0.005"} 1
+            tusk_request_duration_seconds_bucket{path="*",le="0.01"} 1
+            """
+        assert text[..head.len()] == head
+        let path_block = """
+            tusk_request_duration_seconds_bucket{path="/v1/systemone",le="0.1"} 0
+            tusk_request_duration_seconds_bucket{path="/v1/systemone",le="0.25"} 1
+            tusk_request_duration_seconds_bucket{path="/v1/systemone",le="0.5"} 2
+            tusk_request_duration_seconds_bucket{path="/v1/systemone",le="1"} 2
+            tusk_request_duration_seconds_bucket{path="/v1/systemone",le="2.5"} 3
+            tusk_request_duration_seconds_bucket{path="/v1/systemone",le="5"} 3
+            tusk_request_duration_seconds_bucket{path="/v1/systemone",le="10"} 3
+            tusk_request_duration_seconds_bucket{path="/v1/systemone",le="30"} 3
+            tusk_request_duration_seconds_bucket{path="/v1/systemone",le="60"} 3
+            tusk_request_duration_seconds_bucket{path="/v1/systemone",le="+Inf"} 3
+            tusk_request_duration_seconds_sum{path="/v1/systemone"} 2.25
+            tusk_request_duration_seconds_count{path="/v1/systemone"} 3
+            # HELP tusk_process_resident_memory_bytes Resident set size.
+            # TYPE tusk_process_resident_memory_bytes gauge
+            tusk_process_resident_memory_bytes 4096
+            # HELP tusk_process_cpu_seconds_total User plus system CPU time.
+            # TYPE tusk_process_cpu_seconds_total counter
+            tusk_process_cpu_seconds_total 1.25
+            """
+        assert text.contains(path_block)
+        for line in [
+            "tusk_model_resident_bytes 1000", "tusk_vram_budget_bytes 2000", "tusk_prefix_pool_bytes 500",
+            "tusk_worker_up 1", "tusk_gpu_memory_used_bytes 20000", "tusk_gpu_memory_total_bytes 24000",
+            "tusk_prefix_cache_hits_total 5", "tusk_prefix_cache_misses_total 6",
+            "tusk_prefix_cache_evictions_total 7", "tusk_prefix_cache_entries 8",
+            "tusk_prefix_cache_bytes 90", "tusk_prefix_cache_max_bytes 100",
+        ] {
+            assert text.contains("\n$line\n")
+        }
+        assert text.ends_with("\n")
+    }
+}
+
+test "render without a worker or process stats" {
+    provide { std.sys.Clock.Fixed } {
+        let m = MetricsRecorder.new()
+        defer MetricsRecorder.close(move m)
+        let text = render_prometheus(m, mt_info(move Option<MetricsWorkerInfo>.None), ProcessStats {})
+        assert text.contains("\ntusk_worker_up 0\n")
+        assert !text.contains("tusk_gpu_memory") && !text.contains("tusk_prefix_cache")
+        assert !text.contains("tusk_process_")
+    }
+}

@@ -1,0 +1,55 @@
+/// The order in which a coalesced batch prefills the prefixes its cache does not hold.
+namespace tusk
+
+@derive(Eq)
+pub enum ColdStep {
+    /// Prefill one cold prefix solo. `flush_before` is set for long prefixes (`len > prefill_cap`)
+    /// so already-resolved shorter requests reply and release their slab pins before a long
+    /// prefill begins.
+    Solo { key: [u8; 32], flush_before: bool }
+    /// Pack 2+ short non-empty cold prefixes (sum <= `prefill_cap`) into one ragged prefill pass.
+    Packed { keys: Vec<[u8; 32]> }
+}
+
+/// Orders unique cold prefixes shortest-first (stable, preserving arrival order on ties) and packs
+/// consecutive short non-empty prefixes whose lengths sum to `<= prefill_cap` (up to
+/// `max_prefill_batch`). Because every item in a coalesced batch completes before the scheduler
+/// drains the next batch, shortest-first ordering eliminates intra-batch head-of-line blocking and
+/// prevents long documents from fragmenting short packed batches without starving long requests
+/// across batches.
+pub fn plan_cold_steps(
+    cold: Vec<([u8; 32], u64)>, prefill_cap: u64, max_prefill_batch: u64,
+) -> Vec<ColdStep> {
+    let sorted = cold.clone()
+    sorted.sort_by_key { item => item.1 }
+
+    let steps: Vec<ColdStep> = []
+    let cursor: u64 = 0
+    while cursor < sorted.len() {
+        let end = cursor
+        let tok_sum: u64 = 0
+        while end < sorted.len() {
+            let len = sorted[end].1
+            if end > cursor
+                && (len == 0
+                    || tok_sum == 0
+                    || tok_sum + len > prefill_cap
+                    || end - cursor >= max_prefill_batch)
+            {
+                break
+            }
+            tok_sum += len
+            end += 1
+            if len == 0 || tok_sum >= prefill_cap { break }
+        }
+
+        if end - cursor == 1 {
+            let (key, len) = sorted[cursor]
+            steps.push(.Solo { key, flush_before: len > prefill_cap })
+        } else {
+            steps.push(.Packed { keys: [sorted[i].0 for i in cursor..end] })
+        }
+        cursor = end
+    }
+    steps
+}

@@ -1,0 +1,457 @@
+namespace tusk
+
+pub const PROMPT_VERSION: str = "qev-labels-v2"
+
+pub const SYSTEM_PROMPT: str = "Apply the question to the state. Choose exactly one of the listed options. Respond with only its uppercase letter, with no explanation or reasoning."
+
+pub const NOUL_DEFAULT_INSTRUCTIONS: str = "Is the statement true, or is the answer to the question yes?"
+pub const NOUL_DEFAULT_TRUE: str = "the statement is true / the answer is yes"
+pub const NOUL_DEFAULT_FALSE: str = "the statement is false / the answer is no"
+
+pub const NONE_OPTION: str = "none of the options listed here"
+pub const NONE_DESCRIPTION: str = "The correct option is not among the options listed in this question."
+
+pub const MAX_SLOTS: u64 = 256
+
+/// Pairs of capitals that Qwen3.5's vocabulary has no single token for.
+const NOT_ONE_TOKEN: [str; 25] = [
+    "BQ", "BZ", "CJ", "CQ", "CZ", "DQ", "DZ", "EJ", "EY", "FJ", "FQ", "FV", "FZ", "GJ", "GK", "GQ",
+    "GZ", "HJ", "IY", "JF", "JG", "JH", "JL", "JN", "JQ",
+]
+
+const VISION_START: str = "<|vision_start|>"
+const VISION_END: str = "<|vision_end|>"
+/// Stands in for a question when the shared part of a prompt is measured.
+const PREFIX_MARK: str = "QEV_PREFIX_MARK"
+
+/// Why a request could not be rendered or tokenized.
+pub struct PromptError {
+    pub why: str
+}
+
+/// The 256 answer labels of `OneJev/qev/prompt.py`: `A..Z`, then `AA..JU` without the pairs that
+/// are not one token.
+pub fn slot_labels() -> Vec<str> {
+    let labels: Vec<str> = Vec.with_capacity(MAX_SLOTS)
+    for a in 0u32..26 { labels.push(letters(0, a)) }
+    for a in 1u32..=26 {
+        for b in 0u32..26 {
+            let pair = letters(a, b)
+            if is_split_label(pair) { continue }
+            labels.push(pair)
+            if labels.len() == MAX_SLOTS { return labels }
+        }
+    }
+    labels
+}
+
+priv fn is_split_label(pair: str) -> bool {
+    for bad in NOT_ONE_TOKEN {
+        if bad == pair { return true }
+    }
+    false
+}
+
+/// The `first`th capital counting from 1, or nothing for 0, then the `second`th from 0.
+priv fn letters(first: u32, second: u32) -> str {
+    let s = ""
+    if first > 0 { s.push_scalar('A' + first - 1) }
+    s.push_scalar('A' + second)
+    s
+}
+
+/// `s` without leading or trailing Unicode whitespace.
+priv fn trim_unicode(s: str) -> view str {
+    let start = space_run_end(s, 0)
+    s[start..std.num.max(space_run_start(s, s.len()), start)]
+}
+
+/// An instruction or description as prompt text: trimmed text, nothing for `null`, and any other
+/// value as indented JSON.
+pub fn render_entry(entry: std.json.Value) -> str {
+    match entry {
+        .Null => "",
+        .Str(text) => trim_unicode(text).to_owned(),
+        _ => std.json.encode_pretty(entry),
+    }
+}
+
+/// `render_entry` that leaves the whitespace around text alone.
+pub fn render_state(state: std.json.Value) -> str {
+    if state is .Str(text) { text.clone() } else { render_entry(state) }
+}
+
+pub fn state_block(state: std.json.Value) -> str { "<state>\n${render_state(state)}\n</state>\n\n" }
+
+pub struct RenderedQuestion {
+    pub qid: str
+    pub kind: str
+    /// The answers the slots stand for: `yes`/`no`, option names or level numbers.
+    pub labels: Vec<str>
+    pub descriptions: Vec<std.json.Value>
+    pub suffix: str
+    pub n_slots: u64
+}
+
+/// The rendered `entry`, or `fallback` when it is absent or `null`.
+priv fn entry_or(entry: Option<std.json.Value>, fallback: str) -> str {
+    if entry is .Some(v) {
+        if !(v is .Null) { return render_entry(v) }
+    }
+    fallback.clone()
+}
+
+/// Renders one question byte for byte as `OneJev/qev/prompt.py:render_question` does. `order`
+/// lists the options to show, by index, first slot first.
+pub fn render_question(
+    qid: str, q: Question, order: Option<[u64]> = .None,
+) -> RenderedQuestion fails { PromptError } {
+    let labels: Vec<str> = []
+    let names: Vec<str> = []
+    let descriptions: Vec<std.json.Value> = []
+    let (instructions, default_instructions) = match q {
+        .Noul { instructions, criteria } => {
+            labels = ["yes", "no"]
+            names = ["yes", "no"]
+            let (yes, no) = if criteria is .Some(c) {
+                (entry_or(c.yes, NOUL_DEFAULT_TRUE), entry_or(c.no, NOUL_DEFAULT_FALSE))
+            } else {
+                (NOUL_DEFAULT_TRUE.clone(), NOUL_DEFAULT_FALSE.clone())
+            }
+            descriptions = [.Str(yes), .Str(no)]
+            (entry_or(instructions, ""), NOUL_DEFAULT_INSTRUCTIONS)
+        }
+        .Choice { instructions, criteria } => {
+            for option in criteria {
+                labels.push(option.0.clone())
+                names.push(option.0.clone())
+                descriptions.push(option.1.clone())
+            }
+            (entry_or(instructions, ""), "Which option applies to the state?")
+        }
+        .Score { instructions, criteria } => {
+            for i in 0..criteria.len() {
+                labels.push("$i")
+                names.push("level $i")
+                descriptions.push(criteria[i].clone())
+            }
+            (entry_or(instructions, ""), "Which level describes the state?")
+        }
+    }
+    if labels.len() > MAX_SLOTS {
+        fail PromptError {
+            why: "${labels.len()} options exceed the $MAX_SLOTS slots of prompt $PROMPT_VERSION"
+        }
+    }
+    if order is .Some(shown) {
+        labels = [labels[i].clone() for i in shown]
+        names = [names[i].clone() for i in shown]
+        descriptions = [descriptions[i].clone() for i in shown]
+    }
+
+    let k = labels.len()
+    let slots = slot_labels()
+    slots.truncate(k)
+    let suffix = if q is .Score { .. } { "Rate the state: " } else { "Question: " }
+    suffix.push(if instructions.is_empty() { default_instructions } else { instructions })
+    suffix.push("\n\nOptions:\n")
+    for i in 0..k {
+        suffix.push("${slots[i]}. ${names[i]}")
+        let text = render_entry(descriptions[i])
+        if !text.is_empty() { suffix.push(": $text") }
+        suffix.push("\n")
+    }
+    suffix.push(if k <= 26 { "\nAnswer with one letter: " } else { "\nAnswer with one label: " })
+    suffix.push("${std.text.join(slots, ", ")}.")
+    RenderedQuestion { qid: qid.clone(), kind: q.kind(), labels, descriptions, suffix, n_slots: k }
+}
+
+/// Replaces the `<image:N>` and `<video:N>` placeholders of `user_text` with Qwen3.5 vision
+/// blocks. As in `OneJev/qev/media.py`, they count from 1 and must name every item once, in
+/// order. Without media, text that looks like a placeholder is just text.
+pub fn expand_media_placeholders(user_text: str, media: [MediaItem]) -> str fails { PromptError } {
+    if media.is_empty() { return user_text.clone() }
+    let out: str = ""
+    let seen: Vec<u64> = []
+    let done: u64 = 0
+    let from: u64 = 0
+    while (try user_text.find_from("<", from)).ok() is .Some(at) {
+        from = at + 1
+        let .Some(mark) = parse_placeholder(user_text[at..]) else { continue }
+        let kind = if mark.is_video { "video" } else { "image" }
+        let n = mark.number
+        if n < 1 || n > media.len() {
+            fail PromptError { why: "placeholder <$kind:$n> does not match media $n of ${media.len()}" }
+        }
+        out.push(user_text[done..at])
+        match media[n - 1] {
+            .Image { .. } => {
+                if mark.is_video { fail wrong_media_kind(kind, n, "image") }
+                out.push("<|vision_start|><|image_pad|><|vision_end|>")
+            }
+            .Video { frames, fps } => {
+                if !mark.is_video { fail wrong_media_kind(kind, n, "video") }
+                out.push(video_block(frames.len(), prompt_video_fps(fps)?))
+            }
+        }
+        seen.push(n)
+        done = at + mark.len
+        from = done
+    }
+    out.push(user_text[done..])
+    let in_order = seen.len() == media.len()
+    for i in 0..seen.len() { in_order = in_order && seen[i] == i + 1 }
+    if !in_order {
+        fail PromptError {
+            why: "media must be referenced once each, in order, by <image:N> / <video:N>; saw [${std.text.join([std.text.show(n) for n in seen], ", ")}] for ${media.len()} items"
+        }
+    }
+    out
+}
+
+priv fn wrong_media_kind(kind: str, n: u64, actual: str) -> PromptError {
+    PromptError { why: "placeholder <$kind:$n> does not match media[$n] type $actual" }
+}
+
+@derive(Copy)
+priv struct Placeholder {
+    is_video: bool
+    number: u64
+    len: u64
+}
+
+/// The `<image:N>` or `<video:N>` that `text` starts with.
+priv fn parse_placeholder(text: str) -> Option<Placeholder> {
+    let is_video = text.starts_with("<video:")
+    if !is_video && !text.starts_with("<image:") { return .None }
+    let close = text.find(">") ?? return .None
+    let digits: view str = text[7..close]
+    for b in std.bytes.of_str(digits) {
+        if b < '0' || b > '9' { return .None }
+    }
+    let number = std.num.parse_u64(digits) ?? return .None
+    .Some(Placeholder { is_video, number, len: close + 1 })
+}
+
+/// The chat template's `<|vision_start|><|video_pad|><|vision_end|>` with the pad replaced the way
+/// transformers' Qwen3VLProcessor replaces it: one `<{t:.1f} seconds>` and vision block per
+/// temporal patch, whose pad later grows to that patch's merged token count. The template's own
+/// start and end tokens stay around them, as in qev's (and training's) prompts.
+priv fn video_block(num_frames: u64, fps: f64) -> str {
+    let out = VISION_START.clone()
+    for t in prompt_video_timestamps(num_frames, fps) {
+        out.push("<${format_seconds_1f(t)} seconds>$VISION_START<|video_pad|>$VISION_END")
+    }
+    out.push(VISION_END)
+    out
+}
+
+/// The frame rate that timestamps use: qev's `float(fps or 1.0)`.
+priv fn prompt_video_fps(fps: Option<f64>) -> f64 fails { PromptError } {
+    let .Some(f) = fps else { return 1.0 }
+    if !(f.is_finite() && f >= 0.0) {
+        let shown = "$f"
+        fail PromptError {
+            why: "video fps must be a positive number, got ${shown.strip_suffix(".0") ?? shown}"
+        }
+    }
+    if f == 0.0 { 1.0 } else { f }
+}
+
+/// Mean time of the two frames of each temporal patch, the last frame repeated to fill a pair.
+priv fn prompt_video_timestamps(num_frames: u64, fps: f64) -> Vec<f64> {
+    let times: Vec<f64> = []
+    let i: u64 = 0
+    while i < num_frames {
+        let j = std.num.min(i + 1, num_frames - 1)
+        times.push((i.to_f64() / fps + j.to_f64() / fps) / 2.0)
+        i += 2
+    }
+    times
+}
+
+/// Python's `f"{x:.1f}"` for `x >= 0`: rounds the exact binary value, half to even.
+priv fn format_seconds_1f(x: f64) -> str {
+    // From 2^53 on every `f64` is whole, and past `u64` nothing sensible is left to print.
+    let whole = x.to_u64()
+    // Tenths in units of 2^-57. A fraction with bits below that is under 1/32 and rounds to 0.
+    let scaled = ((x - whole.to_f64()) * 144_115_188_075_855_872.0).to_u64() * 10
+    let tenths = scaled >> 57
+    let rest = scaled & ((1u64 << 57) - 1)
+    let half: u64 = 1u64 << 56
+    if rest > half || (rest == half && tenths % 2 == 1) { tenths += 1 }
+    "${whole + tenths / 10}.${tenths % 10}"
+}
+
+/// The Qwen3.5 chat prompt with `add_generation_prompt=True` and `enable_thinking=False`, byte for
+/// byte as `elephant-1/chat_template.jinja` renders it.
+pub fn render_chat_prompt(
+    state: std.json.Value, suffix: str, media: [MediaItem],
+) -> str fails { PromptError } {
+    let user = expand_media_placeholders(state_block(state), media)?
+    if !media.is_empty() && (suffix.contains("<image:") || suffix.contains("<video:")) {
+        fail PromptError { why: "media placeholders belong in the state, not in a question" }
+    }
+    user.push(suffix)
+    let out = "<|im_start|>system\n$SYSTEM_PROMPT<|im_end|>\n<|im_start|>user\n"
+    out.push(trim_unicode(user))
+    out.push("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    out
+}
+
+/// A Qwen3.5 tokenizer whose answer slots are known to be one distinct token each.
+pub struct ElephantTokenizer {
+    pub inner: BpeTokenizer
+    /// Token id of each label of `slot_labels()`, up to the model's slot count.
+    pub slot_ids: Vec<u32>
+    pub image_token_id: u32
+    pub video_token_id: u32
+    pub vision_start_token_id: u32
+    pub vision_end_token_id: u32
+}
+
+/// Loads `tokenizer.json` from `model_dir` and checks the first `n_slots` answer labels.
+pub fn ElephantTokenizer.from_dir(
+    model_dir: str,
+    n_slots: u64,
+    image_token_id: u32,
+    video_token_id: u32,
+    vision_start_token_id: u32,
+    vision_end_token_id: u32,
+) -> ElephantTokenizer needs { std.sys.Fs } fails { PromptError } {
+    let path = std.path.join(model_dir, "tokenizer.json")
+    let inner = try { BpeTokenizer.from_file(path)? } catch {
+        BpeError { why } => fail PromptError { why }
+    }
+    let labels = slot_labels()
+    labels.truncate(n_slots)
+    let slot_ids: Vec<u32> = Vec.with_capacity(labels.len())
+    for label in labels {
+        let ids = prompt_encode(inner, label)?
+        if ids.len() != 1 {
+            fail PromptError { why: "answer slot $label encodes to ${ids.len()} tokens (expected 1)" }
+        }
+        let decoded = inner.decode(ids)
+        if decoded != label { fail PromptError { why: "answer slot $label round-trips to $decoded" } }
+        if slot_ids.contains(ids[0]) {
+            fail PromptError { why: "answer slot token collision on $label (id=${ids[0]})" }
+        }
+        slot_ids.push(ids[0])
+    }
+    ElephantTokenizer {
+        inner, slot_ids, image_token_id, video_token_id, vision_start_token_id, vision_end_token_id
+    }
+}
+
+priv fn prompt_encode(t: BpeTokenizer, text: str) -> Vec<u32> fails { PromptError } {
+    try { t.encode(text)? } catch { BpeError { why } => fail PromptError { why } }
+}
+
+pub fn ElephantTokenizer.encode(t: ElephantTokenizer, text: str) -> Vec<u32> fails { PromptError } {
+    prompt_encode(t.inner, text)?
+}
+
+pub struct TokenizedRequest {
+    /// The shared prefix, each vision pad repeated once per merged visual token.
+    pub prefix_ids: Vec<u32>
+    /// Per prefix token: 0 for text, 1 for an image, 2 for a video.
+    pub mm_token_type_ids: Vec<i32>
+    /// One per question.
+    pub suffixes: Vec<Vec<u32>>
+    pub first_prompt: str
+}
+
+/// Tokenizes the prefix that all questions share and each question's suffix.
+///
+/// With `enforce_noncausal_boundary`, the shared tokens must end exactly where the suffix text
+/// starts (`qev/engine.py:_split`, `qev/readout.py:token_layout`), which block-bidirectional
+/// attention relies on. The i-th `<|image_pad|>` or `<|video_pad|>` of the prefix is repeated
+/// `vision_token_counts[i]` times.
+pub fn ElephantTokenizer.split_prefix_and_suffixes(
+    t: ElephantTokenizer,
+    state: std.json.Value,
+    rendered: [RenderedQuestion],
+    media: [MediaItem],
+    vision_token_counts: [u64],
+    enforce_noncausal_boundary: bool,
+) -> TokenizedRequest fails { PromptError } {
+    // The questions share almost every word of the state, so they share a word cache too.
+    let scratch = t.inner.scratch()
+    let marked = render_chat_prompt(state, PREFIX_MARK, media)?
+    // The last mark: the state may contain the text too.
+    let cut = marked.rfind(PREFIX_MARK) ?? fail PromptError { why: "prefix marker missing from prompt" }
+    let shared = try { t.inner.encode_with(marked[..cut], mut scratch)? } catch {
+        BpeError { why } => fail PromptError { why }
+    }
+
+    let n = shared.len()
+    let first_prompt: str = ""
+    let full_ids: Vec<Vec<u32>> = []
+    // How many tokens of each prompt end at or before its suffix.
+    let boundaries: Vec<u64> = []
+    for r in rendered {
+        let prompt = render_chat_prompt(state, r.suffix, media)?
+        let start = prompt.rfind(r.suffix) ?? fail PromptError {
+            why: "rendered suffix not found inside chat prompt"
+        }
+        let (ids, offsets) = try { t.inner.encode_with_offsets_with(prompt, mut scratch)? } catch {
+            BpeError { why } => fail PromptError { why }
+        }
+        let before: u64 = 0
+        while before < offsets.len() && offsets[before].1 <= start { before += 1 }
+        boundaries.push(before)
+        let same: u64 = 0
+        while same < n && same < ids.len() && ids[same] == shared[same] { same += 1 }
+        n = same
+        full_ids.push(ids)
+        if first_prompt.is_empty() { first_prompt = prompt }
+    }
+
+    let vision_ids: Vec<u32> = [
+        t.image_token_id, t.video_token_id, t.vision_start_token_id, t.vision_end_token_id,
+    ]
+    let suffixes: Vec<Vec<u32>> = []
+    for ids in full_ids {
+        if ids.len() == n {
+            fail PromptError { why: "a branch has an empty suffix; state block boundary mismatch" }
+        }
+        let suffix = ids.slice(n, ids.len())
+        if suffix.any({ id => vision_ids.contains(id) }) {
+            fail PromptError { why: "vision tokens found inside question suffix" }
+        }
+        suffixes.push(suffix)
+    }
+    if enforce_noncausal_boundary {
+        for before in boundaries {
+            if before == n { continue }
+            fail PromptError {
+                why: "prefix block ends at token $before by character offset, but shared cache prefix ends at $n"
+            }
+        }
+    }
+
+    let prefix_ids: Vec<u32> = Vec.with_capacity(n)
+    let mm_token_type_ids: Vec<i32> = Vec.with_capacity(n)
+    let pads: u64 = 0
+    for id in shared.view_of()[..n] {
+        let kind: i32 = if id == t.image_token_id { 1 } else if id == t.video_token_id { 2 } else { 0 }
+        let count: u64 = 1
+        if kind != 0 {
+            if pads == vision_token_counts.len() {
+                fail PromptError { why: "more vision pad tokens than loaded images and video patches" }
+            }
+            count = vision_token_counts[pads]
+            pads += 1
+        }
+        for _ in 0..count {
+            prefix_ids.push(id)
+            mm_token_type_ids.push(kind)
+        }
+    }
+    if pads != vision_token_counts.len() {
+        fail PromptError {
+            why: "expanded $pads vision placeholders, expected ${vision_token_counts.len()}"
+        }
+    }
+    TokenizedRequest { prefix_ids, mm_token_type_ids, suffixes, first_prompt }
+}

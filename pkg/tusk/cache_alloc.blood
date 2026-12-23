@@ -1,0 +1,440 @@
+/// Host-side geometry and allocation for the pre-allocated GPU prefix slab: `PrefixLayout` maps a
+/// prefix length to byte offsets, and `SpanAllocator` leases contiguous unit spans with best-fit
+/// placement and contiguous-window LRU eviction. Nothing here touches device memory.
+namespace tusk
+
+/// Cache-line alignment (bytes) for every sub-slice inside a prefix span.
+pub const SLAB_ALIGN: u64 = 256
+
+priv const CACHE_F32_BYTES: u64 = 4
+priv const CACHE_BF16_BYTES: u64 = 2
+
+priv fn cache_align_up(n: u64, a: u64) -> u64 { (n + a - 1) & ~(a - 1) }
+
+/// A prefix snapshot stored in the slab. This is a plain value: holding one does not protect the
+/// span. Call `SpanAllocator.pin` before the next `reserve` and `unpin` once no reader is left.
+@derive(Copy, Eq, Show)
+pub struct PrefixState {
+    /// Unique per commit, so a handle can be told apart from a later tenant of the same span.
+    pub id: u64
+    pub prefix_len: u64
+    pub rope_delta: i32
+    pub unit_off: u64
+    pub units: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct CacheStats {
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    pub evictions: u64 = 0
+    pub entries: u64 = 0
+    pub used_bytes: u64 = 0
+    /// Cache retention limit; equals `pool_bytes` unless a lower cap was configured.
+    pub max_bytes: u64 = 0
+    /// Total pre-allocated prefix slab size.
+    pub pool_bytes: u64 = 0
+}
+
+/// Byte layout of one prefix snapshot: all recurrent states, then all conv states, then `(k, v)`
+/// per full-attention layer. For `elephant-1` a prefix of `P` tokens takes exactly `1572 + P`
+/// units of 32 KiB.
+@derive(Eq, Show)
+pub struct PrefixLayout {
+    pub n_gdn: u64
+    pub n_full: u64
+    pub rec_elems: u64
+    pub rec_stride_bytes: u64
+    pub conv_elems: u64
+    pub conv_stride_bytes: u64
+    pub gdn_bytes: u64
+    pub kv_elems_per_tok: u64
+    pub unit_bytes: u64
+}
+
+pub fn PrefixLayout.from_dims(
+    n_gdn: u64,
+    n_full: u64,
+    linear_num_v_heads: u64,
+    gdn_conv_dim: u64,
+    num_kv_heads: u64,
+    head_dim: u64,
+) -> PrefixLayout {
+    let rec_elems = linear_num_v_heads * 128 * 128
+    let rec_stride_bytes = cache_align_up(rec_elems * CACHE_F32_BYTES, SLAB_ALIGN)
+    let conv_elems = gdn_conv_dim * 3
+    let conv_stride_bytes = cache_align_up(conv_elems * CACHE_BF16_BYTES, SLAB_ALIGN)
+    let kv_elems_per_tok = num_kv_heads * head_dim
+    let kv_bytes_per_tok = 2 * n_full * kv_elems_per_tok * CACHE_BF16_BYTES
+    PrefixLayout {
+        n_gdn,
+        n_full,
+        rec_elems,
+        rec_stride_bytes,
+        conv_elems,
+        conv_stride_bytes,
+        gdn_bytes: n_gdn * (rec_stride_bytes + conv_stride_bytes),
+        kv_elems_per_tok,
+        unit_bytes: cache_align_up(std.num.max<u64>(kv_bytes_per_tok, SLAB_ALIGN), SLAB_ALIGN),
+    }
+}
+
+/// Aligned bytes of one layer's K (or V) slice for `p_len` tokens.
+pub fn PrefixLayout.kv_slice_stride_bytes(l: PrefixLayout, p_len: u64) -> u64 {
+    cache_align_up(l.kv_elems_per_tok * p_len * CACHE_BF16_BYTES, SLAB_ALIGN)
+}
+
+/// Slab units required for a prefix of `p_len` tokens.
+pub fn PrefixLayout.units_for(l: PrefixLayout, p_len: u64) -> u64 {
+    let raw = l.gdn_bytes + l.n_full * 2 * l.kv_slice_stride_bytes(p_len)
+    (raw + l.unit_bytes - 1) / l.unit_bytes
+}
+
+/// Slab bytes required for a prefix of `p_len` tokens.
+pub fn PrefixLayout.bytes_for(l: PrefixLayout, p_len: u64) -> u64 {
+    l.units_for(p_len) * l.unit_bytes
+}
+
+/// Byte offset of the recurrent state of GDN layer `gdn_layer`.
+pub fn PrefixLayout.rec_byte_off(l: PrefixLayout, unit_off: u64, gdn_layer: u64) -> u64 {
+    unit_off * l.unit_bytes + gdn_layer * l.rec_stride_bytes
+}
+
+/// Byte offset of the conv state of GDN layer `gdn_layer`.
+pub fn PrefixLayout.conv_byte_off(l: PrefixLayout, unit_off: u64, gdn_layer: u64) -> u64 {
+    unit_off * l.unit_bytes + l.n_gdn * l.rec_stride_bytes + gdn_layer * l.conv_stride_bytes
+}
+
+/// Byte offsets `(k, v)` of full-attention layer `full_layer` for a `p_len`-token prefix.
+pub fn PrefixLayout.kv_byte_offs(l: PrefixLayout, unit_off: u64, p_len: u64, full_layer: u64) -> (u64, u64) {
+    let stride = l.kv_slice_stride_bytes(p_len)
+    let k_off = unit_off * l.unit_bytes + l.gdn_bytes + full_layer * 2 * stride
+    (k_off, k_off + stride)
+}
+
+/// Cache key of a prefix: its token ids and the content hashes of its images, length-prefixed.
+pub fn compute_prefix_key(prefix_ids: [u32], image_hashes: [[u8; 32]]) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    let words = std.bytes.Bytes.with_capacity(prefix_ids.len() * 4 + 16)
+    words.push_u64_le(prefix_ids.len())
+    for id in prefix_ids { words.push_u32_le(id) }
+    words.push_u64_le(image_hashes.len())
+    h.update(words)
+    for d in image_hashes { h.update(d) }
+    h.finish()
+}
+
+@derive(Copy)
+priv enum SpanKind {
+    /// Cached entry; evictable while its pin count is zero.
+    Cached { key: [u8; 32], last_used: u64 }
+    /// Uncached live prefix (caching disabled, or larger than the retention cap, or replaced under
+    /// its key while pinned); reclaimed once its pin count reaches zero.
+    Transient
+    /// Being prefilled; always pinned until committed or cancelled.
+    Reserved
+}
+
+priv struct Span {
+    unit_off: u64
+    units: u64
+    pin_count: u64 = 0
+    state: PrefixState
+    kind: SpanKind
+}
+
+priv fn span_end(s: Span) -> u64 { s.unit_off + s.units }
+
+priv fn span_is_pinned(s: Span) -> bool { s.pin_count > 0 || s.kind is .Reserved }
+
+priv fn span_is_cached_as(s: Span, key: [u8; 32]) -> bool {
+    match s.kind {
+        .Cached { key: k, .. } => k == key
+        _ => false
+    }
+}
+
+priv fn span_reserved(unit_off: u64, units: u64) -> Span {
+    let state = PrefixState { id: 0, prefix_len: 0, rope_delta: 0, unit_off, units }
+    Span { unit_off, units, state, kind: .Reserved }
+}
+
+/// `commit` named an offset with no active reservation.
+@derive(Copy, Eq, Show)
+pub struct NoReservation { pub unit_off: u64 }
+
+/// Contiguous-span allocator over `0..total_units`.
+pub struct SpanAllocator {
+    priv total_units: u64
+    priv retain_max_units: u64
+    /// Sorted by `unit_off`, non-overlapping, all within `0..total_units`.
+    priv spans: Vec<Span>
+    priv tick: u64
+    priv next_id: u64
+    priv hits: u64
+    priv misses: u64
+    priv evictions: u64
+}
+
+/// An empty allocator that keeps at most `retain_max_units` cached between batches (`0` disables
+/// caching; live prefixes still lease from the whole slab).
+pub fn SpanAllocator.new(total_units: u64, retain_max_units: u64) -> SpanAllocator {
+    SpanAllocator {
+        total_units,
+        retain_max_units: std.num.min<u64>(retain_max_units, total_units),
+        spans: [],
+        tick: 0,
+        next_id: 1,
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+    }
+}
+
+priv fn alloc_next_tick(mut a: SpanAllocator) -> u64 {
+    a.tick += 1
+    a.tick
+}
+
+/// Frees transient spans that no reader pins any more.
+priv fn alloc_reclaim_dead(mut a: SpanAllocator) {
+    a.spans.retain { s => !(s.kind is .Transient) || s.pin_count > 0 }
+}
+
+/// Index of the committed (not reserved) span at `unit_off`.
+priv fn alloc_committed_at(a: SpanAllocator, unit_off: u64) -> Option<u64> {
+    a.spans.find_index { s => s.unit_off == unit_off && !(s.kind is .Reserved) }
+}
+
+priv fn alloc_reserved_at(a: SpanAllocator, unit_off: u64) -> Option<u64> {
+    a.spans.find_index { s => s.unit_off == unit_off && s.kind is .Reserved }
+}
+
+pub fn SpanAllocator.contains(a: SpanAllocator, key: [u8; 32]) -> bool {
+    a.spans.any { s => span_is_cached_as(s, key) }
+}
+
+/// Looks `key` up, counting a hit or a miss and refreshing its LRU position. The result is not
+/// pinned; see `pin`.
+pub fn SpanAllocator.get(mut a: SpanAllocator, key: [u8; 32]) -> Option<PrefixState> {
+    alloc_reclaim_dead(mut a)
+    let .Some(i) = a.spans.find_index({ s => span_is_cached_as(s, key) }) else {
+        a.misses += 1
+        return .None
+    }
+    a.hits += 1
+    a.spans[i].kind = .Cached { key, last_used: alloc_next_tick(mut a) }
+    .Some(a.spans[i].state)
+}
+
+/// Protects the committed span at `unit_off` from eviction and reuse until a matching `unpin`.
+/// Pins nest. `false` when no committed span starts there.
+pub fn SpanAllocator.pin(mut a: SpanAllocator, unit_off: u64) -> bool {
+    let .Some(i) = alloc_committed_at(a, unit_off) else { return false }
+    a.spans[i].pin_count += 1
+    true
+}
+
+/// Drops one pin from the span at `unit_off`. `false` when that span is absent or not pinned.
+pub fn SpanAllocator.unpin(mut a: SpanAllocator, unit_off: u64) -> bool {
+    let .Some(i) = alloc_committed_at(a, unit_off) else { return false }
+    if a.spans[i].pin_count == 0 { return false }
+    a.spans[i].pin_count -= 1
+    true
+}
+
+/// Whether `need_units` can be reserved right now: `key` is cached already, or a gap exists, or
+/// evicting unpinned entries would make one.
+pub fn SpanAllocator.can_reserve(mut a: SpanAllocator, key: [u8; 32], need_units: u64) -> bool {
+    if a.contains(key) { return true }
+    alloc_reclaim_dead(mut a)
+    if need_units > a.total_units { return false }
+    let seg_start: u64 = 0
+    for s in a.spans {
+        if span_is_pinned(s) {
+            if s.unit_off - seg_start >= need_units { return true }
+            seg_start = span_end(s)
+        }
+    }
+    a.total_units - seg_start >= need_units
+}
+
+@derive(Copy)
+priv struct GapChoice { len: u64, start: u64, insert_at: u64 }
+
+/// Smallest free gap of at least `need_units`; the lowest one on a tie.
+priv fn alloc_best_gap(a: SpanAllocator, need_units: u64) -> Option<GapChoice> {
+    let best: Option<GapChoice> = .None
+    let cursor: u64 = 0
+    let n = a.spans.len()
+    for i in 0..n + 1 {
+        let gap_end = if i == n { a.total_units } else { a.spans[i].unit_off }
+        let len = gap_end - cursor
+        let better = match best {
+            .Some(b) => len < b.len
+            .None => true
+        }
+        if len >= need_units && better { best = .Some(GapChoice { len, start: cursor, insert_at: i }) }
+        if i < n { cursor = span_end(a.spans[i]) }
+    }
+    best
+}
+
+@derive(Copy)
+priv struct WindowChoice { max_last_used: u64, evicted_units: u64, start: u64, first: u64, last: u64 }
+
+/// The run of adjacent unpinned entries whose eviction opens `need_units`, minimising
+/// `(max_last_used, evicted_units)`. Taking one contiguous window avoids scattering evictions
+/// across the slab when a large prefix arrives. Expects `alloc_reclaim_dead` to have run, so every
+/// unpinned span is `Cached`.
+priv fn alloc_best_window(a: SpanAllocator, need_units: u64) -> Option<WindowChoice> {
+    let best: Option<WindowChoice> = .None
+    let n = a.spans.len()
+    for first in 0..n {
+        if span_is_pinned(a.spans[first]) { continue }
+        let start = if first == 0 { 0 } else { span_end(a.spans[first - 1]) }
+        let max_last_used: u64 = 0
+        let evicted_units: u64 = 0
+        for last in first..n {
+            let s = a.spans[last]
+            if span_is_pinned(s) { break }
+            if s.kind is .Cached { last_used, .. } { max_last_used = std.num.max<u64>(max_last_used, last_used) }
+            evicted_units += s.units
+            let end = if last + 1 == n { a.total_units } else { a.spans[last + 1].unit_off }
+            if end - start >= need_units {
+                let better = match best {
+                    .Some(b) => max_last_used < b.max_last_used
+                        || (max_last_used == b.max_last_used && evicted_units < b.evicted_units)
+                    .None => true
+                }
+                if better { best = .Some(WindowChoice { max_last_used, evicted_units, start, first, last }) }
+                break
+            }
+        }
+    }
+    best
+}
+
+/// Replaces `spans[at..at + drop]` with `s`.
+priv fn alloc_splice(mut a: SpanAllocator, at: u64, drop: u64, move s: Span) {
+    for _ in 0..drop { let _ = a.spans.try_remove(at) }
+    a.spans.push(move s)
+    let i = a.spans.len() - 1
+    while i > at {
+        a.spans.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// Reserves `need_units` contiguous units and returns their offset: best fit over free gaps, then
+/// contiguous-window LRU eviction. `.None` when pinned spans leave no room.
+pub fn SpanAllocator.reserve(mut a: SpanAllocator, need_units: u64) -> Option<u64> {
+    alloc_reclaim_dead(mut a)
+    if need_units == 0 || need_units > a.total_units { return .None }
+    if alloc_best_gap(a, need_units) is .Some(g) {
+        alloc_splice(mut a, g.insert_at, 0, span_reserved(g.start, need_units))
+        return .Some(g.start)
+    }
+    let w = alloc_best_window(a, need_units)?
+    let evicted = w.last - w.first + 1
+    a.evictions += evicted
+    alloc_splice(mut a, w.first, evicted, span_reserved(w.start, need_units))
+    .Some(w.start)
+}
+
+/// Whether `(unit_off, units)` is exactly an active reservation.
+pub fn SpanAllocator.is_reserved(a: SpanAllocator, unit_off: u64, units: u64) -> bool {
+    match alloc_reserved_at(a, unit_off) {
+        .Some(i) => a.spans[i].units == units
+        .None => false
+    }
+}
+
+/// Frees the reservation at `unit_off`; does nothing if there is none.
+pub fn SpanAllocator.cancel_reservation(mut a: SpanAllocator, unit_off: u64) {
+    if alloc_reserved_at(a, unit_off) is .Some(i) { let _ = a.spans.try_remove(i) }
+}
+
+/// Turns the reservation at `unit_off` into a readable prefix, cached under `key` when it fits the
+/// retention cap and transient otherwise. The result starts unpinned: `pin` it before the next
+/// call that may reclaim or evict (`get`, `can_reserve`, `reserve`, `commit`, `reset`).
+pub fn SpanAllocator.commit(
+    mut a: SpanAllocator,
+    key: [u8; 32],
+    unit_off: u64,
+    prefix_len: u64,
+    rope_delta: i32,
+) -> PrefixState fails { NoReservation } {
+    let i = alloc_reserved_at(a, unit_off) ?? fail NoReservation { unit_off }
+    let units = a.spans[i].units
+    let state = PrefixState { id: a.next_id, prefix_len, rope_delta, unit_off, units }
+    a.next_id += 1
+    a.spans[i].state = state
+    if a.retain_max_units == 0 || units > a.retain_max_units {
+        a.spans[i].kind = .Transient
+        return state
+    }
+    // A stale copy under the same key leaves the cache; if a reader still pins it, its units must
+    // stay leased until that reader is done.
+    for s in mut a.spans {
+        if span_is_cached_as(s, key) { s.kind = .Transient }
+    }
+    a.spans[i].kind = .Cached { key, last_used: alloc_next_tick(mut a) }
+    // Pinned for the cleanup below, so a cache full of pinned entries cannot evict the new one.
+    a.spans[i].pin_count = 1
+    alloc_reclaim_dead(mut a)
+    alloc_enforce_retention_cap(mut a)
+    let _ = a.unpin(unit_off)
+    state
+}
+
+/// Evicts the least recently used unpinned entries until the cache fits its retention cap.
+priv fn alloc_enforce_retention_cap(mut a: SpanAllocator) {
+    loop {
+        let cached_units: u64 = 0
+        let oldest: Option<(u64, u64)> = .None
+        for i in 0..a.spans.len() {
+            let s = a.spans[i]
+            if s.kind is .Cached { last_used, .. } {
+                cached_units += s.units
+                let older = match oldest {
+                    .Some(o) => last_used < o.1
+                    .None => true
+                }
+                if older && !span_is_pinned(s) { oldest = .Some((i, last_used)) }
+            }
+        }
+        if cached_units <= a.retain_max_units { break }
+        let .Some(victim) = oldest else { break }
+        let _ = a.spans.try_remove(victim.0)
+        a.evictions += 1
+    }
+}
+
+/// Drops every unpinned cached entry and zeroes the counters (used after the startup self-check).
+pub fn SpanAllocator.reset(mut a: SpanAllocator) {
+    a.spans.retain { s => span_is_pinned(s) }
+    a.hits = 0
+    a.misses = 0
+    a.evictions = 0
+}
+
+pub fn SpanAllocator.stats(a: SpanAllocator, unit_bytes: u64) -> CacheStats {
+    let entries: u64 = 0
+    let used_units: u64 = 0
+    for s in a.spans {
+        if s.kind is .Cached { .. } {
+            entries += 1
+            used_units += s.units
+        }
+    }
+    CacheStats {
+        hits: a.hits,
+        misses: a.misses,
+        evictions: a.evictions,
+        entries,
+        used_bytes: used_units * unit_bytes,
+        max_bytes: a.retain_max_units * unit_bytes,
+        pool_bytes: a.total_units * unit_bytes,
+    }
+}

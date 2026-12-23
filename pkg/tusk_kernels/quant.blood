@@ -1,0 +1,692 @@
+/// Weight and activation quantization (per-row FP8; INT8 after a block-diagonal Hadamard rotation)
+/// and the rescale of INT32 or FP32 GEMM accumulators to bf16.
+namespace tusk_kernels
+
+// ---------------------------------------------------------------------------------------------
+// FP8
+// ---------------------------------------------------------------------------------------------
+
+/// The largest magnitude in a row of `k` bf16 values, on every thread of the block.
+@overflow(wrap)
+priv fn row_amax(p_row: u64, k: i32, red: u64) -> f32 needs { GpuDev } {
+    let amax: f32 = 0.0
+    let i = tid()
+    if (k & 7) == 0 {
+        while i < k >> 3 {
+            amax = amax8(amax, unpack8(ld4_u16(p_row, i.to_u64() * 8)))
+            i += ntid()
+        }
+    } else {
+        while i < k {
+            amax = fmaxf(amax, f32_abs(bf(ld_u16(p_row, i.to_u64()))))
+            i += ntid()
+        }
+    }
+    block_max(amax, red)
+}
+
+/// Deterministic per-row FP8 weight quantization (qev/fp8.py:quantize_rows):
+/// scale = max(amax|w|, 1e-12) / 448, q = e4m3(clamp(w / scale)). Grid N, block 256.
+@overflow(wrap)
+pub fn quantize_rows_fp8_kernel(p_w: u64, p_q: u64, p_scales: u64, n: i32, k: i32) needs { GpuDev } {
+    let row = bid_x()
+    if row >= n {
+        return
+    }
+    let red = smem_alloc(0, 32 * 4)
+    let roff = row.to_u64() * k.to_u64()
+    let w_row = p_w + roff * 2
+    let q_row = p_q + roff
+    let scale = quant_scale(row_amax(w_row, k, red), FP8_E4M3_MAX)
+    if tid() == 0 {
+        st_f32(p_scales, row.to_u64(), scale)
+    }
+    // `w / scale` is an exact IEEE division, as in qev/fp8.py, not a product with 1 / scale.
+    let i = tid()
+    if (k & 7) == 0 {
+        while i < k >> 3 {
+            let at = i.to_u64() * 8
+            let v = unpack8(ld4_u16(w_row, at))
+            for j in 0u64..8 {
+                unroll()
+                v[j] = v[j] / scale
+            }
+            store_q8(QUANT_FP8, q_row, at, v, 1.0)
+            i += ntid()
+        }
+    } else {
+        while i < k {
+            store_q1(QUANT_FP8, q_row, i, bf(ld_u16(w_row, i.to_u64())) / scale, 1.0)
+            i += ntid()
+        }
+    }
+}
+
+/// Dynamic per-token FP8 activation quantization; padding rows `[M, M_pad)` are zeroed in place.
+/// Grid M_pad, block 256.
+@overflow(wrap)
+pub fn quantize_tokens_fp8_kernel(p_x: u64, p_xq: u64, p_scales: u64, m: i32, m_pad: i32, k: i32) needs { GpuDev } {
+    let row = bid_x()
+    if row >= m_pad {
+        return
+    }
+    if row >= m {
+        zero_pad_row(p_xq, p_scales, row, k)
+        return
+    }
+    let red = smem_alloc(0, 32 * 4)
+    let roff = row.to_u64() * k.to_u64()
+    let x_row = p_x + roff * 2
+    let q_row = p_xq + roff
+
+    // One pass in registers for K <= 4096: 256 threads hold up to 16 values each.
+    if (k & 7) == 0 && k <= 4096 && ntid() == 256 {
+        let vec = k >> 3
+        let regs: [[f32; 8]; 2] = [[0.0; 8]; 2]
+        let amax: f32 = 0.0
+        for u in 0u64..2 {
+            unroll()
+            let idx = tid() + u.to_i32() * 256
+            if idx < vec {
+                regs[u] = unpack8(ld4_u16(x_row, idx.to_u64() * 8))
+                amax = amax8(amax, regs[u])
+            }
+        }
+        let scale = quant_scale(block_max(amax, red), FP8_E4M3_MAX)
+        let inv_scale = 1.0 / scale
+        if tid() == 0 {
+            st_f32(p_scales, row.to_u64(), scale)
+        }
+        for u in 0u64..2 {
+            unroll()
+            let idx = tid() + u.to_i32() * 256
+            if idx < vec {
+                store_q8(QUANT_FP8, q_row, idx.to_u64() * 8, regs[u], inv_scale)
+            }
+        }
+        return
+    }
+
+    let scale = quant_scale(row_amax(x_row, k, red), FP8_E4M3_MAX)
+    let inv_scale = 1.0 / scale
+    if tid() == 0 {
+        st_f32(p_scales, row.to_u64(), scale)
+    }
+    quantize_bf16_row(QUANT_FP8, x_row, q_row, k, inv_scale)
+}
+
+// ---------------------------------------------------------------------------------------------
+// INT8 after a Hadamard rotation
+// ---------------------------------------------------------------------------------------------
+
+/// The in-place fast Walsh-Hadamard transform of `b` floats (a power of two) in shared memory.
+@overflow(wrap)
+priv fn fwht_block_smem(s_row: u64, b: i32) needs { GpuDev } {
+    let s: i32 = 0
+    while (1 << s) < b {
+        let h = 1 << s
+        let p = tid()
+        while p < b >> 1 {
+            // Pair `p`: insert a zero at bit `s` for the lower element, a one for the upper.
+            let lower = (((p >> s) << (s + 1)) | (p & (h - 1))).to_u64()
+            let upper = lower + h.to_u64()
+            let u = ld_f32(s_row, lower)
+            let v = ld_f32(s_row, upper)
+            st_f32(s_row, lower, u + v)
+            st_f32(s_row, upper, u - v)
+            p += ntid()
+        }
+        sync()
+        s += 1
+    }
+}
+
+/// Loads the `b` bf16 values at `x_blk` into shared memory and rotates them there.
+@overflow(wrap)
+priv fn rotate_block_smem(x_blk: u64, s_row: u64, b: i32) needs { GpuDev } {
+    let i = tid()
+    while i < b {
+        let at = i.to_u64()
+        st_f32(s_row, at, bf(ld_u16(x_blk, at)))
+        i += ntid()
+    }
+    sync()
+    fwht_block_smem(s_row, b)
+}
+
+/// Quantizes one rotated block in shared memory to INT8 at `q_blk`.
+@overflow(wrap)
+priv fn quantize_block_smem(s_row: u64, q_blk: u64, b: i32, norm: f32, inv_scale: f32) needs { GpuDev } {
+    let i = tid()
+    while i < b {
+        store_q1(QUANT_INT8, q_blk, i, ld_f32(s_row, i.to_u64()) * norm, inv_scale)
+        i += ntid()
+    }
+}
+
+/// INT8 after a Hadamard rotation (QuaRot-style), any K: each row is multiplied by a block-diagonal
+/// orthonormal Hadamard matrix (blocks of `block` along K), then quantized with one scale per row.
+/// One GPU block per row stages one `block`-wide slice at a time in dynamic shared memory
+/// (`block * 4` bytes). The butterfly order is fixed, so results are deterministic and do not depend
+/// on the batch. Padding rows `[M, M_pad)` are zeroed. Grid M_pad, block 512.
+@overflow(wrap)
+pub fn hadamard_quantize_rows_int8_kernel(
+    p_x: u64,
+    p_q: u64,
+    p_scales: u64,
+    m: i32,
+    m_pad: i32,
+    k: i32,
+    block: i32,
+) needs { GpuDev } {
+    let row = bid_x()
+    if row >= m_pad {
+        return
+    }
+    if row >= m {
+        zero_pad_row(p_q, p_scales, row, k)
+        return
+    }
+    let red = smem_alloc(0, 32 * 4)
+    let s_row = smem_dynamic()
+    let roff = row.to_u64() * k.to_u64()
+    let x_row = p_x + roff * 2
+    let q_row = p_q + roff
+    let num_blocks = k / block
+    // 1 / sqrt(B) is exact when B is a power of four (1024 -> 1/32, 4096 -> 1/64).
+    let norm = 1.0 / sqrtf(block.to_f32())
+
+    // Pass 1: rotate each block and find the row's largest magnitude.
+    let amax: f32 = 0.0
+    let blk: i32 = 0
+    while blk < num_blocks {
+        rotate_block_smem(x_row + (blk * block).to_u64() * 2, s_row, block)
+        let i = tid()
+        while i < block {
+            amax = fmaxf(amax, f32_abs(ld_f32(s_row, i.to_u64()) * norm))
+            i += ntid()
+        }
+        if num_blocks > 1 {
+            sync()
+        }
+        blk += 1
+    }
+    let scale = quant_scale(block_max(amax, red), INT8_MAX_F)
+    let inv_scale = 1.0 / scale
+    if tid() == 0 {
+        st_f32(p_scales, row.to_u64(), scale)
+    }
+
+    // Pass 2: a single block is still in shared memory; several are rotated again one by one.
+    if num_blocks == 1 {
+        quantize_block_smem(s_row, q_row, block, norm, inv_scale)
+        return
+    }
+    blk = 0
+    while blk < num_blocks {
+        let base = (blk * block).to_u64()
+        rotate_block_smem(x_row + base * 2, s_row, block)
+        quantize_block_smem(s_row, q_row + base, block, norm, inv_scale)
+        sync()
+        blk += 1
+    }
+}
+
+/// Runs the butterfly stages over index bits `0..stages` of the `1 << stages` values at `v[at]`.
+@overflow(wrap)
+priv fn butterflies(mut v: [f32], at: u64, stages: u64) needs { GpuDev } {
+    for s in 0..stages {
+        unroll()
+        let h = 1u64 << s
+        for j in 0..1u64 << stages {
+            unroll()
+            if (j & h) == 0 {
+                let a = v[at + j]
+                let b = v[at + j + h]
+                v[at + j] = a + b
+                v[at + j + h] = a - b
+            }
+        }
+    }
+}
+
+/// Runs five butterfly stages over the lane index, for each of the `n` values in `v`. The lower
+/// lane of a pair keeps a + b, the upper a - b.
+@overflow(wrap)
+priv fn lane_butterflies(mut v: [f32], n: u64) needs { GpuDev } {
+    let lane = (tid() & 31).to_u32()
+    for s in 0u32..5 {
+        unroll()
+        let mask = 1u32 << s
+        for j in 0..n {
+            unroll()
+            let other = shuffle_xor_f32(v[j], mask)
+            v[j] = if (lane & mask) != 0 { other - v[j] } else { v[j] + other }
+        }
+    }
+}
+
+/// Where element `i` of a transpose buffer is stored: one unused slot after every 32 keeps a warp's
+/// accesses free of bank conflicts.
+@overflow(wrap)
+priv fn padded(i: u64) -> u64 {
+    i + (i >> 5)
+}
+
+/// Rotates the 4096 bf16 values at `x_blk` with 256 threads. Element `g * 8 + j` of the result is
+/// element `(t + 256 g) + 512 j` of the rotated block, for thread `t`.
+///
+/// Each thread loads 16 consecutive values and runs the stages over index bits 0-3 in registers and
+/// bits 4-8 with warp shuffles. One transpose through shared memory then gives it two groups of 8
+/// values 512 apart, so bits 9-11 run in registers too. These are the stages, order and operations
+/// of `fwht_block_smem`, so the results are bit-identical.
+@overflow(wrap)
+priv fn rotate4096(x_blk: u64, s_buf: u64, pre_sync: bool) -> [f32; 16] needs { GpuDev } {
+    let t = tid().to_u64()
+    let v: [f32; 16] = [0.0; 16]
+    for half in 0u64..2 {
+        unroll()
+        let x = unpack8(ld4_u16(x_blk, t * 16 + half * 8))
+        for p in 0u64..8 {
+            unroll()
+            v[half * 8 + p] = x[p]
+        }
+    }
+    butterflies(mut v, 0, 4)
+    lane_butterflies(mut v, 16)
+    if pre_sync {
+        // The previous block's reads must finish first.
+        sync()
+    }
+    for j in 0u64..16 {
+        unroll()
+        st_f32(s_buf, padded(t * 16 + j), v[j])
+    }
+    sync()
+    let out: [f32; 16] = [0.0; 16]
+    for g in 0u64..2 {
+        unroll()
+        for j in 0u64..8 {
+            unroll()
+            out[g * 8 + j] = ld_f32(s_buf, padded(t + 256 * g + 512 * j))
+        }
+        butterflies(mut out, g * 8, 3)
+    }
+    out
+}
+
+/// The largest magnitude in `v * norm`.
+@overflow(wrap)
+priv fn amax_scaled(amax: f32, v: [f32], n: u64, norm: f32) -> f32 needs { GpuDev } {
+    let out = amax
+    for j in 0..n {
+        unroll()
+        out = fmaxf(out, f32_abs(v[j] * norm))
+    }
+    out
+}
+
+/// Stores `v * norm * inv_scale` as INT8 at `q`.
+priv fn store_int8(q: u64, at: u64, v: f32, norm: f32, inv_scale: f32) needs { GpuDev } {
+    st_i8(q, at, f2i_rn(clamp(v * norm * inv_scale, INT8_MAX_F)).to_i8())
+}
+
+/// The rotation of `hadamard_quantize_rows_int8_kernel` for K = nb * 4096 with `nb` up to 3 (every
+/// elephant-1 GEMM input). Grid M_pad, block 256.
+@overflow(wrap)
+priv fn hadamard4096(p_x: u64, p_q: u64, p_scales: u64, m: i32, m_pad: i32, nb: u64) needs { GpuDev } {
+    let row = bid_x()
+    if row >= m_pad {
+        return
+    }
+    let t = tid().to_u64()
+    let at = row.to_u64()
+    let q_row = p_q + at * nb * 4096
+    if row >= m {
+        if t == 0 {
+            st_f32(p_scales, at, 0.0)
+        }
+        for b in 0..nb {
+            unroll()
+            st4_u8(q_row, b * 4096 + t * 16, U32X4_ZERO)
+        }
+        return
+    }
+    let s_buf = smem_alloc(0, (4096 + 128) * 4)
+    let red = smem_alloc(1, 32 * 4)
+    let x_row = p_x + at * nb * 4096 * 2
+    let norm: f32 = 1.0 / 64.0
+    let out: [[f32; 16]; 3] = [[0.0; 16]; 3]
+    for b in 0..nb {
+        unroll()
+        out[b] = rotate4096(x_row + b * 4096 * 2, s_buf, b > 0)
+    }
+    let amax: f32 = 0.0
+    for b in 0..nb {
+        unroll()
+        amax = amax_scaled(amax, out[b], 16, norm)
+    }
+    let scale = quant_scale(block_max(amax, red), INT8_MAX_F)
+    let inv_scale = 1.0 / scale
+    if t == 0 {
+        st_f32(p_scales, at, scale)
+    }
+    for b in 0..nb {
+        unroll()
+        for g in 0u64..2 {
+            unroll()
+            for j in 0u64..8 {
+                unroll()
+                store_int8(q_row, b * 4096 + t + 256 * g + 512 * j, out[b][g * 8 + j], norm, inv_scale)
+            }
+        }
+    }
+}
+
+/// `hadamard_quantize_rows_int8_kernel` for K = 4096. Grid M_pad, block 256.
+pub fn hadamard4096x1_quantize_rows_int8_kernel(p_x: u64, p_q: u64, p_scales: u64, m: i32, m_pad: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    hadamard4096(p_x, p_q, p_scales, m, m_pad, 1)
+}
+
+/// `hadamard_quantize_rows_int8_kernel` for K = 8192. Grid M_pad, block 256.
+pub fn hadamard4096x2_quantize_rows_int8_kernel(p_x: u64, p_q: u64, p_scales: u64, m: i32, m_pad: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    hadamard4096(p_x, p_q, p_scales, m, m_pad, 2)
+}
+
+/// `hadamard_quantize_rows_int8_kernel` for K = 12288. Grid M_pad, block 256.
+pub fn hadamard4096x3_quantize_rows_int8_kernel(p_x: u64, p_q: u64, p_scales: u64, m: i32, m_pad: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    hadamard4096(p_x, p_q, p_scales, m, m_pad, 3)
+}
+
+/// Rotates the 2048 bf16 values at `x_blk` with 256 threads, as `rotate4096` does with 8 values per
+/// thread. Element `j` of the result is element `t + 256 j` of the rotated block.
+@overflow(wrap)
+priv fn rotate2048(x_blk: u64, s_buf: u64, pre_sync: bool) -> [f32; 8] needs { GpuDev } {
+    let t = tid().to_u64()
+    let v = unpack8(ld4_u16(x_blk, t * 8))
+    // Index bits 0-2 in registers, then 3-7 over the lanes.
+    butterflies(mut v, 0, 3)
+    lane_butterflies(mut v, 8)
+    if pre_sync {
+        sync()
+    }
+    for j in 0u64..8 {
+        unroll()
+        st_f32(s_buf, padded(t * 8 + j), v[j])
+    }
+    sync()
+    let out: [f32; 8] = [0.0; 8]
+    for j in 0u64..8 {
+        unroll()
+        out[j] = ld_f32(s_buf, padded(t + 256 * j))
+    }
+    // Index bits 8-10.
+    butterflies(mut out, 0, 3)
+    out
+}
+
+/// The rotation of `hadamard_quantize_rows_int8_kernel` for K = nb * 2048 with `nb` up to 3
+/// (joey-1 K = 2048 and 6144, mammoth-1 K = 6144). Grid M_pad, block 256.
+@overflow(wrap)
+priv fn hadamard2048(p_x: u64, p_q: u64, p_scales: u64, m: i32, m_pad: i32, nb: u64) needs { GpuDev } {
+    let row = bid_x()
+    if row >= m_pad {
+        return
+    }
+    let t = tid().to_u64()
+    let at = row.to_u64()
+    let q_row = p_q + at * nb * 2048
+    if row >= m {
+        if t == 0 {
+            st_f32(p_scales, at, 0.0)
+        }
+        for b in 0..nb {
+            unroll()
+            st2_u8(q_row, b * 2048 + t * 8, 0, 0)
+        }
+        return
+    }
+    let s_buf = smem_alloc(0, (2048 + 64) * 4)
+    let red = smem_alloc(1, 32 * 4)
+    let x_row = p_x + at * nb * 2048 * 2
+    let norm = 1.0 / sqrtf(2048.0)
+    let out: [[f32; 8]; 3] = [[0.0; 8]; 3]
+    for b in 0..nb {
+        unroll()
+        out[b] = rotate2048(x_row + b * 2048 * 2, s_buf, b > 0)
+    }
+    let amax: f32 = 0.0
+    for b in 0..nb {
+        unroll()
+        amax = amax_scaled(amax, out[b], 8, norm)
+    }
+    let scale = quant_scale(block_max(amax, red), INT8_MAX_F)
+    let inv_scale = 1.0 / scale
+    if t == 0 {
+        st_f32(p_scales, at, scale)
+    }
+    for b in 0..nb {
+        unroll()
+        for j in 0u64..8 {
+            unroll()
+            store_int8(q_row, b * 2048 + t + 256 * j, out[b][j], norm, inv_scale)
+        }
+    }
+}
+
+/// `hadamard_quantize_rows_int8_kernel` for K = 2048. Grid M_pad, block 256.
+pub fn hadamard2048x1_quantize_rows_int8_kernel(p_x: u64, p_q: u64, p_scales: u64, m: i32, m_pad: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    hadamard2048(p_x, p_q, p_scales, m, m_pad, 1)
+}
+
+/// `hadamard_quantize_rows_int8_kernel` for K = 6144. Grid M_pad, block 256.
+pub fn hadamard2048x3_quantize_rows_int8_kernel(p_x: u64, p_q: u64, p_scales: u64, m: i32, m_pad: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    hadamard2048(p_x, p_q, p_scales, m, m_pad, 3)
+}
+
+/// Rotates the 1024 bf16 values at `x_blk` with 128 threads, as `rotate4096` does with 8 values per
+/// thread. Element `g * 4 + j` of the result is element `t + 128 g + 256 j` of the rotated block.
+@overflow(wrap)
+priv fn rotate1024(x_blk: u64, s_buf: u64, pre_sync: bool) -> [f32; 8] needs { GpuDev } {
+    let t = tid().to_u64()
+    let v = unpack8(ld4_u16(x_blk, t * 8))
+    // Index bits 0-2 in registers, then 3-7 over the lanes.
+    butterflies(mut v, 0, 3)
+    lane_butterflies(mut v, 8)
+    if pre_sync {
+        sync()
+    }
+    for j in 0u64..8 {
+        unroll()
+        st_f32(s_buf, padded(t * 8 + j), v[j])
+    }
+    sync()
+    let out: [f32; 8] = [0.0; 8]
+    for g in 0u64..2 {
+        unroll()
+        for j in 0u64..4 {
+            unroll()
+            out[g * 4 + j] = ld_f32(s_buf, padded(t + 128 * g + 256 * j))
+        }
+        // Index bits 8-9.
+        butterflies(mut out, g * 4, 2)
+    }
+    out
+}
+
+/// Stores a block `rotate1024` rotated as INT8 at `q_blk`.
+@overflow(wrap)
+priv fn store_rotated1024(q_blk: u64, v: [f32; 8], norm: f32, inv_scale: f32) needs { GpuDev } {
+    let t = tid().to_u64()
+    for g in 0u64..2 {
+        unroll()
+        for j in 0u64..4 {
+            unroll()
+            store_int8(q_blk, t + 128 * g + 256 * j, v[g * 4 + j], norm, inv_scale)
+        }
+    }
+}
+
+/// `hadamard_quantize_rows_int8_kernel` for K = 5120 (mammoth-1's hidden size) with blocks of 1024,
+/// in one pass. Grid M_pad, block 128.
+@overflow(wrap)
+pub fn hadamard1024x5_quantize_rows_int8_kernel(p_x: u64, p_q: u64, p_scales: u64, m: i32, m_pad: i32) needs { GpuDev } {
+    launch_bounds(128, 1)
+    let row = bid_x()
+    if row >= m_pad {
+        return
+    }
+    let t = tid().to_u64()
+    let at = row.to_u64()
+    let q_row = p_q + at * 5120
+    if row >= m {
+        if t == 0 {
+            st_f32(p_scales, at, 0.0)
+        }
+        for b in 0u64..5 {
+            unroll()
+            st2_u8(q_row, b * 1024 + t * 8, 0, 0)
+        }
+        return
+    }
+    let s_buf = smem_alloc(0, (1024 + 32) * 4)
+    let red = smem_alloc(1, 32 * 4)
+    let x_row = p_x + at * 5120 * 2
+    let norm: f32 = 1.0 / 32.0
+    let out: [[f32; 8]; 5] = [[0.0; 8]; 5]
+    for b in 0u64..5 {
+        unroll()
+        out[b] = rotate1024(x_row + b * 1024 * 2, s_buf, b > 0)
+    }
+    let amax: f32 = 0.0
+    for b in 0u64..5 {
+        unroll()
+        amax = amax_scaled(amax, out[b], 8, norm)
+    }
+    let scale = quant_scale(block_max(amax, red), INT8_MAX_F)
+    let inv_scale = 1.0 / scale
+    if t == 0 {
+        st_f32(p_scales, at, scale)
+    }
+    for b in 0u64..5 {
+        unroll()
+        store_rotated1024(q_row + b * 1024, out[b], norm, inv_scale)
+    }
+}
+
+/// `hadamard_quantize_rows_int8_kernel` for any K = nb_blocks * 1024 (mammoth-1's MLP, 17 * 1024)
+/// with blocks of 1024. It rotates every block twice, once for the scale and once to store it, in
+/// 4.2 KiB of shared memory. Grid M_pad, block 128.
+@overflow(wrap)
+pub fn hadamard1024_multi_quantize_rows_int8_kernel(
+    p_x: u64,
+    p_q: u64,
+    p_scales: u64,
+    m: i32,
+    m_pad: i32,
+    nb_blocks: i32,
+) needs { GpuDev } {
+    launch_bounds(128, 1)
+    let row = bid_x()
+    if row >= m_pad {
+        return
+    }
+    let t = tid().to_u64()
+    let at = row.to_u64()
+    let nb = nb_blocks.to_u64()
+    let q_row = p_q + at * nb * 1024
+    let b: u64 = 0
+    if row >= m {
+        if t == 0 {
+            st_f32(p_scales, at, 0.0)
+        }
+        while b < nb {
+            st2_u8(q_row, b * 1024 + t * 8, 0, 0)
+            b += 1
+        }
+        return
+    }
+    let s_buf = smem_alloc(0, (1024 + 32) * 4)
+    let red = smem_alloc(1, 32 * 4)
+    let x_row = p_x + at * nb * 1024 * 2
+    let norm: f32 = 1.0 / 32.0
+    let amax: f32 = 0.0
+    while b < nb {
+        amax = amax_scaled(amax, rotate1024(x_row + b * 1024 * 2, s_buf, b > 0), 8, norm)
+        b += 1
+    }
+    let scale = quant_scale(block_max(amax, red), INT8_MAX_F)
+    let inv_scale = 1.0 / scale
+    if t == 0 {
+        st_f32(p_scales, at, scale)
+    }
+    b = 0
+    while b < nb {
+        store_rotated1024(q_row + b * 1024, rotate1024(x_row + b * 1024 * 2, s_buf, b > 0), norm, inv_scale)
+        b += 1
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Accumulator rescale
+// ---------------------------------------------------------------------------------------------
+
+/// C[m, n] -> bf16(float(C) * sx[m] * sw[n]), 4 columns per thread. `int_acc` says whether C is i32
+/// or f32. Grid (M, ceil(N/4/256)), block 256.
+@overflow(wrap)
+priv fn dequant_vec4(int_acc: bool, p_acc: u64, p_sx: u64, p_sw: u64, p_out: u64, m: i32, n: i32) needs { GpuDev } {
+    let row = bid_x()
+    let col4 = bid_y() * ntid() + tid()
+    let n_vec = n >> 2
+    if row >= m || col4 >= n_vec {
+        return
+    }
+    let sx = ld_f32(p_sx, row.to_u64())
+    let sw = ld4_f32(p_sw, col4.to_u64() * 4)
+    let at = row.to_u64() * n_vec.to_u64() + col4.to_u64()
+    let c = if int_acc {
+        let i = ld4_u8(p_acc, at * 16)
+        F32x4 { a: i.a.to_i32().to_f32(), b: i.b.to_i32().to_f32(), c: i.c.to_i32().to_f32(), d: i.d.to_i32().to_f32() }
+    } else {
+        ld4_f32(p_acc, at * 4)
+    }
+    st2_u8(p_out, at * 8, pack_bf2(c.a * sx * sw.a, c.b * sx * sw.b), pack_bf2(c.c * sx * sw.c, c.d * sx * sw.d))
+}
+
+/// `dequant_vec4` for N % 4 != 0, one column per thread. Grid (M, ceil(N/256)), block 256.
+@overflow(wrap)
+priv fn dequant_scalar(int_acc: bool, p_acc: u64, p_sx: u64, p_sw: u64, p_out: u64, m: i32, n: i32) needs { GpuDev } {
+    let row = bid_x()
+    let col = bid_y() * ntid() + tid()
+    if row >= m || col >= n {
+        return
+    }
+    let at = row.to_u64() * n.to_u64() + col.to_u64()
+    let c = if int_acc { ld_i32(p_acc, at).to_f32() } else { ld_f32(p_acc, at) }
+    st_u16(p_out, at, to_bf(c * ld_f32(p_sx, row.to_u64()) * ld_f32(p_sw, col.to_u64())))
+}
+
+/// INT32 accumulators to bf16 for N % 4 == 0. Grid (M, ceil(N/4/256)), block 256.
+pub fn dequant_i32_to_bf16_vec4_kernel(p_acc: u64, p_sx: u64, p_sw: u64, p_out: u64, m: i32, n: i32) needs { GpuDev } {
+    dequant_vec4(true, p_acc, p_sx, p_sw, p_out, m, n)
+}
+
+/// FP32 accumulators to bf16 for N % 4 == 0. Grid (M, ceil(N/4/256)), block 256.
+pub fn dequant_f32_to_bf16_vec4_kernel(p_acc: u64, p_sx: u64, p_sw: u64, p_out: u64, m: i32, n: i32) needs { GpuDev } {
+    dequant_vec4(false, p_acc, p_sx, p_sw, p_out, m, n)
+}
+
+/// INT32 accumulators to bf16 for any N. Grid (M, ceil(N/256)), block 256.
+pub fn dequant_i32_to_bf16_scalar_kernel(p_acc: u64, p_sx: u64, p_sw: u64, p_out: u64, m: i32, n: i32) needs { GpuDev } {
+    dequant_scalar(true, p_acc, p_sx, p_sw, p_out, m, n)
+}
+
+/// FP32 accumulators to bf16 for any N. Grid (M, ceil(N/256)), block 256.
+pub fn dequant_f32_to_bf16_scalar_kernel(p_acc: u64, p_sx: u64, p_sw: u64, p_out: u64, m: i32, n: i32) needs { GpuDev } {
+    dequant_scalar(false, p_acc, p_sx, p_sw, p_out, m, n)
+}

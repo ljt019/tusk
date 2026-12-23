@@ -1,0 +1,560 @@
+/// The model's weights in device memory, loaded from a safetensors checkpoint and quantized on the
+/// GPU.
+namespace tusk
+
+@derive(Copy, Eq, Show)
+pub enum QuantMode {
+    Bf16
+    Fp8
+    Int8
+}
+
+/// The code that the kernels take (`QUANT_*` in crates/tusk-kernels/src/common.rs).
+pub fn QuantMode.kernel_code(m: QuantMode) -> i32 {
+    match m {
+        .Bf16 => 0,
+        .Fp8 => 1,
+        .Int8 => 2,
+    }
+}
+
+pub fn QuantMode.name(m: QuantMode) -> str {
+    match m {
+        .Bf16 => "bf16",
+        .Fp8 => "fp8_w8a8",
+        .Int8 => "int8_w8a8",
+    }
+}
+
+pub fn QuantMode.to_gpu_quant(m: QuantMode) -> tusk_gpu.QuantKind {
+    match m {
+        .Bf16 => .Bf16,
+        .Fp8 => .Fp8,
+        .Int8 => .Int8,
+    }
+}
+
+/// `[out_features, in_features]` weights, one row per output.
+pub enum LinearData {
+    Bf16 { w: tusk_gpu.DeviceBuf }
+    /// FP8 or INT8 bytes with one F32 scale per row. INT8 rows are Hadamard-rotated, so activations
+    /// need `hadamard_quantize_rows_int8` too.
+    Quant { q: tusk_gpu.DeviceBuf, scales: tusk_gpu.DeviceBuf }
+}
+
+pub struct LinearWeight {
+    pub data: LinearData
+    pub out_features: u64
+    pub in_features: u64
+    pub quant: QuantMode
+}
+
+pub fn LinearWeight.vram_bytes(l: LinearWeight) -> u64 {
+    match l.data {
+        .Bf16(w) => w.bytes,
+        .Quant { q, scales } => q.bytes + scales.bytes,
+    }
+}
+
+// Every `DeviceBuf` below is BF16 unless its comment says otherwise. H is `hidden_size`.
+
+/// A Gated DeltaNet (linear attention) layer.
+pub struct GdnLayerWeights {
+    /// `in_proj_qkv` then `in_proj_z`: `[2 * key_dim + 2 * value_dim, H]`.
+    pub qkvz_proj: LinearWeight
+    /// `[num_v_heads, H]`, too small to quantize.
+    pub in_proj_a: tusk_gpu.DeviceBuf
+    /// `[num_v_heads, H]`.
+    pub in_proj_b: tusk_gpu.DeviceBuf
+    /// `[2 * key_dim + value_dim, 4]`.
+    pub conv1d_w: tusk_gpu.DeviceBuf
+    /// `[num_v_heads]`.
+    pub a_log: tusk_gpu.DeviceBuf
+    /// `[num_v_heads]`.
+    pub dt_bias: tusk_gpu.DeviceBuf
+    /// `[head_v_dim]`, a plain weight, not zero-centered.
+    pub norm_w: tusk_gpu.DeviceBuf
+    /// `[H, value_dim]`.
+    pub out_proj: LinearWeight
+}
+
+pub struct FullAttnLayerWeights {
+    /// `q_proj` (queries and gates), `k_proj`, then `v_proj`:
+    /// `[(2 * q_heads + 2 * kv_heads) * head_dim, H]`.
+    pub qkv_proj: LinearWeight
+    /// `[head_dim]`, zero-centered.
+    pub q_norm_w: tusk_gpu.DeviceBuf
+    /// `[head_dim]`, zero-centered.
+    pub k_norm_w: tusk_gpu.DeviceBuf
+    /// `[H, q_heads * head_dim]`.
+    pub o_proj: LinearWeight
+}
+
+pub enum TokenMixerWeights {
+    Gdn(GdnLayerWeights)
+    FullAttn(FullAttnLayerWeights)
+}
+
+pub struct DecoderLayerWeights {
+    /// `[H]`.
+    pub input_layernorm_w: tusk_gpu.DeviceBuf
+    pub mixer: TokenMixerWeights
+    /// `[H]`.
+    pub post_attention_layernorm_w: tusk_gpu.DeviceBuf
+    /// `gate_proj` then `up_proj`: `[2 * intermediate_size, H]`.
+    pub gate_up_proj: LinearWeight
+    /// `[H, intermediate_size]`.
+    pub down_proj: LinearWeight
+}
+
+/// One block of the vision tower. V is the vision `hidden_size`.
+pub struct VisionBlockWeights {
+    pub norm1_w: tusk_gpu.DeviceBuf
+    pub norm1_b: tusk_gpu.DeviceBuf
+    /// `[3 * V, V]`.
+    pub qkv_w: tusk_gpu.DeviceBuf
+    pub qkv_b: tusk_gpu.DeviceBuf
+    /// `[V, V]`.
+    pub proj_w: tusk_gpu.DeviceBuf
+    pub proj_b: tusk_gpu.DeviceBuf
+    pub norm2_w: tusk_gpu.DeviceBuf
+    pub norm2_b: tusk_gpu.DeviceBuf
+    /// `[intermediate_size, V]`.
+    pub fc1_w: tusk_gpu.DeviceBuf
+    pub fc1_b: tusk_gpu.DeviceBuf
+    /// `[V, intermediate_size]`.
+    pub fc2_w: tusk_gpu.DeviceBuf
+    pub fc2_b: tusk_gpu.DeviceBuf
+}
+
+/// The vision tower and its patch merger, always BF16.
+pub struct VisionWeights {
+    /// `[V, patch_input_dim]`, the Conv3d as a matrix.
+    pub patch_embed_w: tusk_gpu.DeviceBuf
+    pub patch_embed_b: tusk_gpu.DeviceBuf
+    /// `[num_position_embeddings, V]`.
+    pub pos_embed: tusk_gpu.DeviceBuf
+    pub blocks: Vec<VisionBlockWeights>
+    pub merger_norm_w: tusk_gpu.DeviceBuf
+    pub merger_norm_b: tusk_gpu.DeviceBuf
+    /// `[merger_in_dim, merger_in_dim]`.
+    pub merger_fc1_w: tusk_gpu.DeviceBuf
+    pub merger_fc1_b: tusk_gpu.DeviceBuf
+    /// `[out_hidden_size, merger_in_dim]`.
+    pub merger_fc2_w: tusk_gpu.DeviceBuf
+    pub merger_fc2_b: tusk_gpu.DeviceBuf
+}
+
+/// `embed_tokens.weight`, `[vocab_size, hidden_size]` BF16.
+pub enum EmbedStorage {
+    Gpu { table: tusk_gpu.DeviceBuf }
+    /// Left on disk and read for each request.
+    Cpu { table: FileTensor, vocab_size: u64, hidden_size: u64 }
+}
+
+pub struct ModelWeights {
+    pub quant_mode: QuantMode
+    pub embed_tokens: EmbedStorage
+    pub layers: Vec<DecoderLayerWeights>
+    /// `[H]`.
+    pub final_norm_w: tusk_gpu.DeviceBuf
+    /// The `lm_head` rows of the answer slots, `[n_slots, H]` in F32.
+    pub slot_w_f32: tusk_gpu.DeviceBuf
+    pub cpu_lm_head: CpuLmHead
+    pub vision: Option<VisionWeights>
+    /// Device bytes of all of the above.
+    pub resident_vram_bytes: u64
+    /// Decoder linears quantized, counted as the checkpoint splits them.
+    pub num_quantized_layers: u64
+}
+
+@derive(Copy)
+pub struct LoadOptions {
+    pub quant: QuantMode
+    /// Forces the embedding table onto disk (`true`) or the GPU (`false`).
+    pub cpu_embed_override: Option<bool> = .None
+    pub load_vision: bool
+    pub vram_budget_bytes: u64
+}
+
+priv const GIB: u64 = 1_073_741_824
+
+// ---------------------------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------------------------
+
+/// The state of one `ModelWeights.load`.
+priv linear struct WeightLoader {
+    store: SafetensorsStore
+    /// BF16 rows on their way to being quantized, reused by every linear.
+    staging: tusk_gpu.DeviceBuf
+    /// Every buffer made for the result, so a failed load can free them.
+    made: Vec<tusk_gpu.DeviceView>
+}
+
+priv fn weights_gpu<T>(move r: Result<T, tusk_gpu.GpuError>, what: str) -> T fails { WeightsError } {
+    match move r {
+        .Ok(x) => x,
+        .Err(e) => fail WeightsError { msg: "$what: ${e.msg}" },
+    }
+}
+
+priv fn load_bf16(
+    mut l: WeightLoader, rt: tusk_gpu.GpuRuntime, name: str, stream: tusk_gpu.Stream,
+) -> tusk_gpu.DeviceBuf needs { std.sys.Fs, tusk_gpu.CudaSys } fails { WeightsError } {
+    let buf = l.store.upload_bf16(rt, name, stream)?
+    l.made.push(buf.view_all())
+    buf
+}
+
+/// Stacks the 2D tensors `names` and quantizes the rows to `quant`.
+priv fn load_linear(
+    mut l: WeightLoader,
+    rt: tusk_gpu.GpuRuntime,
+    kernels: Kernels,
+    names: [str],
+    quant: QuantMode,
+    stream: tusk_gpu.Stream,
+) -> LinearWeight needs { std.sys.Fs, tusk_gpu.CudaSys } fails { WeightsError } {
+    if quant is .Bf16 {
+        let (w, rows, cols) = l.store.upload_bf16_concat_new(rt, names, stream)?
+        l.made.push(w.view_all())
+        return LinearWeight { data: .Bf16(w), out_features: rows, in_features: cols, quant }
+    }
+    let (rows, cols) = l.store.upload_bf16_concat(rt, names, stream, mut l.staging)?
+    let what = "quantizing ${names[0]}"
+    let q = weights_gpu(try tusk_gpu.alloc_zeros(rt, stream, rows * cols), what)?
+    l.made.push(q.view_all())
+    let scales = weights_gpu(try tusk_gpu.alloc_zeros(rt, stream, rows * F32_BYTES), what)?
+    l.made.push(scales.view_all())
+    let (w, qv, sv) = (l.staging.view_all(), q.view_all(), scales.view_all())
+    let queued = if quant is .Fp8 {
+        try quantize_rows_fp8(kernels, w, qv, sv, rows, cols, stream)
+    } else {
+        try hadamard_quantize_rows_int8(kernels, w, qv, sv, rows, rows, cols, stream)
+    }
+    weights_gpu(move queued, what)?
+    // The next linear overwrites the staging buffer.
+    weights_gpu(try stream.synchronize(), what)?
+    LinearWeight { data: .Quant { q, scales }, out_features: rows, in_features: cols, quant }
+}
+
+/// Loads the weights of `config` from its model directory. `slot_ids` are the vocabulary rows that answers
+/// are read from. A failure frees everything it had loaded. `close` the result.
+pub fn ModelWeights.load(
+    config: ModelConfig,
+    rt: tusk_gpu.GpuRuntime,
+    kernels: Kernels,
+    slot_ids: [u32],
+    options: LoadOptions,
+    stream: tusk_gpu.Stream,
+) -> ModelWeights needs { std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } fails { WeightsError } {
+    if options.quant is .Fp8 && !rt.info.supports_native_fp8() {
+        fail WeightsError {
+            msg: "FP8 W8A8 is not supported on device ${rt.info.device_id} (${rt.info.arch})"
+        }
+    }
+    let loader = WeightLoader {
+        store: SafetensorsStore.open(config.model_dir)?,
+        staging: tusk_gpu.alloc_empty(),
+        made: [],
+    }
+    let loaded = try load_model(mut loader, config, rt, kernels, slot_ids, options, stream)
+    let WeightLoader { store, staging, made } = move loader
+    store.close()
+    tusk_gpu.free_buf(rt, move staging)
+    match move loaded {
+        .Ok(w) => w,
+        .Err(e) => {
+            for v in made { tusk_gpu.free_buf(rt, tusk_gpu.DeviceBuf { ptr: v.ptr, bytes: v.bytes }) }
+            fail e
+        }
+    }
+}
+
+/// Bytes on disk of the tensors whose names start with `prefix`.
+priv fn checkpoint_bytes(store: SafetensorsStore, prefix: str) -> u64 fails { WeightsError } {
+    let total: u64 = 0
+    for name in store.all_keys() {
+        if name.starts_with(prefix) { total += store.tensor_loc(name)?.len }
+    }
+    total
+}
+
+priv fn fmt_gib(bytes: u64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed(bytes.to_f64() / GIB.to_f64(), decimals)
+}
+
+/// Whether the embedding table should stay on disk. Fails when BF16 layers cannot fit the budget,
+/// rather than running out of memory halfway through the upload.
+priv fn plan_embed_on_disk(
+    layer_bytes: u64, vis_bytes: u64, embed_bytes: u64, free_bytes: u64, options: LoadOptions,
+) -> bool fails { WeightsError } {
+    let budget = std.num.min(options.vram_budget_bytes, free_bytes)
+    if options.quant is .Bf16 {
+        // Room for activations, caches and workspaces.
+        let need = layer_bytes + GIB
+        if need > budget {
+            fail WeightsError {
+                msg: "--quant bf16 needs about ${fmt_gib(need, 1)} GiB of VRAM for the decoder layers alone, but the VRAM budget is ${fmt_gib(budget, 1)} GiB; use --quant int8 (or fp8 on sm_89+)"
+            }
+        }
+    }
+    let layers_on_gpu = if options.quant is .Bf16 { layer_bytes } else { layer_bytes / 2 }
+    options.cpu_embed_override ?? (layers_on_gpu + vis_bytes + embed_bytes + 2 * GIB > budget)
+}
+
+/// A 2D tensor left on disk, with its rows and columns.
+priv fn file_matrix(
+    store: SafetensorsStore, name: str,
+) -> (FileTensor, u64, u64) fails { WeightsError } {
+    let (table, shape) = store.file_tensor(name)?
+    if shape.len() != 2 { fail WeightsError { msg: "expected a 2D tensor for $name, got $shape" } }
+    (table, shape[0], shape[1])
+}
+
+/// The rows `ids` of `head`, widened to F32.
+priv fn read_slot_rows(
+    head: CpuLmHead, ids: [u32],
+) -> Vec<f32> needs { std.sys.Fs } fails { WeightsError } {
+    let h = head.hidden_size
+    let out: Vec<f32> = Vec.with_capacity(ids.len() * h)
+    let fd = head.table.open()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let row = std.bytes.Bytes.new()
+    for id in ids {
+        head.table.read_bytes(fd, id.to_u64() * h, h, mut row)?
+        for j in 0..h { out.push(tusk_gpu.bf16_to_f32(std.bytes.load_u16_le(row, j * BF16_BYTES))) }
+    }
+    out
+}
+
+priv fn load_model(
+    mut l: WeightLoader,
+    config: ModelConfig,
+    rt: tusk_gpu.GpuRuntime,
+    kernels: Kernels,
+    slot_ids: [u32],
+    options: LoadOptions,
+    stream: tusk_gpu.Stream,
+) -> ModelWeights needs { std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } fails { WeightsError } {
+    // Qwen3_5ForConditionalGeneration nests the decoder under `model.language_model`.
+    let nested = l.store.has("model.language_model.embed_tokens.weight")
+    let lm = if nested { "model.language_model" } else { "model" }
+    let embed_key = "$lm.embed_tokens.weight"
+    let wants_vision = options.load_vision && config.vision.is_some()
+    let vis_bytes = if wants_vision { checkpoint_bytes(l.store, "model.visual.")? } else { 0 }
+    let embed_bytes = if l.store.has(embed_key) { l.store.tensor_loc(embed_key)?.len } else { 0 }
+    let layer_bytes = checkpoint_bytes(l.store, "$lm.layers.")?
+    let cpu_embed = plan_embed_on_disk(layer_bytes, vis_bytes, embed_bytes, rt.info.free_bytes, options)?
+    std.sys.Stdio.eprintln(
+        "loading weights from ${config.model_dir} | arch=${rt.info.arch} | quant=${options.quant.name()} | cpu_embed=$cpu_embed | vision=$wants_vision"
+    )
+
+    let embed_tokens = if cpu_embed {
+        let (table, vocab_size, hidden_size) = file_matrix(l.store, embed_key)?
+        EmbedStorage.Cpu { table, vocab_size, hidden_size }
+    } else {
+        EmbedStorage.Gpu(load_bf16(mut l, rt, embed_key, stream)?)
+    }
+
+    // Only the answer slots' rows of the head go to the GPU.
+    let head_key = if l.store.has("lm_head.weight") { "lm_head.weight" } else { embed_key.clone() }
+    let (table, vocab_size, hidden_size) = file_matrix(l.store, head_key)?
+    let cpu_lm_head = CpuLmHead { table, vocab_size, hidden_size }
+    let slot_rows = read_slot_rows(cpu_lm_head, slot_ids)?
+    let slot_w_f32 = weights_gpu(try tusk_gpu.upload_f32(rt, stream, slot_rows), "uploading the slot rows")?
+    l.made.push(slot_w_f32.view_all())
+    let final_norm_w = load_bf16(mut l, rt, "$lm.norm.weight", stream)?
+
+    let layers: Vec<DecoderLayerWeights> = Vec.with_capacity(config.text.layer_types.len())
+    let num_quantized_layers: u64 = 0
+    for i in 0..config.text.layer_types.len() {
+        let kind = config.text.layer_types[i]
+        layers.push(load_decoder_layer(mut l, rt, kernels, "$lm.layers.$i", kind, options.quant, stream)?)
+        if !(options.quant is .Bf16) {
+            // qkv, z and out; or q, k, v and o. Then gate, up and down.
+            num_quantized_layers += if kind is .LinearAttention { 3 } else { 4 }
+            num_quantized_layers += 3
+        }
+    }
+    // Freed before the vision tower loads, to keep the peak down.
+    tusk_gpu.free_buf(rt, std.mem.replace(mut l.staging, tusk_gpu.alloc_empty()))
+
+    let vision: Option<VisionWeights> = .None
+    if wants_vision && l.store.has("model.visual.patch_embed.proj.weight") && config.vision is .Some(v) {
+        vision = .Some(load_vision_tower(mut l, rt, v.depth, stream)?)
+    }
+
+    let resident: u64 = 0
+    for v in l.made { resident += v.bytes }
+    std.sys.Stdio.eprintln(
+        "weights loaded: ${fmt_gib(resident, 3)} GiB resident GPU VRAM ($num_quantized_layers logical decoder linears quantized)"
+    )
+    ModelWeights {
+        quant_mode: options.quant,
+        embed_tokens,
+        layers,
+        final_norm_w,
+        slot_w_f32,
+        cpu_lm_head,
+        vision,
+        resident_vram_bytes: resident,
+        num_quantized_layers,
+    }
+}
+
+/// Loads the layer whose tensors are named `p.*`.
+priv fn load_decoder_layer(
+    mut l: WeightLoader,
+    rt: tusk_gpu.GpuRuntime,
+    kernels: Kernels,
+    p: str,
+    kind: LayerType,
+    quant: QuantMode,
+    stream: tusk_gpu.Stream,
+) -> DecoderLayerWeights needs { std.sys.Fs, tusk_gpu.CudaSys } fails { WeightsError } {
+    let mixer = match kind {
+        .LinearAttention => {
+            let a = "$p.linear_attn"
+            let qkvz = ["$a.in_proj_qkv.weight", "$a.in_proj_z.weight"]
+            TokenMixerWeights.Gdn(GdnLayerWeights {
+                qkvz_proj: load_linear(mut l, rt, kernels, qkvz, quant, stream)?,
+                out_proj: load_linear(mut l, rt, kernels, ["$a.out_proj.weight"], quant, stream)?,
+                in_proj_a: load_bf16(mut l, rt, "$a.in_proj_a.weight", stream)?,
+                in_proj_b: load_bf16(mut l, rt, "$a.in_proj_b.weight", stream)?,
+                conv1d_w: load_bf16(mut l, rt, "$a.conv1d.weight", stream)?,
+                a_log: load_bf16(mut l, rt, "$a.A_log", stream)?,
+                dt_bias: load_bf16(mut l, rt, "$a.dt_bias", stream)?,
+                norm_w: load_bf16(mut l, rt, "$a.norm.weight", stream)?,
+            })
+        }
+        .FullAttention => {
+            let a = "$p.self_attn"
+            let qkv = ["$a.q_proj.weight", "$a.k_proj.weight", "$a.v_proj.weight"]
+            TokenMixerWeights.FullAttn(FullAttnLayerWeights {
+                qkv_proj: load_linear(mut l, rt, kernels, qkv, quant, stream)?,
+                o_proj: load_linear(mut l, rt, kernels, ["$a.o_proj.weight"], quant, stream)?,
+                q_norm_w: load_bf16(mut l, rt, "$a.q_norm.weight", stream)?,
+                k_norm_w: load_bf16(mut l, rt, "$a.k_norm.weight", stream)?,
+            })
+        }
+    }
+    let gate_up = ["$p.mlp.gate_proj.weight", "$p.mlp.up_proj.weight"]
+    DecoderLayerWeights {
+        input_layernorm_w: load_bf16(mut l, rt, "$p.input_layernorm.weight", stream)?,
+        mixer,
+        post_attention_layernorm_w: load_bf16(mut l, rt, "$p.post_attention_layernorm.weight", stream)?,
+        gate_up_proj: load_linear(mut l, rt, kernels, gate_up, quant, stream)?,
+        down_proj: load_linear(mut l, rt, kernels, ["$p.mlp.down_proj.weight"], quant, stream)?,
+    }
+}
+
+priv fn load_vision_tower(
+    mut l: WeightLoader, rt: tusk_gpu.GpuRuntime, depth: u64, stream: tusk_gpu.Stream,
+) -> VisionWeights needs { std.sys.Fs, tusk_gpu.CudaSys } fails { WeightsError } {
+    let blocks: Vec<VisionBlockWeights> = Vec.with_capacity(depth)
+    for i in 0..depth {
+        let b = "model.visual.blocks.$i"
+        blocks.push(VisionBlockWeights {
+            norm1_w: load_bf16(mut l, rt, "$b.norm1.weight", stream)?,
+            norm1_b: load_bf16(mut l, rt, "$b.norm1.bias", stream)?,
+            qkv_w: load_bf16(mut l, rt, "$b.attn.qkv.weight", stream)?,
+            qkv_b: load_bf16(mut l, rt, "$b.attn.qkv.bias", stream)?,
+            proj_w: load_bf16(mut l, rt, "$b.attn.proj.weight", stream)?,
+            proj_b: load_bf16(mut l, rt, "$b.attn.proj.bias", stream)?,
+            norm2_w: load_bf16(mut l, rt, "$b.norm2.weight", stream)?,
+            norm2_b: load_bf16(mut l, rt, "$b.norm2.bias", stream)?,
+            fc1_w: load_bf16(mut l, rt, "$b.mlp.linear_fc1.weight", stream)?,
+            fc1_b: load_bf16(mut l, rt, "$b.mlp.linear_fc1.bias", stream)?,
+            fc2_w: load_bf16(mut l, rt, "$b.mlp.linear_fc2.weight", stream)?,
+            fc2_b: load_bf16(mut l, rt, "$b.mlp.linear_fc2.bias", stream)?,
+        })
+    }
+    let v = "model.visual"
+    VisionWeights {
+        patch_embed_w: load_bf16(mut l, rt, "$v.patch_embed.proj.weight", stream)?,
+        patch_embed_b: load_bf16(mut l, rt, "$v.patch_embed.proj.bias", stream)?,
+        pos_embed: load_bf16(mut l, rt, "$v.pos_embed.weight", stream)?,
+        blocks,
+        merger_norm_w: load_bf16(mut l, rt, "$v.merger.norm.weight", stream)?,
+        merger_norm_b: load_bf16(mut l, rt, "$v.merger.norm.bias", stream)?,
+        merger_fc1_w: load_bf16(mut l, rt, "$v.merger.linear_fc1.weight", stream)?,
+        merger_fc1_b: load_bf16(mut l, rt, "$v.merger.linear_fc1.bias", stream)?,
+        merger_fc2_w: load_bf16(mut l, rt, "$v.merger.linear_fc2.weight", stream)?,
+        merger_fc2_b: load_bf16(mut l, rt, "$v.merger.linear_fc2.bias", stream)?,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Freeing
+// ---------------------------------------------------------------------------------------------
+
+priv fn free_all(rt: tusk_gpu.GpuRuntime, move bufs: Vec<tusk_gpu.DeviceBuf>) needs { tusk_gpu.CudaSys } {
+    for buf in move bufs { tusk_gpu.free_buf(rt, move buf) }
+}
+
+// Blood 0.0.19 refuses to move two payloads out of one variant ("moved once already"), so this
+// rebuilds the handles from a borrow. `LinearWeight.close` owns `l`, so nothing else frees them.
+priv fn linear_buffers(l: LinearWeight) -> Vec<tusk_gpu.DeviceBuf> {
+    match l.data {
+        .Bf16(w) => [tusk_gpu.DeviceBuf { ptr: w.ptr, bytes: w.bytes }],
+        .Quant { q, scales } => [
+            tusk_gpu.DeviceBuf { ptr: q.ptr, bytes: q.bytes },
+            tusk_gpu.DeviceBuf { ptr: scales.ptr, bytes: scales.bytes },
+        ],
+    }
+}
+
+pub fn LinearWeight.close(move l: LinearWeight, rt: tusk_gpu.GpuRuntime) needs { tusk_gpu.CudaSys } {
+    free_all(rt, linear_buffers(l))
+}
+
+priv fn close_decoder_layer(move layer: DecoderLayerWeights, rt: tusk_gpu.GpuRuntime) needs { tusk_gpu.CudaSys } {
+    let DecoderLayerWeights { input_layernorm_w, mixer, post_attention_layernorm_w, gate_up_proj, down_proj } = move layer
+    free_all(rt, [move input_layernorm_w, move post_attention_layernorm_w])
+    gate_up_proj.close(rt)
+    down_proj.close(rt)
+    match move mixer {
+        .Gdn(g) => {
+            let GdnLayerWeights { qkvz_proj, in_proj_a, in_proj_b, conv1d_w, a_log, dt_bias, norm_w, out_proj } = move g
+            qkvz_proj.close(rt)
+            out_proj.close(rt)
+            free_all(rt, [move in_proj_a, move in_proj_b, move conv1d_w, move a_log, move dt_bias, move norm_w])
+        }
+        .FullAttn(f) => {
+            let FullAttnLayerWeights { qkv_proj, q_norm_w, k_norm_w, o_proj } = move f
+            qkv_proj.close(rt)
+            o_proj.close(rt)
+            free_all(rt, [move q_norm_w, move k_norm_w])
+        }
+    }
+}
+
+pub fn VisionWeights.close(move v: VisionWeights, rt: tusk_gpu.GpuRuntime) needs { tusk_gpu.CudaSys } {
+    let VisionWeights {
+        patch_embed_w, patch_embed_b, pos_embed, blocks,
+        merger_norm_w, merger_norm_b, merger_fc1_w, merger_fc1_b, merger_fc2_w, merger_fc2_b,
+    } = move v
+    free_all(rt, [move patch_embed_w, move patch_embed_b, move pos_embed, move merger_norm_w, move merger_norm_b])
+    free_all(rt, [move merger_fc1_w, move merger_fc1_b, move merger_fc2_w, move merger_fc2_b])
+    for block in move blocks {
+        let VisionBlockWeights {
+            norm1_w, norm1_b, qkv_w, qkv_b, proj_w, proj_b, norm2_w, norm2_b, fc1_w, fc1_b, fc2_w, fc2_b,
+        } = move block
+        free_all(rt, [move norm1_w, move norm1_b, move qkv_w, move qkv_b, move proj_w, move proj_b])
+        free_all(rt, [move norm2_w, move norm2_b, move fc1_w, move fc1_b, move fc2_w, move fc2_b])
+    }
+}
+
+/// Frees every buffer, after waiting for work that uses them.
+pub fn ModelWeights.close(move w: ModelWeights, rt: tusk_gpu.GpuRuntime) needs { tusk_gpu.CudaSys } {
+    let ModelWeights {
+        quant_mode: _, embed_tokens, layers, final_norm_w, slot_w_f32, cpu_lm_head: _, vision,
+        resident_vram_bytes: _, num_quantized_layers: _,
+    } = move w
+    if move embed_tokens is .Gpu(table) { tusk_gpu.free_buf(rt, move table) }
+    free_all(rt, [move final_norm_w, move slot_w_f32])
+    for layer in move layers { close_decoder_layer(move layer, rt) }
+    if move vision is .Some(v) { v.close(rt) }
+}

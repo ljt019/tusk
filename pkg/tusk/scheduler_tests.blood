@@ -1,0 +1,569 @@
+namespace tusk
+
+// The last test loads the real `baselabs/elephant-1` on CUDA device 0, as engine_tests.blood does; it
+// needs the checkpoint in the Hugging Face cache and about 9 GiB of free VRAM. In the others a stand-in
+// answers the queue.
+
+priv fn sct_info() -> EngineInfo {
+    EngineInfo {
+        model_path: "/models/elephant",
+        model_type: "qwen3_5",
+        gpu_arch: "sm_86",
+        quant_mode: "int8",
+        fp8_outer_vec: false,
+        cpu_embed: false,
+        multimodal: false,
+        attention: "causal",
+        readout: "slot_lm",
+        calibration: "identity",
+        resident_vram_bytes: 1,
+        scratch_vram_bytes: 2,
+        prefix_pool_bytes: 3,
+        vram_budget_bytes: 6,
+        gpu_memory_utilization: 0.5,
+        num_quantized_layers: 24,
+        fork_mode: "batched",
+        fork_max_abs_diff: .None,
+    }
+}
+
+/// Worker state whose cache counted `hits`.
+priv fn sct_stats(hits: u64) -> MetricsWorkerInfo {
+    MetricsWorkerInfo { gpu_total_bytes: 100, gpu_free_bytes: 40, cache: CacheStats { hits } }
+}
+
+priv fn sct_scheduler(max_batch_requests: u64) -> BatchScheduler {
+    new_scheduler(sct_info(), sct_stats(0), max_batch_requests)
+}
+
+priv fn sct_body(state: str) -> str {
+    "{\"state\":${std.json.encode(state)},\"questions\":{\"refund\":{\"type\":\"noul\",\"instructions\":\"Does the customer ask for a refund?\"},\"team\":{\"type\":\"choice\",\"criteria\":{\"billing\":\"Charges and invoices\",\"technical\":\"Bugs and errors\",\"shipping\":\"Deliveries\"}}}}"
+}
+
+/// The request in `sct_body`; one without questions when `state` is empty.
+priv fn sct_request(state: str) -> SystemOneRequest {
+    let body = if state.is_empty() { "{\"state\":1,\"questions\":{}}" } else { sct_body(state) }
+    match move (try SystemOneRequest.from_json(std.bytes.of_str(body))) {
+        .Ok(req) => req,
+        .Err(e) => {
+            assert e.message() == ""
+            sct_request(state)
+        }
+    }
+}
+
+/// Waits up to ten seconds until `done` is true.
+priv fn sct_until(done: () -> bool) -> bool {
+    let pause = std.sync.WaitFlag.new()
+    defer pause.close()
+    for _ in 0..2000 {
+        if done() { return true }
+        let _ = pause.wait_timeout(5_000_000)
+    }
+    false
+}
+
+/// Answers like an engine that does nothing: `input_tokens` repeats `debias`, and `meta` is the number
+/// of requests in the batch. A `debias` of 13 is refused, and 14 gets no answer.
+priv fn sct_stand_in(move items: Vec<QueuedDecision>) -> u64 {
+    let size = items.len_linear()
+    for item in move items {
+        let QueuedDecision { req: _, debias, debug: _, reply } = move item
+        let outcome: Result<DecisionReply, BackendError> = if debias == 13 {
+            .Err(BackendError { msg: "unlucky" })
+        } else {
+            .Ok(DecisionReply {
+                response: SystemOneResponse {
+                    model: "", answers: Map.new(), usage: Usage { input_tokens: debias, output_tokens: 0 },
+                },
+                meta: std.json.Value.from_u64(size),
+            })
+        }
+        if debias != 14 {
+            let _ = reply.try_send(move outcome)
+        }
+        reply.release()
+    }
+    size
+}
+
+/// Runs the stand-in until the scheduler shuts down. The cache hits it reports are the requests that
+/// it has seen.
+priv fn sct_work(s: BatchScheduler) {
+    let seen: u64 = 0
+    run_queue(s) { move items =>
+        seen += sct_stand_in(move items)
+        sct_stats(seen)
+    }
+}
+
+/// The cache hits in the worker's snapshot; `.None` once the worker is gone.
+priv fn sct_hits(s: BatchScheduler) -> Option<u64> {
+    match move (try s.worker_stats()) {
+        .Ok(w) => .Some(w.cache.hits),
+        .Err(_) => .None,
+    }
+}
+
+/// Asks once with every `debias` at the same time. Gives `input_tokens` and the batch size, or why the
+/// request failed.
+priv fn sct_ask(s: BatchScheduler, debias: [u64]) -> Vec<Result<(u64, u64), str>> needs { std.tasks.Tasks } {
+    std.tasks.for_n_bounded(debias.len(), debias.len()) { i =>
+        match move (try s.decide(sct_request("s"), debias[i], false)) {
+            .Ok(r) => .Ok((r.response.usage.input_tokens, r.meta.as_u64() ?? 0)),
+            .Err(e) => .Err(e.msg.clone()),
+        }
+    }
+}
+
+test "requests that wait together are answered together, up to the limit" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = sct_scheduler(4)
+        defer s.close()
+        assert s.queue_depth() == 0
+        let replies = scope {
+            let asking = fork { sct_ask(s, [1, 2, 3, 4, 5, 6]) }
+            assert sct_until() { s.queue_depth() == 6 }
+            // The initial snapshot holds until the first batch is done.
+            assert sct_hits(s) == .Some(0)
+            let worker = fork { sct_work(s) }
+            let replies = std.tasks.Task.join_ok(move asking)
+            assert s.queue_depth() == 0
+            assert sct_until() { sct_hits(s) == .Some(6) }
+            s.shutdown()
+            std.tasks.Task.join_ok(move worker)
+            replies
+        }
+        let sizes: Vec<u64> = []
+        for i in 0..6 {
+            let .Ok((echo, size)) = replies[i] else {
+                assert false
+                return
+            }
+            assert echo == i + 1
+            sizes.push(size)
+        }
+        sizes.sort()
+        assert sizes == [2, 2, 4, 4, 4, 4]
+    }
+}
+
+test "a failed or unanswered request fails alone" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = sct_scheduler(0)
+        defer s.close()
+        let replies = scope {
+            let worker = fork { sct_work(s) }
+            let replies = sct_ask(s, [13, 1, 14])
+            s.shutdown()
+            std.tasks.Task.join_ok(move worker)
+            replies
+        }
+        // A limit of 0 means 1.
+        assert replies == [.Err("unlucky"), .Ok((1, 1)), .Err("GPU worker dropped the request")]
+    }
+}
+
+test "shutdown answers what is queued, then the worker is gone" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = sct_scheduler(8)
+        defer s.close()
+        let replies = scope {
+            let asking = fork { sct_ask(s, [1, 2, 3]) }
+            assert sct_until() { s.queue_depth() == 3 }
+            s.shutdown()
+            assert sct_hits(s) == .Some(0)
+            sct_work(s)
+            std.tasks.Task.join_ok(move asking)
+        }
+        assert replies == [.Ok((1, 3)), .Ok((2, 3)), .Ok((3, 3))]
+        assert (try s.worker_stats()) is .Err(e) && e.msg == "GPU worker shut down"
+        assert sct_ask(s, [1]) == [.Err("GPU worker shut down")]
+        assert s.queue_depth() == 0
+    }
+}
+
+test "a worker that stops early fails its callers instead of leaving them waiting" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = sct_scheduler(8)
+        defer s.close()
+        let replies = scope {
+            let asking = fork { sct_ask(s, [1, 2]) }
+            assert sct_until() { s.queue_depth() == 2 }
+            retire(s)
+            std.tasks.Task.join_ok(move asking)
+        }
+        assert replies == [.Err("GPU worker dropped the request"), .Err("GPU worker dropped the request")]
+        assert sct_hits(s) is .None
+    }
+}
+
+test "the queue is bounded, and close drops what no worker took" {
+    let s = sct_scheduler(1)
+    let answer: std.sync.Channel<Result<DecisionReply, BackendError>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move answer)
+    let refused: u64 = 0
+    for _ in 0..QUEUE_CAPACITY + 2 {
+        let item = QueuedDecision { req: sct_request("s"), debias: 1, debug: false, reply: answer.sink() }
+        match move s.queue.try_send(move item) {
+            .Ok(_) => {}
+            .Err(.Full { item: back }) | .Err(.Closed { item: back }) => {
+                drop_request(move back)
+                refused += 1
+            }
+        }
+    }
+    assert refused == 2
+    assert s.queue_depth() == QUEUE_CAPACITY
+    s.close()
+    assert answer.is_closed()
+}
+
+/// Calls the backend from several threads at once: the `input_tokens` of each answer.
+priv fn sct_backend_calls(s: BatchScheduler) -> Vec<u64> needs { std.tasks.Tasks } {
+    provide { SchedulerBackend(s) } {
+        assert DecisionBackend.engine_info() == sct_info()
+        let echoes = std.tasks.for_n_bounded(16, 16) { i =>
+            match move (try DecisionBackend.decide(sct_request("s"), i, false)) {
+                .Ok(r) => r.response.usage.input_tokens,
+                .Err(_) => 999,
+            }
+        }
+        assert DecisionBackend.queue_depth() == 0
+        assert sct_until() { (try DecisionBackend.worker_stats()) is .Ok(w) && w.cache.hits == 16 }
+        echoes
+    }
+}
+
+test "the backend service serves many threads" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = sct_scheduler(5)
+        defer s.close()
+        let echoes = scope {
+            let worker = fork { sct_work(s) }
+            let echoes = sct_backend_calls(s)
+            s.shutdown()
+            std.tasks.Task.join_ok(move worker)
+            echoes
+        }
+        // 13 and 14 are the ones that the stand-in fails.
+        assert echoes == [if i == 13 || i == 14 { 999 } else { i } for i in 0..16]
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The real model
+// ---------------------------------------------------------------------------------------------
+
+priv const SCT_BILLING: str = "My card was charged twice for one invoice. Please refund the second charge."
+priv const SCT_DELIVERY: str = "The tracking page has shown my parcel in Memphis for five days now. Where is it?"
+priv const SCT_OUTAGE: str = "Uploading a 4 MB JSON file fails with HTTP 500."
+
+priv fn sct_same_logits(a: DecisionReply, b: DecisionReply) -> f64 fails { NotFound } {
+    let refund = egt_max_diff(egt_logits(a, "refund")?, egt_logits(b, "refund")?)
+    refund.max(egt_max_diff(egt_logits(a, "team")?, egt_logits(b, "team")?))
+}
+
+/// How long the forward passes of the request's group took: equal for requests of one group.
+priv fn sct_forward_s(r: DecisionReply) -> f64 fails { NotFound } {
+    r.meta.get("timing")?.get("forward_s")?.as_f64() ?? std.f64.NAN
+}
+
+/// Asks about every state at the same time, with debug output.
+priv fn sct_decide_all(s: BatchScheduler, states: [str], debias: u64) -> Vec<Result<DecisionReply, BackendError>>
+    needs { std.tasks.Tasks } {
+    std.tasks.for_n_bounded(states.len(), states.len()) { i => try s.decide(sct_request(states[i]), debias, true) }
+}
+
+priv fn sct_ask_and_stop(s: BatchScheduler, states: [str], debias: u64) -> Vec<Result<DecisionReply, BackendError>>
+    needs { std.tasks.Tasks } {
+    let replies = sct_decide_all(s, states, debias)
+    s.shutdown()
+    replies
+}
+
+/// Answers requests about `states` in one batch, with the worker on this thread.
+priv fn sct_one_batch(
+    mut e: ElephantEngine, states: [str], debias: u64,
+) -> Vec<Result<DecisionReply, BackendError>>
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } {
+    let s = BatchScheduler.new(e, 32)
+    let (queued, replies) = scope {
+        let asking = fork { sct_ask_and_stop(s, states, debias) }
+        let queued = sct_until() { s.queue_depth() == states.len() }
+        s.run_worker(mut e)
+        (queued, std.tasks.Task.join_ok(move asking))
+    }
+    let gone = sct_hits(s) is .None
+    s.close()
+    assert queued && gone
+    // Every batch gives back all of its pins, whatever happened in it.
+    e.prefix_cache.reset()
+    assert e.cache_stats().entries == 0
+    replies
+}
+
+priv fn sct_good(r: Result<DecisionReply, BackendError>) -> DecisionReply fails { BackendError } {
+    match r {
+        .Ok(reply) => reply.clone(),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// The most tokens that a prefix of at most `bytes` can have.
+priv fn sct_tokens_within(e: ElephantEngine, bytes: u64) -> u64 {
+    let layout = e.prefix_cache.layout()
+    let (lo, hi) = (0u64, bytes)
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if layout.bytes_for(mid) <= bytes { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+priv fn sct_batches(mut e: ElephantEngine)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError, BackendError, NotFound } {
+    let states: Vec<str> = [SCT_BILLING, SCT_DELIVERY, SCT_OUTAGE]
+    let alone: Vec<DecisionReply> = []
+    for state in states { alone.push(e.decide(sct_request(state), 1, true)?) }
+    e.reset_cache()
+
+    std.sys.Stdio.eprintln("[batch] three equal requests, two others and a bad one")
+    let mixed = sct_one_batch(mut e, [SCT_BILLING, SCT_BILLING, SCT_BILLING, SCT_DELIVERY, SCT_OUTAGE, ""], 1)
+    assert mixed[5] is .Err(why) && why.msg.contains("at least one question")
+    let hits: u64 = 0
+    let (equal, vs_alone) = (0.0f64, 0.0f64)
+    for i in 0..5 {
+        let r = sct_good(mixed[i])?
+        if egt_hit(r)? { hits += 1 }
+        if i < 3 { equal = equal.max(sct_same_logits(r, sct_good(mixed[0])?)?) }
+        vs_alone = vs_alone.max(sct_same_logits(r, alone[if i < 3 { 0 } else { i - 2 }])?)
+        assert sct_forward_s(r)? == sct_forward_s(sct_good(mixed[0])?)?
+    }
+    egt_say("equal requests max |logit difference| = ${egt_sci(equal)}, batched vs alone = ${egt_sci(vs_alone)}")
+    egt_say("5 requests in one group: forward ${egt_ms(sct_good(mixed[0])?, "forward_s")?}")
+    assert equal == 0.0 && vs_alone <= 0.00001
+    // One of the three equal requests computes the prefix.
+    assert hits == 2 && !egt_hit(sct_good(mixed[3])?)? && !egt_hit(sct_good(mixed[4])?)?
+    assert egt_nothing_held(mut e)
+
+    std.sys.Stdio.eprintln("[batch] a cached prefix next to a cold one")
+    let _ = e.decide(sct_request(SCT_BILLING), 1, false)?
+    let warm = sct_one_batch(mut e, [SCT_DELIVERY, SCT_BILLING], 1)
+    let (cold, cached) = (sct_good(warm[0])?, sct_good(warm[1])?)
+    egt_say("cached: forward ${egt_ms(cached, "forward_s")?}, cold: forward ${egt_ms(cold, "forward_s")?}")
+    assert egt_hit(cached)? && !egt_hit(cold)?
+    assert sct_forward_s(cached)? != sct_forward_s(cold)?
+    assert sct_same_logits(cached, alone[0])? <= 0.00001 && sct_same_logits(cold, alone[1])? <= 0.00001
+    assert egt_nothing_held(mut e)
+
+    std.sys.Stdio.eprintln("[batch] suffix batches of one or two branches")
+    let limit = e.max_batch_suffix_tokens
+    e.max_batch_suffix_tokens = 100
+    let split = sct_one_batch(mut e, states, 1)
+    e.max_batch_suffix_tokens = limit
+    for i in 0..3 { assert sct_same_logits(sct_good(split[i])?, alone[i])? <= 0.00001 }
+    assert egt_nothing_held(mut e)
+
+    std.sys.Stdio.eprintln("[batch] a slab with room for one prefix, then for none")
+    let longest: u64 = 0
+    for r in alone { longest = std.num.max(longest, r.meta.get("prefix_tokens")?.as_u64() ?? 0) }
+    let room = e.prefix_cache.layout().bytes_for(longest) * 3 / 2
+    let .Some((held, _)) = e.prefix_cache.reserve(sct_tokens_within(e, e.prefix_cache.pool_bytes() - room)) else {
+        assert false
+        return
+    }
+    let crowded = sct_one_batch(mut e, states, 1)
+    let passes: Vec<f64> = []
+    for i in 0..3 {
+        let r = sct_good(crowded[i])?
+        assert !egt_hit(r)? && sct_same_logits(r, alone[i])? <= 0.00001
+        if !passes.contains(sct_forward_s(r)?) { passes.push(sct_forward_s(r)?) }
+    }
+    e.prefix_cache.cancel_reservation(held)
+    // Each prefix had to wait for the group before it.
+    assert passes.len() == 3
+    assert egt_nothing_held(mut e)
+
+    let .Some((all, _)) = e.prefix_cache.reserve(egt_whole_pool_tokens(e)) else {
+        assert false
+        return
+    }
+    let full = sct_one_batch(mut e, states, 1)
+    e.prefix_cache.cancel_reservation(all)
+    for r in full { assert r is .Err(why) && why.msg.contains("prefix slab cannot reserve") }
+    assert egt_nothing_held(mut e)
+
+    std.sys.Stdio.eprintln("[batch] a suffix pass that fails")
+    e.max_batch_suffix_tokens = 1_000_000
+    let many: Vec<str> = [SCT_BILLING.clone() for _ in 0..30]
+    let too_much = sct_one_batch(mut e, many, 3)
+    e.max_batch_suffix_tokens = limit
+    for r in too_much { assert r is .Err(why) && why.msg.contains("suffix batch") }
+    assert egt_nothing_held(mut e)
+
+    // And the engine still works.
+    let again = sct_one_batch(mut e, states, 1)
+    for i in 0..3 { assert sct_same_logits(sct_good(again[i])?, alone[i])? <= 0.00001 }
+    assert egt_nothing_held(mut e)
+}
+
+/// What clients saw of a scheduler with its own worker thread.
+priv struct SctServed {
+    replies: Vec<Result<DecisionReply, BackendError>>
+    /// Raw HTTP replies: two equal decisions, another one, `/health` and `/metrics`.
+    http: Vec<str>
+    served: bool
+    stats: Option<MetricsWorkerInfo>
+}
+
+priv fn sct_backend_decide_all(states: [str]) -> Vec<Result<DecisionReply, BackendError>>
+    needs { DecisionBackend, std.tasks.Tasks } {
+    std.tasks.for_n_bounded(states.len(), states.len()) { i =>
+        try DecisionBackend.decide(sct_request(states[i]), 1, true)
+    }
+}
+
+priv fn sct_http_client(handle: http.ServerHandle) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } {
+    let port = handle.port()
+    let ask = "POST /v1/systemone?debug=1&debias=1"
+    let (a, b, c) = all {
+        svt_fetch(port, ask, sct_body(SCT_BILLING)),
+        svt_fetch(port, ask, sct_body(SCT_BILLING)),
+        svt_fetch(port, ask, sct_body(SCT_OUTAGE)),
+    }
+    let replies = [a, b, c, svt_fetch(port, "GET /health", ""), svt_fetch(port, "GET /metrics", "")]
+    handle.shutdown()
+    replies
+}
+
+priv fn sct_serve(s: BatchScheduler) -> SctServed
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks,
+    } {
+    let metrics = Mutex.new(MetricsRecorder.new())
+    let out = provide { SchedulerBackend(s) } {
+        let replies = sct_backend_decide_all([SCT_BILLING, SCT_DELIVERY, SCT_BILLING, SCT_OUTAGE, SCT_BILLING, SCT_DELIVERY])
+        let out = SctServed { replies, http: [], served: false, stats: .None }
+        if move (try bind_http("127.0.0.1", 0)) is .Ok((server, handle)) {
+            scope {
+                let client = fork { sct_http_client(handle) }
+                out.served = (try serve_bound(move server, svt_config(), metrics)) is .Ok(_)
+                out.http = std.tasks.Task.join_ok(move client)
+            }
+            handle.release()
+        }
+        // The snapshot follows the replies.
+        let _ = sct_until() { (sct_hits(s) ?? 0) >= 2 }
+        out.stats = (try DecisionBackend.worker_stats()).ok()
+        out
+    }
+    svt_close(move metrics)
+    out
+}
+
+/// The `diagnostics` text in a raw HTTP reply.
+priv fn sct_http_diagnostics(reply: str) -> str fails { NotFound, std.json.Bad } {
+    let body = reply[reply.find("\r\n\r\n")? + 4..].clone()
+    std.json.Value.parse(body)?.get("qev")?.get("diagnostics")?.encode()
+}
+
+priv fn sct_check_served(out: SctServed) needs { std.sys.Stdio } fails { BackendError, NotFound, std.json.Bad } {
+    assert out.replies.len() == 6
+    for (i, j) in [(0u64, 2u64), (0, 4), (1, 5)] {
+        let diff = sct_same_logits(sct_good(out.replies[i])?, sct_good(out.replies[j])?)?
+        egt_say("backend: requests $i and $j max |logit difference| = ${egt_sci(diff)}")
+        assert diff == 0.0
+    }
+    let hits: u64 = 0
+    for r in out.replies { if egt_hit(sct_good(r)?)? { hits += 1 } }
+    // Three prefixes, each computed once.
+    assert hits == 3
+
+    assert out.served && out.http.len() == 5
+    for i in 0..5 { assert out.http[i].starts_with("HTTP/1.1 200 OK\r\n") }
+    let direct = [
+        sct_good(out.replies[0])?.meta.get("diagnostics")?.encode(),
+        sct_good(out.replies[3])?.meta.get("diagnostics")?.encode(),
+    ]
+    assert sct_http_diagnostics(out.http[0])? == direct[0]
+    assert sct_http_diagnostics(out.http[1])? == direct[0]
+    assert sct_http_diagnostics(out.http[2])? == direct[1]
+    egt_say("HTTP: 3 decisions with the logits of the direct calls, digit for digit")
+    for i in 0..3 { assert out.http[i].contains("\"prefix_cache_hit\":true") }
+    assert out.http[3].contains("{\"status\":\"ok\"")
+    assert out.http[4].contains("tusk_worker_up 1\n") && out.http[4].contains("tusk_queue_depth 0\n")
+
+    let .Some(w) = out.stats else {
+        assert false
+        return
+    }
+    egt_say("worker: ${fmt_mib(w.gpu_free_bytes, 0)} of ${fmt_mib(w.gpu_total_bytes, 0)} MiB free, ${w.cache.hits} hits, ${w.cache.misses} misses, ${w.cache.entries} entries")
+    assert w.gpu_free_bytes > 0 && w.gpu_free_bytes < w.gpu_total_bytes
+    assert w.cache.hits >= 2 && w.cache.misses >= 3 && w.cache.entries == 3
+}
+
+priv fn sct_engine(util: f64) -> ElephantEngine
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Dns, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    ElephantEngine.load(EngineConfig {
+        model_spec: EGT_MODEL,
+        quant: .Int8,
+        gpu_memory_utilization: util,
+        load_vision: false,
+        fork_mode: .Batched,
+        max_branch_tokens: 4096,
+        max_batch_suffix_tokens: 4096,
+    })?
+}
+
+test "elephant-1 behind the scheduler" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tusk_gpu.CudaSys } {
+        // Holding the context open across the engine's life makes a leaked buffer show up below.
+        let watch = tusk_gpu.init_device(0)?
+        defer watch.close()
+        let (free_before, total) = watch.mem_info()?
+        let free_share = (free_before.to_f64() / total.to_f64() * 100.0).floor() / 100.0 - 0.01
+        let util = free_share.min(0.90)
+        egt_say("free VRAM ${fmt_mib(free_before, 0)} of ${fmt_mib(total, 0)} MiB, so gpu_memory_utilization = $util")
+
+        let engine = sct_engine(util)?
+        let failure = try {
+            sct_batches(mut engine)?
+            ""
+        } catch {
+            EngineError { msg } => msg,
+            BackendError { msg } => msg,
+            NotFound { .. } => "a reply lacks a field",
+        }
+        engine.reset_cache()
+
+        std.sys.Stdio.eprintln("[serve] a worker thread behind the backend service and HTTP")
+        let out = with_scheduler(move engine, 32) { s => sct_serve(s) }
+        assert failure == ""
+        sct_check_served(out)?
+
+        let (free_after, _) = watch.mem_info()?
+        egt_say("free VRAM after close: ${fmt_mib(free_after, 0)} MiB (${fmt_mib(free_before, 0)} before load)")
+        assert free_after + 256 * ENGINE_MIB > free_before
+
+        // A server that cannot start still closes its engine.
+        let engine = sct_engine(util)?
+        let config = svt_config()
+        config.host = "localhost"
+        let metrics = Mutex.new(MetricsRecorder.new())
+        let refused = try serve_with_scheduler(move engine, 32, config, metrics)
+        svt_close(move metrics)
+        assert refused is .Err(e) && e.msg == "invalid bind address localhost:0"
+        let (free_after, _) = watch.mem_info()?
+        assert free_after + 256 * ENGINE_MIB > free_before
+    }
+}

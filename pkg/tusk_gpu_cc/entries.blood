@@ -1,0 +1,246 @@
+/// What the compiled kernels look like from outside: their Blood signatures, the entry points in
+/// the PTX or AMDGCN that came out, and the registers and spills each one ended up with.
+namespace tusk_gpu_cc
+
+/// An entry point as the compiled code declares it.
+@derive(Eq, Show)
+pub struct Entry {
+    pub name: str
+    pub params: Vec<ParamKind>
+}
+
+// ---------------------------------------------------------------------------------------------
+// Blood signatures
+// ---------------------------------------------------------------------------------------------
+
+/// The kernels in the output of `blood map --sig --json '<package>.*'`.
+pub fn parse_signatures(json: str) -> Vec<KernelSig> fails { CcError } {
+    let out: Vec<KernelSig> = []
+    try {
+        let sigs = std.json.Cursor.new(std.bytes.of_str(json)).field("sigs")?
+        while sigs.next_elem()? is .Some(s) {
+            let path = s.field("name")?.as_str()?
+            let name = leaf(path)
+            if s.field("kind")?.as_str()? == "fn" && is_kernel_name(name) {
+                let params = parse_params(path, s.field("sig")?.as_str()?)?
+                out.push(KernelSig { path, entry: name, params })
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail CcError { msg: "blood map printed no signatures: $json" },
+        CcError { msg } => fail CcError { msg },
+    }
+    if out.len() == 0 {
+        fail CcError { msg: "no kernels found: an entry point's name ends in _kernel or starts with gemm_w8a8_" }
+    }
+    out
+}
+
+/// The parameters in `pub fn f(p_x: u64, n: i64) needs { .. }`.
+priv fn parse_params(path: str, sig: str) -> Vec<Param> fails { CcError } {
+    let open = sig.find("(") ?? fail CcError { msg: "$path: no parameter list in: $sig" }
+    let .Some(close) = matching_close(sig, open) else { fail CcError { msg: "$path: unclosed parameter list in: $sig" } }
+    let out: Vec<Param> = []
+    for p in split_top(sig[open + 1..close]) {
+        let colon = p.find(":") ?? fail CcError { msg: "$path: cannot read parameter: $p" }
+        let ty = p[colon + 1..].trim()
+        let .Some(kind) = ParamKind.from_blood(ty) else {
+            fail CcError { msg: "$path: parameter $p must be u64 (a device pointer), i64, i32, u32 or f32" }
+        }
+        out.push(Param { name: p[..colon].trim(), kind })
+    }
+    out
+}
+
+/// The kernels to build for `target`, with their entry names.
+pub fn kernels_for(all: Vec<KernelSig>, target: Target) -> Vec<KernelSig> fails { CcError } {
+    let out: Vec<KernelSig> = []
+    let seen: Map<str, str> = Map.new()
+    for k in all {
+        if entry_name(leaf(k.path), target) is .Some(entry) {
+            if seen.get_view(entry) is .Some(other) {
+                fail CcError { msg: "$other and ${k.path} are both entry point $entry" }
+            }
+            seen.insert(entry.clone(), k.path.clone())
+            out.push(KernelSig { path: k.path.clone(), entry: entry.clone(), params: k.params.clone() })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compiled entry points
+// ---------------------------------------------------------------------------------------------
+
+/// Every `.visible .entry` in PTX text. A pointer parameter is marked `.ptr`, which is what tells
+/// it from an `i64`.
+pub fn parse_ptx_entries(ptx: str) -> Vec<Entry> fails { CcError } {
+    let out: Vec<Entry> = []
+    let mark = ".visible .entry "
+    let from: u64 = 0
+    loop {
+        let at = ptx.find_from(mark, from) ?? break
+        let start = at + mark.len()
+        let open = ptx.find_from("(", start) ?? fail CcError { msg: "PTX entry without a parameter list" }
+        let close = ptx.find_from(")", open) ?? fail CcError { msg: "PTX entry with an unclosed parameter list" }
+        let name = ptx[start..open].trim()
+        let params: Vec<ParamKind> = []
+        for p in split_top(ptx[open + 1..close]) {
+            let wide = p.contains(".u64 ") || p.contains(".b64 ") || p.contains(".s64 ")
+            let kind: ParamKind = if p.contains(".ptr ") && wide {
+                .Ptr
+            } else if wide {
+                .I64
+            } else if p.contains(".u32 ") || p.contains(".b32 ") || p.contains(".s32 ") {
+                .I32
+            } else if p.contains(".f32 ") {
+                .F32
+            } else {
+                fail CcError { msg: "unsupported parameter of PTX entry $name: $p" }
+            }
+            params.push(kind)
+        }
+        out.push(Entry { name, params })
+        from = close
+    }
+    out
+}
+
+/// Every `amdgpu_kernel` definition in LLVM IR text.
+pub fn parse_amdgpu_entries(ll: str) -> Vec<Entry> fails { CcError } {
+    let out: Vec<Entry> = []
+    for line in ll.lines() {
+        if !line.starts_with("define ") || !line.contains("amdgpu_kernel void @") {
+            continue
+        }
+        let h = parse_header(line)?
+        let params: Vec<ParamKind> = []
+        for p in h.params {
+            params.push(match leading_type(p) {
+                "ptr addrspace(1)" => .Ptr,
+                "i64" => .I64,
+                "i32" => .I32,
+                "float" => .F32,
+                _ => fail CcError { msg: "unsupported parameter of ${h.symbol}: $p" },
+            })
+        }
+        out.push(Entry { name: h.symbol, params })
+    }
+    out
+}
+
+/// Fails unless `entries` are exactly `kernels` with the parameters their Blood source declares.
+pub fn check_entries(kernels: Vec<KernelSig>, entries: Vec<Entry>, target: str) fails { CcError } {
+    if entries.len() != kernels.len() {
+        fail CcError { msg: "$target: ${kernels.len()} kernels compiled to ${entries.len()} entry points" }
+    }
+    for k in kernels {
+        let .Some(at) = entries.find_index({ e => e.name == k.entry }) else {
+            fail CcError { msg: "$target: ${k.path} has no entry point ${k.entry}" }
+        }
+        let same = entries[at].params.len() == k.params.len()
+        for i in 0..k.params.len() {
+            // Device code does not tell i32 from u32.
+            let want: ParamKind = if k.params[i].kind is .U32 { .I32 } else { k.params[i].kind }
+            same = same && entries[at].params[i] == want
+        }
+        if !same {
+            fail CcError { msg: "$target: ${k.entry}'s compiled parameters ${entries[at].params} do not match ${k.path}" }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Resource use
+// ---------------------------------------------------------------------------------------------
+
+/// What one compiled kernel uses on one architecture.
+@derive(Eq, Show)
+pub struct KernelStats {
+    pub arch: str
+    pub name: str
+    /// Vector registers.
+    pub registers: u64
+    pub stack_bytes: u64
+    /// Bytes on CUDA, registers on ROCm.
+    pub spill_stores: u64
+    pub spill_loads: u64
+}
+
+pub fn KernelStats.spills(s: KernelStats) -> bool {
+    s.spill_stores + s.spill_loads > 0
+}
+
+/// The number before `what` in `line`, as in `12 bytes spill stores`.
+priv fn number_before(line: str, what: str) -> Option<u64> {
+    let at = line.find(what) ?? return .None
+    let head = line[..at].trim()
+    (try std.text.parse_u64(last_word(head))).ok()
+}
+
+/// Reads the output of `ptxas -v`.
+pub fn parse_ptxas_stats(log: str) -> Vec<KernelStats> {
+    let out: Vec<KernelStats> = []
+    let compiling = "Compiling entry function '"
+    for line in log.lines() {
+        let at = line.find(compiling) ?? line.len()
+        if at < line.len() {
+            let named = line[at + compiling.len()..].clone()
+            let parts = named.split("'")
+            if parts.len() >= 3 {
+                out.push(KernelStats { arch: parts[2].clone(), name: parts[0].clone(), registers: 0, stack_bytes: 0, spill_stores: 0, spill_loads: 0 })
+            }
+            continue
+        }
+        if out.len() == 0 {
+            continue
+        }
+        let last = out.len() - 1
+        if number_before(line, " bytes spill stores") is .Some(n) {
+            out[last].spill_stores = n
+            out[last].spill_loads = number_before(line, " bytes spill loads") ?? 0
+            out[last].stack_bytes = number_before(line, " bytes stack frame") ?? 0
+        }
+        if line.contains(": Used ") {
+            out[last].registers = number_before(line, " registers") ?? 0
+        }
+    }
+    out
+}
+
+/// Reads the kernel metadata `llvm-readelf --notes` prints for a code object.
+pub fn parse_hsaco_stats(notes: str, arch: str) -> Vec<KernelStats> {
+    let out: Vec<KernelStats> = []
+    let at = KernelStats { arch: arch.clone(), name: "", registers: 0, stack_bytes: 0, spill_stores: 0, spill_loads: 0 }
+    let depth: u64 = 0
+    for line in notes.lines() {
+        // Each kernel is one list item of `amdhsa.kernels`; its keys are sorted by name, with the
+        // argument list, one level deeper, between them.
+        let indent = line.len() - line.trim_start().len()
+        if line.trim().starts_with("- .") && (depth == 0 || indent < depth) {
+            depth = indent + 1
+            if at.name != "" {
+                out.push(at.clone())
+                at.name = ""
+            }
+        }
+        if indent > depth + 1 {
+            continue
+        }
+        let t = std.text.strip_prefix(line.trim(), "- ") ?? line.trim()
+        let colon = t.find(":") ?? continue
+        let value = t[colon + 1..].trim()
+        match t[..colon] {
+            ".name" => at.name = value,
+            ".vgpr_count" => at.registers = std.text.parse_u64(value) ?? 0,
+            ".private_segment_fixed_size" => at.stack_bytes = std.text.parse_u64(value) ?? 0,
+            ".vgpr_spill_count" => at.spill_stores = std.text.parse_u64(value) ?? 0,
+            ".sgpr_spill_count" => at.spill_loads = std.text.parse_u64(value) ?? 0,
+            _ => {}
+        }
+    }
+    if at.name != "" {
+        out.push(at)
+    }
+    out
+}

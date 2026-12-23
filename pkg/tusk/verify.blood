@@ -1,0 +1,720 @@
+/// The `verify` self-checks and the `bench` benchmark, run on a loaded engine. Both report on standard
+/// output.
+namespace tusk
+
+/// Largest logit difference between a cold and a warm run of the same request.
+priv const CACHE_LOGIT_TOL: f64 = 0.000_001
+
+/// Largest logit difference between a packed forward pass and separate ones.
+priv const BATCH_LOGIT_TOL: f64 = 0.05
+
+/// One request with the answers a reference implementation gave, as `scripts/ref_oracle.py` writes it.
+pub struct OracleCase {
+    pub name: str
+    pub request: SystemOneRequest
+    pub debias: u64 = 1
+    /// Slot logits of every branch, in the order `PreparedRequest.rendered` has them. Empty when the
+    /// case does not check them.
+    pub expected_slot_logits: Vec<Vec<f64>> = []
+    pub expected_answers: Option<Map<str, Answer>> = .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Oracle files
+// ---------------------------------------------------------------------------------------------
+
+/// Parses a JSON list of cases. `debias`, `expected_slot_logits` and `expected_answers` may be left
+/// out, and fields that a case does not have are ignored.
+pub fn parse_oracle_cases(text: str) -> Vec<OracleCase> fails { EngineError } {
+    let options = std.json.ParseOptions { surrogates: .Reject }
+    let doc = match move (try std.json.Doc.parse_with(text, options)) {
+        .Ok(doc) => doc,
+        .Err(e) => fail EngineError { msg: "invalid oracle JSON: ${e.format_in(text)}" },
+    }
+    let root = doc.root()
+    if !root.is_array() { fail EngineError { msg: "the oracle must be a JSON list of cases" } }
+    let cases: Vec<OracleCase> = []
+    let elems = root.elems()
+    while elems.next(root) is .Some(item) {
+        match move (try read_oracle_case(item)) {
+            .Ok(case) => cases.push(case),
+            .Err(e) => fail EngineError { msg: "oracle case ${cases.len()}: ${e.msg}" },
+        }
+    }
+    cases
+}
+
+priv fn read_oracle_case(n: std.json.DocNode) -> OracleCase fails { EngineError } {
+    if !n.is_object() { fail EngineError { msg: "a case must be an object" } }
+    let .Some(name_node) = n.get("name") else { fail EngineError { msg: "missing field `name`" } }
+    let .Some(name) = name_node.as_str() else { fail EngineError { msg: "name must be a string" } }
+    let .Some(asked) = n.get("request") else { fail EngineError { msg: "missing field `request`" } }
+    let request = try { SystemOneRequest.from_json(asked.raw_bytes())? } catch {
+        e => fail EngineError { msg: "request: ${e.message()}" }
+    }
+    let case = OracleCase { name, request }
+    if n.get("debias") is .Some(d) {
+        case.debias = d.as_u64() ?? { fail EngineError { msg: "debias must be a whole number" } }
+    }
+    if n.get("expected_slot_logits") is .Some(rows) { case.expected_slot_logits = read_logit_rows(rows)? }
+    if n.get("expected_answers") is .Some(answers) && !answers.is_null() {
+        case.expected_answers = .Some(
+            try { std.json.decode_bytes<Map<str, Answer>>(answers.raw_bytes())? } catch {
+                e => fail EngineError { msg: "expected_answers: ${e.format_in(answers.raw_bytes())}" }
+            },
+        )
+    }
+    case
+}
+
+priv fn read_logit_rows(rows: std.json.DocNode) -> Vec<Vec<f64>> fails { EngineError } {
+    if !rows.is_array() { fail EngineError { msg: "expected_slot_logits must be a list of lists" } }
+    let out: Vec<Vec<f64>> = []
+    let row_elems = rows.elems()
+    while row_elems.next(rows) is .Some(row) {
+        if !row.is_array() { fail EngineError { msg: "expected_slot_logits must be a list of lists" } }
+        let cells: Vec<f64> = []
+        let cell_elems = row.elems()
+        while cell_elems.next(row) is .Some(cell) {
+            cells.push(cell.as_f64() ?? { fail EngineError { msg: "expected_slot_logits must hold numbers" } })
+        }
+        out.push(cells)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sample requests
+// ---------------------------------------------------------------------------------------------
+
+/// A solid-colour PNG as a base64 `data:` URI.
+pub fn make_solid_png_data_uri(width: u32, height: u32, rgb: [u8; 3]) -> str fails { EngineError } {
+    engine_media(try encode_solid_png_data_uri(width, height, rgb), "")?
+}
+
+/// One choice among `num_options` ticket categories, of which only option 27 fits the state.
+pub fn sample_large_choice_request(num_options: u64) -> SystemOneRequest {
+    let criteria: Vec<(str, std.json.Value)> = Vec.with_capacity(num_options)
+    for i in 0..num_options {
+        if i == 27 {
+            criteria.push((
+                "duplicate_charge_refund",
+                .Str("Customer was billed twice and wants a refund for the duplicate charge"),
+            ))
+        } else {
+            criteria.push(("category_${zero_pad(i, 2)}", .Str("Unrelated internal workflow category number $i")))
+        }
+    }
+    let question: Question = .Choice {
+        instructions: .Some(.Str("Pick the single best ticket category.")), criteria,
+    }
+    ask_elephant(
+        .Str("My credit card was billed twice for the same subscription and I need the duplicate charge refunded."),
+        [("fine_route", question)],
+    )
+}
+
+priv fn ask_elephant(move state: std.json.Value, move questions: Vec<(str, Question)>) -> SystemOneRequest {
+    SystemOneRequest { state, model: "elephant-1", questions, media: [] }
+}
+
+priv fn inline_image(move uri: str) -> MediaItem { .Image { path: .None, url: .None, data: .Some(uri) } }
+
+/// Asks for the colour of a bright red square.
+priv fn sample_color_request() -> SystemOneRequest fails { EngineError } {
+    let state = std.json.object()
+    state.push("prompt", .Str("Look at <image:1> and identify its color."))
+    let criteria: Vec<(str, std.json.Value)> = [
+        (color.clone(), .Str("The image is predominantly bright $color")) for color in ["red", "blue", "green"]
+    ]
+    let question: Question = .Choice {
+        instructions: .Some(.Str("What color is the solid square shown in the image?")), criteria,
+    }
+    let req = ask_elephant(state.finish(), [("color", question)])
+    req.media.push(inline_image(make_solid_png_data_uri(224, 224, [235, 25, 25])?))
+    req
+}
+
+/// A support history of about `target_words` words, and at least one sentence.
+priv fn build_synthetic_state(target_words: u64) -> std.json.Value {
+    let history = ""
+    for i in 0..std.num.max<u64>(target_words / 24, 1) {
+        history.push(
+            "[log ${zero_pad(i, 3)}] Customer account #91827 reported duplicate billing on invoice #4821 after upgrading their enterprise seat bundle on Tuesday morning and requested confirmation of credit reversal. "
+        )
+    }
+    let state = std.json.object()
+    state.push("ticket_history", .Str(history))
+    state.finish()
+}
+
+/// `n` questions that cycle through noul, choice and score.
+priv fn build_n_questions(n: u64) -> Vec<(str, Question)> {
+    let questions: Vec<(str, Question)> = Vec.with_capacity(n)
+    for i in 0..n {
+        match i % 3 {
+            0 => {
+                let instructions: Option<std.json.Value> = .Some(.Str("Check #$i: Is the customer requesting a refund?"))
+                questions.push(("q_noul_$i", .Noul { instructions, criteria: .None }))
+            }
+            1 => {
+                let instructions: Option<std.json.Value> = .Some(.Str("Check #$i: Route this ticket."))
+                let criteria: Vec<(str, std.json.Value)> = [
+                    ("billing", .Str("Billing or refund issue")),
+                    ("tech", .Str("Technical issue")),
+                    ("sales", .Str("Sales inquiry")),
+                    ("other", .Str("Other")),
+                ]
+                questions.push(("q_choice_$i", .Choice { instructions, criteria }))
+            }
+            _ => {
+                let instructions: Option<std.json.Value> = .Some(.Str("Check #$i: Rate customer urgency."))
+                let criteria: Vec<std.json.Value> = [.Str("low"), .Str("medium"), .Str("high")]
+                questions.push(("q_score_$i", .Score { instructions, criteria }))
+            }
+        }
+    }
+    questions
+}
+
+// ---------------------------------------------------------------------------------------------
+// Comparing
+// ---------------------------------------------------------------------------------------------
+
+// Differences are folded with `std.f64.maximum`, which keeps a NaN where `max` would drop it, and are
+// tested as `!(diff <= tolerance)`, so a NaN fails.
+
+/// The largest difference between two rows: infinite when their lengths differ.
+priv fn row_diff(a: [f64], b: [f64]) -> f64 {
+    if a.len() != b.len() { return std.f64.INFINITY }
+    let worst: f64 = 0.0
+    for i in 0..a.len() { worst = std.f64.maximum(worst, (a[i] - b[i]).abs()) }
+    worst
+}
+
+/// The largest difference between two sets of rows: infinite when their shapes differ.
+priv fn rows_diff(a: [Vec<f64>], b: [Vec<f64>]) -> f64 {
+    if a.len() != b.len() { return std.f64.INFINITY }
+    let worst: f64 = 0.0
+    for i in 0..a.len() { worst = std.f64.maximum(worst, row_diff(a[i], b[i])) }
+    worst
+}
+
+/// The largest slot logit difference between two debug replies: infinite when their questions differ or
+/// they hold no logits.
+priv fn meta_logit_diff(a: std.json.Value, b: std.json.Value) -> f64 {
+    let (xs, ys) = (extract_slot_logits_from_meta(a), extract_slot_logits_from_meta(b))
+    if xs.is_empty() || xs.len() != ys.len() { return std.f64.INFINITY }
+    let worst: f64 = 0.0
+    for i in 0..xs.len() {
+        if xs[i].0 != ys[i].0 { return std.f64.INFINITY }
+        worst = std.f64.maximum(worst, rows_diff(xs[i].1, ys[i].1))
+    }
+    worst
+}
+
+/// The slot logits of every question in a debug reply's `meta`, by question id. JSON has no NaN or
+/// infinity and holds `null` instead, which reads as NaN here.
+priv fn extract_slot_logits_from_meta(meta: std.json.Value) -> Vec<(str, Vec<Vec<f64>>)> {
+    let out: Vec<(str, Vec<Vec<f64>>)> = []
+    let .Some(diagnostics) = meta.get_view("diagnostics") else { return out }
+    let .Object { keys, values } = diagnostics else { return out }
+    for q in 0..keys.len() {
+        let .Some(.List(rows)) = values[q].get_view("slot_logits") else { continue }
+        let logits: Vec<Vec<f64>> = []
+        for r in 0..rows.len() {
+            if rows[r] is .List(cells) { logits.push([cells[i].as_f64() ?? std.f64.NAN for i in 0..cells.len()]) }
+        }
+        out.push((keys[q].clone(), logits))
+    }
+    out
+}
+
+/// `allowed_token_mass` of question `qid`, or NaN.
+priv fn allowed_mass(meta: std.json.Value, qid: str) -> f64 {
+    let .Some(diagnostics) = meta.get_view("diagnostics") else { return std.f64.NAN }
+    let .Some(question) = diagnostics.get_view(qid) else { return std.f64.NAN }
+    let .Some(mass) = question.get_view("allowed_token_mass") else { return std.f64.NAN }
+    mass.as_f64() ?? std.f64.NAN
+}
+
+priv fn cache_hit_of(meta: std.json.Value) -> bool {
+    let .Some(hit) = meta.get_view("prefix_cache_hit") else { return false }
+    hit.as_bool() ?? false
+}
+
+priv fn prefix_tokens_of(meta: std.json.Value) -> u64 {
+    let .Some(tokens) = meta.get_view("prefix_tokens") else { return 0 }
+    tokens.as_u64() ?? 0
+}
+
+/// Index of the first largest value, or 0 when nothing is above negative infinity.
+priv fn argmax(xs: [f64]) -> u64 {
+    let best: u64 = 0
+    let top = std.f64.NEG_INFINITY
+    for i in 0..xs.len() {
+        if xs[i] > top {
+            top = xs[i]
+            best = i
+        }
+    }
+    best
+}
+
+/// The largest probability difference over the options both answers have, or 1 when they answer
+/// different kinds of question.
+priv fn answer_prob_diff(a: Answer, b: Answer) -> f64 {
+    match a {
+        .Noul { noul: x } => if b is .Noul { noul: y } { (x - y).abs() } else { 1.0 },
+        .Choice { probabilities: pa, .. } => {
+            if b is .Choice { probabilities: pb, .. } { prob_map_diff(pa, pb) } else { 1.0 }
+        }
+        .Score { probabilities: pa, .. } => {
+            if b is .Score { probabilities: pb, .. } { prob_map_diff(pa, pb) } else { 1.0 }
+        }
+    }
+}
+
+priv fn prob_map_diff(a: Map<str, f64>, b: Map<str, f64>) -> f64 {
+    let worst: f64 = 0.0
+    let (keys, probs) = (a.keys_view(), a.values_view())
+    for i in 0..keys.len() {
+        if b.get_view(keys[i]) is .Some(p) { worst = std.f64.maximum(worst, (probs[i] - p).abs()) }
+    }
+    worst
+}
+
+/// How far the engine is from a reference on one case.
+@derive(Copy)
+priv struct OracleDiff {
+    logit: f64 = 0.0
+    prob: f64 = 0.0
+    /// Whether every branch prefers the slot that the reference prefers.
+    argmax_ok: bool = true
+}
+
+/// Compares what `case` expects with the logits of its branches and its answers. Logits of another
+/// shape are infinitely far away.
+priv fn compare_oracle_case(case: OracleCase, logits: [Vec<f64>], answers: Map<str, Answer>) -> OracleDiff {
+    let d = OracleDiff {}
+    let expected = case.expected_slot_logits.view_of()
+    if !expected.is_empty() {
+        d.logit = rows_diff(logits, expected)
+        for i in 0..std.num.min(logits.len(), expected.len()) {
+            d.prob = std.f64.maximum(d.prob, row_diff(softmax(logits[i], 1.0), softmax(expected[i], 1.0)))
+            if argmax(logits[i]) != argmax(expected[i]) { d.argmax_ok = false }
+        }
+    }
+    if case.expected_answers is .Some(want) {
+        let (qids, wanted) = (want.keys_view(), want.values_view())
+        for i in 0..qids.len() {
+            if answers.get_view(qids[i]) is .Some(got) {
+                d.prob = std.f64.maximum(d.prob, answer_prob_diff(got, wanted[i]))
+            }
+        }
+    }
+    d
+}
+
+/// The value at percentile `p` (0 to 100) of ascending values, or 0 when there are none.
+priv fn percentile(sorted: [f64], p: f64) -> f64 {
+    if sorted.is_empty() { return 0.0 }
+    let last = sorted.len() - 1
+    sorted[std.num.min((p / 100.0 * last.to_f64()).round().to_u64(), last)]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Printing
+// ---------------------------------------------------------------------------------------------
+
+/// Writes `line` and a newline to standard output.
+priv fn report(line: str) needs { std.sys.Stdio } fails { EngineError } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? } catch {
+        std.sys.IoError { kind, .. } => fail EngineError { msg: "failed to write to standard output: $kind" }
+    }
+}
+
+/// Reports a failed check and keeps it for the summary.
+priv fn report_failure(mut failed: Vec<str>, msg: str) needs { std.sys.Stdio } fails { EngineError } {
+    report("  FAILED: $msg")?
+    failed.push(msg.clone())
+}
+
+priv fn sci3(x: f64) -> str { std.text.fmt_f64_sci(x, 3) }
+
+priv fn fixed4(x: f64) -> str { std.text.fmt_f64_fixed(x, 4) }
+
+/// `x` with `decimals` decimals, right-aligned in `width`.
+priv fn pad_fixed(x: f64, width: u64, decimals: u64) -> str { pad_left(std.text.fmt_f64_fixed(x, decimals), width) }
+
+// ---------------------------------------------------------------------------------------------
+// Verify
+// ---------------------------------------------------------------------------------------------
+
+/// Checks that the engine agrees with itself (warm with cold prefixes, packed with separate passes) and,
+/// given an oracle file, with a reference to within `max_logit_tol` and `max_prob_tol`. A failed check
+/// does not stop the ones after it; the error at the end names them all. An engine error does stop them.
+/// Leaves no prefix pinned.
+pub fn run_verify(mut engine: ElephantEngine, oracle_path: Option<str>, max_logit_tol: f64, max_prob_tol: f64)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    report("=== tusk verify ===")?
+    let info = engine.info.clone()
+    report(
+        "Engine: ${info.gpu_arch} | quant=${info.quant_mode} | attention=${info.attention} | cpu_embed=${info.cpu_embed} | vision=${info.multimodal} | resident=${fmt_gib(info.resident_vram_bytes, 3)} GiB"
+    )?
+    let sample = try { sample_text_request()? } catch { e => fail EngineError { msg: e.message() } }
+    let failed: Vec<str> = []
+
+    report("\n[1/4] Prefix cache cold vs warm determinism (3 questions: noul + choice + score)...")?
+    check_prefix_cache(mut engine, sample, mut failed)?
+
+    report("\n[2/4] Ragged multi-branch batching vs single-branch equivalence...")?
+    check_branch_batching(mut engine, sample, mut failed)?
+    check_prefix_batching(mut engine, sample, mut failed)?
+
+    report("\n[3/4] Two-letter slots (30 options: A..AD) + cyclic debiasing...")?
+    show_two_letter_slots(mut engine)?
+
+    if info.multimodal {
+        report("\n[4/4] Multimodal ViT + 3D M-RoPE smoke & cache determinism...")?
+        check_multimodal(mut engine, mut failed)?
+    } else {
+        report("\n[4/4] Multimodal skipped (--no-vision).")?
+    }
+
+    if oracle_path is .Some(path) {
+        report("\n[Oracle] Checking reference parity against $path...")?
+        check_oracle(mut engine, path, max_logit_tol, max_prob_tol, mut failed)?
+    }
+
+    if !failed.is_empty() {
+        fail EngineError { msg: "${failed.len()} verify check(s) failed:\n  ${std.text.join(failed, "\n  ")}" }
+    }
+    report("\nAll verify checks PASSED.")?
+}
+
+/// The same request twice: the second must find its prefix cached and give the same logits.
+priv fn check_prefix_cache(mut engine: ElephantEngine, sample: SystemOneRequest, mut failed: Vec<str>)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let cold = engine.decide(sample.clone(), 1, true)?
+    let warm = engine.decide(sample.clone(), 1, true)?
+    if cache_hit_of(cold.meta) { report("  note: first call was already a cache hit")? }
+    let hit_warm = cache_hit_of(warm.meta)
+    if engine.cache_stats().max_bytes > 0 && !hit_warm {
+        report_failure(mut failed, "expected second identical request to hit prefix cache, got miss")?
+    }
+    report("  cold answers: ${std.json.encode(cold.response.answers)}")?
+    let refund = fixed4(allowed_mass(cold.meta, "refund_needed"))
+    let route = fixed4(allowed_mass(cold.meta, "route"))
+    let urgency = fixed4(allowed_mass(cold.meta, "urgency"))
+    report("  allowed_token_mass: refund=$refund, route=$route, urgency=$urgency")?
+    let diff = meta_logit_diff(cold.meta, warm.meta)
+    report("  cold vs warm max |Δlogit| = ${sci3(diff)} (cache_hit_warm=$hit_warm)")?
+    if !(diff <= CACHE_LOGIT_TOL) { report_failure(mut failed, "prefix cache cold vs warm mismatch: $diff")? }
+}
+
+/// Branches packed into one pass must score as they do alone.
+priv fn check_branch_batching(mut engine: ElephantEngine, sample: SystemOneRequest, mut failed: Vec<str>)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let prep = engine.prepare_request(sample.clone(), 1, false)?
+    let (prefix, _) = engine.get_or_prefill_prefix(prep)?
+    defer engine.unpin_prefix(prefix)
+    let branches = prep.branches(prefix)
+    let packed = engine.run_suffixes_batch(branches, false)?
+    let worst: f64 = 0.0
+    for i in 0..branches.len() {
+        let solo = engine.run_suffixes_batch(branches[i..i + 1], false)?
+        let diff = row_diff(packed.logits[i], solo.logits[0])
+        let len = pad_left("${branches[i].suffix_ids.len()}", 3)
+        report(
+            "  branch $i (len=$len): max|Δlogit|=${std.text.fmt_f64_sci(diff, 4)} | packed=${std.text.show(packed.logits[i])} | solo=${std.text.show(solo.logits[0])}"
+        )?
+        worst = std.f64.maximum(worst, diff)
+    }
+    report("  packed(${branches.len()}) vs solo(1) max |Δlogit| = ${sci3(worst)}")?
+    if !(worst <= BATCH_LOGIT_TOL) {
+        report_failure(mut failed, "ragged multi-branch batching diverged from solo forward: $worst")?
+    }
+}
+
+/// Prefixes of different lengths computed in one pass must serve their branches as they do when each is
+/// computed alone.
+priv fn check_prefix_batching(mut engine: ElephantEngine, sample: SystemOneRequest, mut failed: Vec<str>)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let preps: Vec<PreparedRequest> = []
+    for (id, msg) in [
+        ("ragged_p0", "Quick billing question about invoice #101."),
+        ("ragged_p1", "My package was supposed to arrive last Tuesday and the tracking link shows it stuck in Memphis for five days. Can someone check what happened?"),
+        ("ragged_p2", "API returns HTTP 500 when uploading a 4MB JSON payload with nested UTF-8 keys."),
+    ] {
+        let state = std.json.object()
+        state.push("id", .Str(id.clone()))
+        state.push("msg", .Str(msg.clone()))
+        let req = sample.clone()
+        req.state = state.finish()
+        preps.push(engine.prepare_request(req, 1, false)?)
+    }
+    let .Ready { prefixes } = engine.prefill_cold_prefixes(preps)? else {
+        fail EngineError { msg: "ragged multi-prefix verify could not reserve ${preps.len()} small prefixes" }
+    }
+    let batched = score_and_unpin(mut engine, preps, prefixes)?
+    engine.reset_cache()
+
+    let worst: f64 = 0.0
+    for i in 0..preps.len() {
+        let prefix = engine.prefill_cold_prefix(preps[i])?
+        let solo = score_and_unpin(mut engine, preps[i..i + 1], [prefix])?
+        worst = std.f64.maximum(worst, rows_diff(batched[i], solo[0]))
+    }
+    report("  ragged multi-prefix(${preps.len()}) vs solo(1) max |Δlogit| = ${sci3(worst)}")?
+    if !(worst <= BATCH_LOGIT_TOL) {
+        report_failure(mut failed, "ragged multi-prefix prefill diverged from solo prefill: $worst")?
+    }
+}
+
+/// The logits of each request's branches behind its own prefix. Gives back one pin of every prefix, also
+/// when it fails.
+priv fn score_and_unpin(
+    mut engine: ElephantEngine, preps: [PreparedRequest], prefixes: [PrefixState],
+) -> Vec<Vec<Vec<f64>>> needs { std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } fails { EngineError } {
+    defer unpin_all(mut engine, prefixes)
+    let out: Vec<Vec<Vec<f64>>> = Vec.with_capacity(preps.len())
+    for i in 0..preps.len() {
+        let SuffixBatchOut { logits, .. } = engine.run_branches(preps[i].branches(prefixes[i]), false)?
+        out.push(logits)
+    }
+    out
+}
+
+priv fn unpin_all(mut engine: ElephantEngine, prefixes: [PrefixState]) {
+    for p in prefixes { engine.unpin_prefix(p) }
+}
+
+/// More options than letters, so that some slots are two letters, asked in two rotations.
+priv fn show_two_letter_slots(mut engine: ElephantEngine)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let reply = engine.decide(sample_large_choice_request(30), 2, true)?
+    if reply.response.answers.get_view("fine_route") is .Some(.Choice { choice, confidence, .. }) {
+        let mass = fixed4(allowed_mass(reply.meta, "fine_route"))
+        report(
+            "  30-way debias=2 -> choice=${std.json.encode(choice)}, confidence=${fixed4(confidence)}, allowed_mass=$mass"
+        )?
+    }
+}
+
+/// The same image request twice must give the same logits.
+priv fn check_multimodal(mut engine: ElephantEngine, mut failed: Vec<str>)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let req = sample_color_request()?
+    let cold = engine.decide(req.clone(), 1, true)?
+    let warm = engine.decide(req, 1, true)?
+    let diff = meta_logit_diff(cold.meta, warm.meta)
+    let answer = if cold.response.answers.get_view("color") is .Some(a) { std.json.encode(a) } else { "null" }
+    report(
+        "  red 224x224 -> answer=$answer | prefix_tokens=${prefix_tokens_of(cold.meta)} | cache_hit_warm=${cache_hit_of(warm.meta)} | max |Δlogit|=${sci3(diff)}"
+    )?
+    if !(diff <= CACHE_LOGIT_TOL) {
+        report_failure(mut failed, "multimodal prefix cache cold vs warm mismatch: $diff")?
+    }
+}
+
+/// Every case of the oracle file at `path` must be within tolerance of what it expects.
+priv fn check_oracle(
+    mut engine: ElephantEngine, path: str, max_logit_tol: f64, max_prob_tol: f64, mut failed: Vec<str>,
+)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail EngineError { msg: "failed to read oracle file $path: $kind" },
+        std.Malformed { .. } => fail EngineError { msg: "failed to read oracle file $path: not UTF-8" },
+    }
+    let cases = match move (try parse_oracle_cases(text)) {
+        .Ok(cases) => cases,
+        .Err(e) => fail EngineError { msg: "failed to parse oracle JSON $path: ${e.msg}" },
+    }
+    let worst = OracleDiff {}
+    let failures: u64 = 0
+    for case in cases {
+        let d = run_oracle_case(mut engine, case)?
+        worst.logit = std.f64.maximum(worst.logit, d.logit)
+        worst.prob = std.f64.maximum(worst.prob, d.prob)
+        let ok = d.logit <= max_logit_tol && d.prob <= max_prob_tol && d.argmax_ok
+        if !ok { failures += 1 }
+        report("  ${oracle_line(case.name, d, ok)}")?
+    }
+    report(
+        "Oracle summary: ${cases.len()} cases | worst |Δlogit|=${fixed4(worst.logit)} (tol=${fixed4(max_logit_tol)}) | worst |Δprob|=${fixed4(worst.prob)} (tol=${fixed4(max_prob_tol)})"
+    )?
+    if failures > 0 { report_failure(mut failed, "$failures oracle parity case(s) exceeded tolerance")? }
+}
+
+priv fn oracle_line(name: str, d: OracleDiff, ok: bool) -> str {
+    let shown = ""
+    std.text.push_pad_end(mut shown, name, 28, std.text.Char(32))
+    "[${if ok { "PASS" } else { "FAIL" }}] $shown max|Δlogit|=${fixed4(d.logit)}  max|Δprob|=${fixed4(d.prob)}  argmax_ok=${d.argmax_ok}"
+}
+
+priv fn run_oracle_case(mut engine: ElephantEngine, case: OracleCase) -> OracleDiff
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let prep = engine.prepare_request(case.request.clone(), case.debias, false)?
+    let (prefix, _) = engine.get_or_prefill_prefix(prep)?
+    defer engine.unpin_prefix(prefix)
+    let got = engine.run_suffixes_batch(prep.branches(prefix), false)?
+    let reply = engine.assemble_response(prep, got.logits, .None, false, 0.0)?
+    let (have, want) = (got.logits.len(), case.expected_slot_logits.len())
+    if want != 0 && want != have {
+        report("  oracle case ${std.text.fmt_quoted(case.name)}: branch count mismatch (got $have, expected $want)")?
+    }
+    compare_oracle_case(case, got.logits, reply.response.answers)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bench
+// ---------------------------------------------------------------------------------------------
+
+/// Measures decision latency with cold prefixes, with a cached prefix and 1 to 16 questions, and, when
+/// `with_vision` and the model has a vision tower, with an image. Runs each `iters` times (at least once)
+/// after `warmup` untimed runs.
+pub fn run_bench(mut engine: ElephantEngine, iters: u64, warmup: u64, with_vision: bool)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let timed = std.num.max<u64>(iters, 1)
+    report("=== tusk bench ===")?
+    let info = engine.info.clone()
+    report(
+        "GPU: ${info.gpu_arch} (${engine.rt.info.sm_count} SMs) | quant=${info.quant_mode} | fp8_outer_vec=${info.fp8_outer_vec} | cpu_embed=${info.cpu_embed} | attn=${info.attention} | resident=${fmt_gib(info.resident_vram_bytes, 3)} GiB"
+    )?
+    report("Iterations: warmup=$warmup, timed=$timed\n")?
+
+    report("--- Cold Prefix Prefill + 1 Question ---")?
+    for words in [80u64, 350, 1200] { bench_cold_prefix(mut engine, words, timed, warmup)? }
+
+    report("\n--- Warm Prefix Cache (350-word shared state) Ragged Multi-Question Scaling ---")?
+    for questions in [1u64, 4, 8, 16] { bench_warm_prefix(mut engine, questions, timed, warmup)? }
+
+    if with_vision && info.multimodal {
+        report("\n--- Multimodal (512x512 PNG + 1 Question) ---")?
+        bench_multimodal(mut engine, timed)?
+    }
+}
+
+/// Milliseconds to answer `req`, and the metadata of the answer.
+priv fn time_decide(mut engine: ElephantEngine, move req: SystemOneRequest) -> (f64, std.json.Value)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let t0 = std.sys.Clock.now()
+    let DecisionReply { meta, .. } = engine.decide(move req, 1, false)?
+    (engine_elapsed(t0) * 1000.0, meta)
+}
+
+/// `body` under a `key` that numbers the run, so that no two runs share a prefix.
+priv fn numbered_state(key: str, run: u64, move body: std.json.Value) -> std.json.Value {
+    let state = std.json.object()
+    state.push(key, std.json.Value.from_u64(run))
+    state.push("body", body)
+    state.finish()
+}
+
+priv fn bench_cold_prefix(mut engine: ElephantEngine, words: u64, iters: u64, warmup: u64)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let probe = engine.prepare_request(ask_elephant(build_synthetic_state(words), build_n_questions(1)), 1, false)?
+    let (p_tok, s_tok) = (probe.prefix_ids.len(), probe.suffixes[0].len())
+    for v in 0..warmup {
+        let state = numbered_state("v", v, build_synthetic_state(words))
+        let _ = engine.decide(ask_elephant(state, build_n_questions(1)), 1, false)?
+    }
+    let ms: Vec<f64> = Vec.with_capacity(iters)
+    for run in 0..iters {
+        let state = numbered_state("run", run, build_synthetic_state(words))
+        ms.push(time_decide(mut engine, ask_elephant(state, build_n_questions(1)))?.0)
+    }
+    ms.sort()
+    let p50 = percentile(ms, 50.0)
+    let tok_s = std.text.fmt_f64_fixed((p_tok + s_tok).to_f64() / (p50 / 1000.0), 0)
+    report(
+        "  prefix=${pad_left("$p_tok", 4)} tok, suffix=${pad_left("$s_tok", 3)} tok | p50=${pad_fixed(p50, 7, 2)} ms | p95=${pad_fixed(percentile(ms, 95.0), 7, 2)} ms | $tok_s tok/s"
+    )?
+}
+
+priv fn bench_warm_prefix(mut engine: ElephantEngine, questions: u64, iters: u64, warmup: u64)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let req = ask_elephant(build_synthetic_state(350), build_n_questions(questions))
+    // The first run caches the prefix.
+    let (_, meta) = time_decide(mut engine, req.clone())?
+    for _ in 0..warmup { let _ = engine.decide(req.clone(), 1, false)? }
+    let ms: Vec<f64> = Vec.with_capacity(iters)
+    for _ in 0..iters { ms.push(time_decide(mut engine, req.clone())?.0) }
+    ms.sort()
+    let p50 = percentile(ms, 50.0)
+    report(
+        "  prefix=${pad_left("${prefix_tokens_of(meta)}", 4)} tok (HIT), questions=${pad_left("$questions", 2)} | p50=${pad_fixed(p50, 7, 2)} ms | p95=${pad_fixed(percentile(ms, 95.0), 7, 2)} ms | ${pad_fixed(questions.to_f64() / (p50 / 1000.0), 6, 1)} questions/s"
+    )?
+}
+
+priv fn bench_multimodal(mut engine: ElephantEngine, iters: u64)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let prompt = "Analyze image <image:1> for customer support routing."
+    let state = std.json.object()
+    state.push("prompt", .Str(prompt.clone()))
+    let req = ask_elephant(state.finish(), build_n_questions(1))
+    req.media.push(inline_image(make_solid_png_data_uri(512, 512, [40, 120, 210])?))
+
+    let cold: Vec<f64> = []
+    let p_tok: u64 = 0
+    for id in 0..std.num.max<u64>(std.num.min<u64>(iters, 5), 1) {
+        let numbered = std.json.object()
+        numbered.push("id", std.json.Value.from_u64(id))
+        numbered.push("prompt", .Str(prompt.clone()))
+        let r = req.clone()
+        r.state = numbered.finish()
+        let (ms, meta) = time_decide(mut engine, r)?
+        cold.push(ms)
+        p_tok = prefix_tokens_of(meta)
+    }
+    cold.sort()
+
+    // Caches the prefix that the timed runs reuse.
+    let _ = engine.decide(req.clone(), 1, false)?
+    let warm: Vec<f64> = Vec.with_capacity(iters)
+    for _ in 0..iters { warm.push(time_decide(mut engine, req.clone())?.0) }
+    warm.sort()
+    report(
+        "  512x512 (prefix=$p_tok tok) | cold p50=${std.text.fmt_f64_fixed(percentile(cold, 50.0), 2)} ms | warm-cache p50=${std.text.fmt_f64_fixed(percentile(warm, 50.0), 2)} ms"
+    )?
+}

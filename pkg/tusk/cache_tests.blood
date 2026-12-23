@@ -1,0 +1,221 @@
+namespace tusk
+
+priv fn ct_key(id: u8) -> [u8; 32] { [id; 32] }
+
+/// Reserves `units`, commits them under `key(id)` and returns the state, unpinned.
+priv fn ct_fill(mut a: SpanAllocator, id: u8, units: u64) -> PrefixState fails { NoReservation, NotFound } {
+    let off = a.reserve(units) ?? fail NotFound {}
+    a.commit(ct_key(id), off, units, 0)?
+}
+
+/// `elephant-1`'s dimensions.
+priv fn ct_elephant() -> PrefixLayout {
+    PrefixLayout.from_dims(24, 8, 32, 8192, 4, 256)
+}
+
+test "best fit and contiguous window lru" {
+    let a = SpanAllocator.new(100, 100)
+    // Fill the slab with [0..25]=k1, [25..50]=k2, [50..75]=k3, [75..100]=k4.
+    for id in 1u8..=4 { assert ct_fill(mut a, id, 25)?.units == 25 }
+    // Touch k1 and k4 so [k2, k3] is the coldest contiguous 50-unit window.
+    assert a.get(ct_key(1)) is .Some(_)
+    assert a.get(ct_key(4)) is .Some(_)
+
+    let s = ct_fill(mut a, 5, 50)?
+    assert s.unit_off == 25
+    assert a.contains(ct_key(1))
+    assert !a.contains(ct_key(2))
+    assert !a.contains(ct_key(3))
+    assert a.contains(ct_key(4))
+    assert a.contains(ct_key(5))
+    assert a.stats(1).evictions == 2
+}
+
+test "pinned middle blocks until released" {
+    let a = SpanAllocator.new(100, 100)
+    for id in 1u8..=3 { let _ = ct_fill(mut a, id, 30)? }
+    // k2 sits at 30..60, so the largest unpinned segment is 40 units (60..100).
+    assert a.pin(30)
+    assert !a.can_reserve(ct_key(9), 60)
+    assert a.reserve(60) is .None
+
+    // Dropping the pin unblocks the entire slab.
+    assert a.unpin(30)
+    assert a.can_reserve(ct_key(9), 60)
+    let _ = ct_fill(mut a, 9, 60)?
+    assert a.contains(ct_key(9))
+}
+
+test "transient lease reclaims when caching disabled" {
+    let a = SpanAllocator.new(100, 0)
+    let s = ct_fill(mut a, 1, 80)?
+    assert a.pin(s.unit_off)
+    assert a.stats(1).entries == 0
+    assert !a.contains(ct_key(1))
+    // A live transient span is pinned; an unpinned one is reclaimed.
+    assert !a.can_reserve(ct_key(2), 50)
+    assert a.unpin(s.unit_off)
+    assert a.can_reserve(ct_key(2), 80)
+    assert a.reserve(80) == .Some(0)
+}
+
+test "pins nest and refuse unknown or unpinned spans" {
+    let a = SpanAllocator.new(10, 10)
+    let s = ct_fill(mut a, 1, 10)?
+    assert !a.unpin(s.unit_off)
+    assert !a.pin(3)
+    assert a.pin(s.unit_off) && a.pin(s.unit_off)
+    assert a.unpin(s.unit_off)
+    assert a.reserve(1) is .None
+    assert a.unpin(s.unit_off)
+    assert a.reserve(1) == .Some(0)
+    // A reservation is not a committed span, so it has nothing to pin.
+    assert !a.pin(0)
+}
+
+test "best fit takes the tightest gap" {
+    let a = SpanAllocator.new(100, 100)
+    // Reservations at 0..20, 20..30, 30..60, 60..65, 65..100.
+    for units in [20u64, 10, 30, 5, 35] { assert a.reserve(units) is .Some(_) }
+    a.cancel_reservation(0)
+    a.cancel_reservation(30)
+    a.cancel_reservation(65)
+    // Gaps: 0..20, 30..60, 65..100.
+    assert a.reserve(25) == .Some(30)
+    assert a.reserve(15) == .Some(0)
+    assert a.reserve(35) == .Some(65)
+    assert a.reserve(6) is .None
+    assert a.stats(1).evictions == 0
+}
+
+test "eviction window prefers fewer evicted units on a recency tie" {
+    let a = SpanAllocator.new(60, 60)
+    // [0..30]=k1 (oldest), [30..40]=k2, [40..60]=k3.
+    let _ = ct_fill(mut a, 1, 30)?
+    let _ = ct_fill(mut a, 2, 10)?
+    let _ = ct_fill(mut a, 3, 20)?
+    // Both [k1, k2, k3] and [k2, k3] end at k3, the most recent; the second evicts fewer units.
+    let pinned = a.get(ct_key(1))
+    assert pinned is .Some(_)
+    assert a.reserve(30) == .Some(30)
+    assert a.stats(1).evictions == 2
+    assert a.contains(ct_key(1))
+}
+
+test "reservations are exact, cancellable and never evicted" {
+    let a = SpanAllocator.new(100, 100)
+    assert a.reserve(0) is .None
+    assert a.reserve(101) is .None
+    assert a.reserve(100) == .Some(0)
+    assert a.is_reserved(0, 100)
+    assert !a.is_reserved(0, 99)
+    assert !a.is_reserved(1, 100)
+    assert a.reserve(1) is .None
+    a.reset()
+    assert a.is_reserved(0, 100)
+    a.cancel_reservation(0)
+    assert !a.is_reserved(0, 100)
+    assert (try a.commit(ct_key(1), 0, 1, 0)) is .Err(_)
+}
+
+test "retention cap evicts the oldest unpinned entry" {
+    let a = SpanAllocator.new(100, 50)
+    for id in 1u8..=2 { let _ = ct_fill(mut a, id, 25)? }
+    assert a.pin(0)
+    // k1 is oldest but pinned, so k2 goes.
+    let _ = ct_fill(mut a, 3, 25)?
+    assert a.contains(ct_key(1)) && !a.contains(ct_key(2)) && a.contains(ct_key(3))
+    let st = a.stats(10)
+    assert st == CacheStats { evictions: 1, entries: 2, used_bytes: 500, max_bytes: 500, pool_bytes: 1000 }
+    // Larger than the cap: leased, never cached.
+    assert a.unpin(0)
+    let big = ct_fill(mut a, 4, 60)?
+    assert big.units == 60
+    assert !a.contains(ct_key(4))
+}
+
+test "a commit survives a cache whose other entries are all pinned" {
+    let a = SpanAllocator.new(100, 50)
+    let one = ct_fill(mut a, 1, 50)?
+    assert a.pin(one.unit_off)
+    let two = ct_fill(mut a, 2, 50)?
+    assert a.contains(ct_key(1)) && a.contains(ct_key(2))
+    assert a.pin(two.unit_off)
+}
+
+test "recommitting a key keeps the pinned stale copy leased" {
+    let a = SpanAllocator.new(20, 20)
+    let old = ct_fill(mut a, 1, 10)?
+    assert a.pin(old.unit_off)
+    let new = ct_fill(mut a, 1, 10)?
+    assert new.unit_off == 10 && new.id != old.id
+    assert a.stats(1).entries == 1
+    let found = a.get(ct_key(1)) ?? old
+    assert found == new
+    // Only the new copy's units can be taken while the old one is still being read.
+    assert !a.can_reserve(ct_key(2), 11)
+    assert a.unpin(old.unit_off)
+    assert a.reserve(10) == .Some(0)
+    assert a.contains(ct_key(1))
+}
+
+test "hits, misses and reset" {
+    let a = SpanAllocator.new(20, 20)
+    let s = ct_fill(mut a, 1, 5)?
+    let _ = ct_fill(mut a, 2, 5)?
+    assert a.get(ct_key(1)) == .Some(s)
+    assert a.get(ct_key(7)) is .None
+    let st = a.stats(1)
+    assert st.hits == 1 && st.misses == 1 && st.entries == 2
+    assert a.pin(s.unit_off)
+    a.reset()
+    assert a.contains(ct_key(1)) && !a.contains(ct_key(2))
+    let after = a.stats(1)
+    assert after.hits == 0 && after.misses == 0 && after.evictions == 0 && after.entries == 1
+}
+
+test "elephant-1 layout has no padding waste" {
+    let l = ct_elephant()
+    assert l.unit_bytes == 32768
+    assert l.rec_stride_bytes == 2 * 1024 * 1024
+    assert l.conv_stride_bytes == 48 * 1024
+    assert l.gdn_bytes == 1572 * 32768
+    for p in [1u64, 7, 512, 4096] {
+        assert l.units_for(p) == 1572 + p
+        assert l.bytes_for(p) == (1572 + p) * 32768
+    }
+}
+
+test "layout offsets tile the span" {
+    let l = ct_elephant()
+    let base = 3 * l.unit_bytes
+    assert l.rec_byte_off(3, 0) == base
+    assert l.rec_byte_off(3, 24) == l.conv_byte_off(3, 0)
+    let (k0, v0) = l.kv_byte_offs(3, 100, 0)
+    assert k0 == base + l.gdn_bytes
+    assert l.conv_byte_off(3, 24) == k0
+    assert v0 == k0 + l.kv_slice_stride_bytes(100)
+    let (k1, _) = l.kv_byte_offs(3, 100, 1)
+    assert k1 == v0 + l.kv_slice_stride_bytes(100)
+    let (_, v7) = l.kv_byte_offs(3, 100, 7)
+    assert v7 + l.kv_slice_stride_bytes(100) == base + l.bytes_for(100)
+}
+
+test "layout aligns small slices" {
+    // 1 kv head of 8 dims: 16 bytes per token, padded to 256 per slice.
+    let l = PrefixLayout.from_dims(0, 1, 0, 0, 1, 8)
+    assert l.unit_bytes == SLAB_ALIGN
+    assert l.kv_slice_stride_bytes(1) == 256
+    assert l.kv_slice_stride_bytes(17) == 512
+    assert l.units_for(17) == 4
+}
+
+test "prefix key matches the length-prefixed blake3 encoding" {
+    let raw: Vec<u8> = b"\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x04\x03\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00"
+    for _ in 0u64..32 { raw.push(9) }
+    let ids: Vec<u32> = [1, 0x0102_0304]
+    let hashes: Vec<[u8; 32]> = [ct_key(9)]
+    assert compute_prefix_key(ids, hashes) == std.hash.blake3(raw)
+    let none: Vec<[u8; 32]> = []
+    assert compute_prefix_key(ids, none) != compute_prefix_key(ids, hashes)
+}

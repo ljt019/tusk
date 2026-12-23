@@ -1,0 +1,7 @@
+namespace tusk_kernels
+
+test "bf16 pairs unpack exactly" {
+    assert bf(0x3f80) == 1.0
+    assert lo_bf(0xc000_3f80) == 1.0
+    assert hi_bf(0xc000_3f80) == -2.0
+}

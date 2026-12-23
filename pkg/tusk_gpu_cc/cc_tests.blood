@@ -1,0 +1,461 @@
+namespace tusk_gpu_cc
+
+const CUDA_86: Target = Target.Cuda { fp8: false }
+const CUDA_89: Target = Target.Cuda { fp8: true }
+
+/// A shard in the shape Blood emits: a kernel, a helper with a loop, a constant table, a trap and
+/// the device operations.
+const SHARD: str = r#"
+source_filename = "blood"
+target triple = "x86_64-unknown-linux-gnu"
+!0 = !{!"branch_weights", i32 1, i32 10000}
+%S_pair = type { i32, i32 }
+@.site_1 = external hidden constant i8
+@table = available_externally hidden constant [2 x i32] [i32 7, i32 9], align 4
+@text = private constant [3 x i8] c"a@b", align 1
+define internal fastcc i8 @blood$tusk_kernels_tusk_kernels.fill_kernel$01(i64 noundef %arg_0, i64 noundef %arg_1, float noundef %arg_2) align 64 #0 {
+entry_alloca:
+  %slot_0 = alloca %S_pair, align 4
+  br label %bb_1
+bb_1:
+  %r_0 = call fastcc i32 @blood$tusk_kernels_tusk_kernels.look$02(i64 %arg_1), !range !0
+  call void (i64, i64, i32) @__tusk_gpu_st_u32(i64 %arg_0, i64 0, i32 %r_0)
+  ret i8 0
+}
+define internal fastcc noundef i32 @blood$tusk_kernels_tusk_kernels.look$02(i64 noundef %arg_0) inlinehint nofree memory(argmem: read) #0 {
+entry_alloca:
+  br label %outer
+outer:
+  br label %inner
+inner:
+  %u = call fastcc i8 @blood$tusk_kernels_tusk_kernels.unroll$03()
+  br i1 true, label %inner_latch, label %outer_latch
+inner_latch:
+  br label %inner, !prof !0
+outer_latch:
+  %in = icmp ult i64 %arg_0, 2
+  br i1 %in, label %ok, label %bad, !prof !0
+ok:
+  %p = getelementptr inbounds [2 x i32], ptr @table, i64 0, i64 %arg_0
+  %v = load i32, ptr %p, align 4, !noundef !0
+  br i1 true, label %outer, label %done
+bad:
+  call void @__blood_trap_bounds_check(ptr @.site_1) #1
+  unreachable
+done:
+  ret i32 %v
+}
+define internal fastcc i8 @blood$tusk_kernels_tusk_kernels.unroll$03() #0 {
+  call void () @__tusk_gpu_unroll()
+  ret i8 0
+}
+define internal fastcc i8 @blood$tusk_kernels_tusk_kernels.bad_kernel$04(i64 noundef %arg_0) #0 {
+  %m = call ptr @malloc(i64 8)
+  ret i8 0
+}
+define internal fastcc i8 @blood$tusk_kernels_tusk_kernels.copy_kernel$05(i64 noundef %arg_0) #0 {
+  call void () @__tusk_gpu_cp_async_commit_group()
+  ret i8 0
+}
+declare void @__tusk_gpu_st_u32(i64, i64, i32) nounwind
+declare void @__tusk_gpu_unroll() nounwind
+declare void @__tusk_gpu_cp_async_commit_group() nounwind
+declare noalias ptr @malloc(i64) nounwind
+"#
+
+priv fn shard() -> IrModule fails { CcError } {
+    let m = IrModule.empty()
+    m.add_shard(SHARD)?
+    m
+}
+
+priv fn sig(name: str, params: Vec<Param>) -> KernelSig {
+    KernelSig { path: "tusk_kernels.$name", entry: name.clone(), params: params.clone() }
+}
+
+priv fn fill_params() -> Vec<Param> {
+    [Param { name: "p_out", kind: .Ptr }, Param { name: "at", kind: .I64 }, Param { name: "x", kind: .F32 }]
+}
+
+/// The message `r` failed with, or `""`.
+priv fn failure<T>(move r: Result<T, CcError>) -> str {
+    match move r {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+}
+
+/// The lines of an inlined kernel body.
+priv fn body(text: str) -> Vec<str> {
+    text.trim().lines()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------------------------
+
+test "a shard's functions, constants and declarations are read" {
+    let m = shard()?
+    assert m.types == ["%S_pair = type { i32, i32 }"]
+    assert m.constants.lookup("table") == .Some("[2 x i32] [i32 7, i32 9], align 4")
+    assert m.constants.lookup("text") == .Some("[3 x i8] c\"a@b\", align 1")
+    assert m.constants.lookup(".site_1") == .None
+    assert m.declares.lookup("malloc") == .Some("declare ptr @malloc(i64)")
+    assert m.fns.len() == 5
+    assert m.fns[1].ret == "i32" && m.fns[1].params == ["i64 noundef %arg_0"]
+    assert m.fns[2].body == ["  call void () @__tusk_gpu_unroll()", "  ret i8 0"]
+    // The same shard again adds nothing.
+    m.add_shard(SHARD)?
+    assert m.fns.len() == 5 && m.types.len() == 1
+}
+
+test "headers keep types apart from attributes" {
+    let h = parse_header("define internal fastcc noundef range(i32 0, 5) i32 @f(ptr sret({ i32, float }) align 4 %a, <4 x i32> %b) #0 {")?
+    assert h.symbol == "f" && h.ret == "i32"
+    assert h.params == ["ptr sret({ i32, float }) align 4 %a", "<4 x i32> %b"]
+    assert parse_header("define hidden fastcc { i64, i1 } @\"odd name\"() {")?.ret == "{ i64, i1 }"
+    assert leading_type("ptr addrspace(1) noundef %p") == "ptr addrspace(1)"
+    assert last_word("i64 noundef %x") == "%x"
+}
+
+test "host marks are stripped from lines" {
+    assert strip_host_marks("  %r = call fastcc i32 @f(i32 1) #12, !range !4") == "  %r = call i32 @f(i32 1)"
+    assert strip_host_marks("  store i32 1, ptr %p, align 4, !tbaa !1") == "  store i32 1, ptr %p, align 4"
+    assert strip_host_marks("  %a = add i32 %b, 12") == "  %a = add i32 %b, 12"
+}
+
+test "kernels are found by name and restricted by prefix" {
+    assert blood_path("blood$$tusk_kernels_tusk_kernels.bf$$52e7", "tusk_kernels") == .Some("tusk_kernels.bf")
+    assert blood_path("blood$$std.Vec.new_1$$2", "tusk_kernels") == .None
+    assert is_kernel_name("add_kernel") && is_kernel_name("gemm_w8a8_c0") && is_kernel_name("rocm_gemm_w8a8_c0")
+    assert !is_kernel_name("kernel_helper") && !is_kernel_name("gemm_bf16")
+    assert entry_name("cuda_tc_kernel", CUDA_86) == .Some("tc_kernel")
+    assert entry_name("cuda_tc_kernel", .Rocm) == .None
+    assert entry_name("rocm_tc_kernel", .Rocm) == .Some("tc_kernel")
+    assert entry_name("rocm_tc_kernel", CUDA_89) == .None
+    assert entry_name("cuda_gemm_w8a8_f8_c0", CUDA_89) == .Some("gemm_w8a8_f8_c0")
+    assert entry_name("cuda_gemm_w8a8_f8_c0", CUDA_86) == .None
+}
+
+const SIGS: str = r#"{"sigs":[
+ {"name":"tusk_kernels.add_kernel","kind":"fn","sig":"pub fn add_kernel(p_x: u64, n: i64, m: i32, k: u32, eps: f32) needs { GpuDev }"},
+ {"name":"tusk_kernels.bf","kind":"fn","sig":"pub fn bf(x: u16) -> f32"},
+ {"name":"tusk_kernels.cuda_x_kernel","kind":"fn","sig":"pub fn cuda_x_kernel() needs { GpuDev }"},
+ {"name":"tusk_kernels.rocm_x_kernel","kind":"fn","sig":"pub fn rocm_x_kernel() needs { GpuDev }"}]}"#
+
+test "signatures tell pointers from integers" {
+    let sigs = parse_signatures(SIGS)?
+    assert sigs.len() == 3
+    let kinds: Vec<ParamKind> = [p.kind for p in sigs[0].params]
+    assert kinds == [.Ptr, .I64, .I32, .U32, .F32]
+    assert sigs[0].params[0].name == "p_x"
+    let cuda = kernels_for(sigs, CUDA_86)?
+    assert cuda.len() == 2 && cuda[1].path == "tusk_kernels.cuda_x_kernel" && cuda[1].entry == "x_kernel"
+    assert failure(try parse_signatures(SIGS.replace("m: i32", "m: u16"))).contains("m: u16 must be u64")
+    let clash = sigs.clone()
+    clash.push(sig("x_kernel", []))
+    assert failure(try kernels_for(clash, CUDA_86)).contains("both entry point x_kernel")
+}
+
+// ---------------------------------------------------------------------------------------------
+// The device module
+// ---------------------------------------------------------------------------------------------
+
+test "the device module holds what the kernel reaches, without host attributes" {
+    let text = device_module(shard()?, "tusk_kernels", [sig("fill_kernel", fill_params())], CUDA_86)?
+    assert text.contains("target triple = \"nvptx64-nvidia-cuda\"")
+    assert text.contains("@table = internal unnamed_addr addrspace(4) constant [2 x i32] [i32 7, i32 9], align 4")
+    assert text.contains("ptr addrspacecast (ptr addrspace(4) @table to ptr), i64 0")
+    assert text.contains("declare void @__tusk_gpu_st_u32(i64, i64, i32) convergent nounwind")
+    assert text.contains("  call void @__tusk_trap()\n  unreachable")
+    assert text.contains("define ptx_kernel void @fill_kernel(ptr addrspace(1) %p0, i64 %p1, float %p2) convergent nounwind {")
+    assert text.contains("  %a0 = ptrtoint ptr addrspace(1) %p0 to i64")
+    assert text.contains("(i64 %a0, i64 %p1, float %p2)")
+    for host in ["fastcc", "x86", "!prof", "!noundef", "@.site", "__blood", "malloc", "#0", "inlinehint"] {
+        assert !text.contains(host)
+    }
+}
+
+test "unroll marks the back edge of the innermost loop" {
+    let m = shard()?
+    let ids = LoopIds { next: 1 }
+    let marked = mark_unrolled_loops(m.fns[1].body, "tusk_kernels", mut ids)
+    assert ids.next == 2
+    assert marked.contains("  br label %inner, !llvm.loop !1")
+    let count: u64 = 0
+    for line in marked {
+        if line.contains("llvm.loop") { count += 1 }
+        assert !line.contains("unroll$$")
+    }
+    assert count == 1
+    assert marked.len() == m.fns[1].body.len() - 1
+}
+
+test "unroll outside a loop is dropped" {
+    let ids = LoopIds { next: 1 }
+    let out = mark_unrolled_loops(["  call void () @__tusk_gpu_unroll()", "  ret i8 0"], "tusk_kernels", mut ids)
+    assert out == ["  ret i8 0"] && ids.next == 1
+}
+
+test "ROCm puts stack slots in private memory" {
+    let text = device_module(shard()?, "tusk_kernels", [sig("fill_kernel", fill_params())], .Rocm)?
+    assert text.contains("define amdgpu_kernel void @fill_kernel(")
+    assert text.contains("  %slot_0.p5 = alloca %S_pair, align 4, addrspace(5)\n  %slot_0 = addrspacecast ptr addrspace(5) %slot_0.p5 to ptr")
+}
+
+test "host code and missing instructions name the kernel that needs them" {
+    let host = failure(try device_module(shard()?, "tusk_kernels", [sig("bad_kernel", [Param { name: "p", kind: .Ptr }])], CUDA_86))
+    assert host.contains("malloc, called by tusk_kernels.bad_kernel")
+    let copy: Vec<KernelSig> = [sig("copy_kernel", [Param { name: "p", kind: .Ptr }])]
+    assert failure(try device_module(shard()?, "tusk_kernels", copy, .Rocm)).contains("has no cp_async_commit_group")
+    assert failure(try device_module(shard()?, "tusk_kernels", copy, CUDA_86)) == ""
+    assert failure(try device_module(shard()?, "tusk_kernels", [sig("lost_kernel", [])], CUDA_86)).contains("is it called from tusk_kernels.main?")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Directives and address spaces
+// ---------------------------------------------------------------------------------------------
+
+test "launch bounds and shared arrays leave the body" {
+    let k = lower_kernel_body("k", body(r#"
+  call void @__tusk_gpu_launch_bounds(i32 256, i32 2)
+  %s = call i64 @__tusk_gpu_smem_alloc(i32 0, i32 100)
+  %t = tail call i64 @__tusk_gpu_smem_alloc(i32 3, i32 64) #4
+  %d = call i64 @__tusk_gpu_smem_dynamic()
+  %again = call i64 @__tusk_gpu_smem_alloc(i32 0, i32 100)
+  ret void
+"#))?
+    assert k.max_threads == .Some(256) && k.min_blocks == .Some(2)
+    assert k.smem.len() == 2 && k.smem.lookup(0) == .Some(100) && k.smem.lookup(3) == .Some(64)
+    assert k.uses_dynamic_smem
+    assert k.body == [
+        "  %s = ptrtoint ptr addrspace(3) @__tusk_smem_k_0 to i64",
+        "  %t = ptrtoint ptr addrspace(3) @__tusk_smem_k_3 to i64",
+        "  %d = ptrtoint ptr addrspace(3) @__tusk_smem_dynamic to i64",
+        "  %again = ptrtoint ptr addrspace(3) @__tusk_smem_k_0 to i64",
+        "  ret void",
+    ]
+}
+
+test "lowering writes each target's bounds, arrays and definitions" {
+    let inlined = r#"
+declare void @__tusk_gpu_launch_bounds(i32, i32) #0
+define ptx_kernel void @k(ptr addrspace(1) %p0) #1 {
+  call void @__tusk_gpu_launch_bounds(i32 256, i32 2)
+  %s = call i64 @__tusk_gpu_smem_alloc(i32 0, i32 100)
+  call void @__tusk_gpu_sync()
+  ret void
+}
+"#
+    let cuda = lower_kernels(inlined, CUDA_86)?
+    assert cuda.contains("@__tusk_smem_k_0 = internal addrspace(3) global [112 x i8] undef, align 16")
+    assert cuda.contains("#1 \"nvvm.maxntid\"=\"256\" \"nvvm.minctasm\"=\"2\" {")
+    assert cuda.contains("define internal void @__tusk_gpu_sync()")
+    assert cuda.contains("declare void @llvm.nvvm.barrier.cta.sync.aligned.all(i32)")
+    assert !cuda.contains("launch_bounds") && !cuda.contains("smem_alloc")
+    let rocm = lower_kernels(inlined, .Rocm)?
+    assert rocm.contains("\"amdgpu-flat-work-group-size\"=\"1,256\" {")
+    assert rocm.contains("s_barrier")
+}
+
+test "accesses follow their address through arithmetic, loops and stack slots" {
+    let k = lower_kernel_body("k", body(r#"
+  %g = ptrtoint ptr addrspace(1) %p0 to i64
+  %s = call i64 @__tusk_gpu_smem_alloc(i32 0, i32 64)
+  %slot = alloca i64, align 8
+  %so = add i64 %s, %n
+  store i64 %so, ptr %slot, align 8
+  br label %loop
+loop:
+  %a = phi i64 [ %g, %0 ], [ %b, %loop ]
+  %b = add i64 %a, 64
+  %v = call float @__tusk_gpu_ld_f32(i64 %a, i64 %n)
+  %back = load i64, ptr %slot, align 8
+  call void @__tusk_gpu_st_f32(i64 %back, i64 0, float %v)
+  %q = call i64 @__tusk_gpu_ld_u64(i64 %a, i64 0)
+  %w = call i32 @__tusk_gpu_ld_u32(i64 %q, i64 0)
+  %e = add i64 %q, %s
+  %x = call i32 @__tusk_gpu_ld_u32(i64 %e, i64 0)
+  br label %loop
+"#))?
+    let text = std.text.join(k.body, "\n")
+    assert text.contains("%v = call float @__tusk_gpu_ld_f32.global(i64 %a,")
+    assert text.contains("@__tusk_gpu_st_f32.shared(i64 %back,")
+    assert text.contains("%w = call i32 @__tusk_gpu_ld_u32.global(i64 %q,")
+    // An offset loaded from memory does not make a shared address global.
+    assert text.contains("%x = call i32 @__tusk_gpu_ld_u32.shared(i64 %e,")
+}
+
+test "directives the compiler cannot honor are errors" {
+    assert failure(try lower_kernel_body("k", ["  call void @__tusk_gpu_launch_bounds(i32 %n, i32 1)"])).contains("k: launch_bounds max_threads must be a compile-time constant, not %n")
+    assert failure(try lower_kernel_body("k", ["  %a = call i64 @__tusk_gpu_smem_alloc(i32 0, i32 8)", "  %b = call i64 @__tusk_gpu_smem_alloc(i32 0, i32 16)"])).contains("two sizes, 8 and 16")
+    assert failure(try lower_kernel_body("k", ["  call void @__tusk_gpu_launch_bounds(i32 32, i32 1)", "  call void @__tusk_gpu_launch_bounds(i32 64, i32 1)"])).contains("twice with different bounds")
+    let mixed = body(r#"
+  %g = ptrtoint ptr addrspace(1) %p0 to i64
+  %s = call i64 @__tusk_gpu_smem_alloc(i32 0, i32 64)
+  %m = select i1 %c, i64 %g, i64 %s
+  %v = call float @__tusk_gpu_ld_f32(i64 %m, i64 0)
+"#)
+    assert failure(try lower_kernel_body("k", mixed)).contains("can be global or shared memory")
+    let wrong: Vec<str> = ["  %g = ptrtoint ptr addrspace(1) %p0 to i64", "  %r = call i32 @__tusk_gpu_smem_to_u32(i64 %g)"]
+    assert failure(try lower_kernel_body("k", wrong)).contains("smem_to_u32 needs a shared address")
+    assert failure(try lower_kernel_body("k", ["  call void @\"blood$$tusk_kernels_tusk_kernels.f$$1\"()"])).contains("cannot recurse")
+}
+
+test "every operation is defined on the targets that have it" {
+    let both = ["tid", "sync", "trap", "ld_u8.global", "st4_f32.shared", "expf", "f2i_rn", "shuffle_xor_f32", "fmaxf"]
+    for op in both {
+        assert nvptx_op(op, false) is .Some(_)
+        assert amdgpu_op(op) is .Some(_)
+    }
+    assert nvptx_op("wmma_f32_bf16", true) is .None && amdgpu_op("mma_m16n8k16_f32_bf16") is .None
+    // E4M3 traps before sm_89.
+    assert (nvptx_op("to_e4m3x2", true) ?? "").contains("cvt.rn.satfinite.e4m3x2.f32 $$0, $$2, $$1;")
+    assert (nvptx_op("to_e4m3x2", false) ?? "").contains("@__tusk_trap()")
+    assert (nvptx_op("mma_m16n8k32_f32_e4m3", true) ?? "").contains("m16n8k32.row.col.f32.e4m3.e4m3.f32")
+    let wait = nvptx_op("cp_async_wait_group", false) ?? ""
+    for n in [0u64, 1, 2, 4, 6] {
+        assert wait.contains("cp.async.wait_group $n;")
+    }
+    // A shared address is 32 bits wide on ROCm.
+    assert (mem_op("ld_u32.shared", true) ?? "").contains("inttoptr i32 %base32 to ptr addrspace(3)")
+    assert (mem_op("ld_u32.shared", false) ?? "").contains("inttoptr i64 %base to ptr addrspace(3)")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compiled code and host files
+// ---------------------------------------------------------------------------------------------
+
+test "PTX entries tell a pointer from an i64" {
+    let entries = parse_ptx_entries(r#"
+.visible .entry a_kernel(
+	.param .u64 .ptr .global .align 1 a_kernel_param_0,
+	.param .u64 a_kernel_param_1,
+	.param .u32 a_kernel_param_2,
+	.param .f32 a_kernel_param_3
+)
+.maxntid 32
+{ ret; }
+.visible .entry empty_kernel()
+{ ret; }
+"#)?
+    assert entries.len() == 2 && entries[0].name == "a_kernel" && entries[1].params.is_empty()
+    assert entries[0].params == [.Ptr, .I64, .I32, .F32]
+    let params: Vec<Param> = [Param { name: "p", kind: .Ptr }, Param { name: "n", kind: .I64 }, Param { name: "m", kind: .U32 }, Param { name: "x", kind: .F32 }]
+    check_entries([sig("a_kernel", params), sig("empty_kernel", [])], entries, "sm_86")?
+    params[1].kind = .Ptr
+    assert failure(try check_entries([sig("a_kernel", params), sig("empty_kernel", [])], entries, "sm_86")).contains("do not match")
+}
+
+test "AMDGPU entries are read from LLVM IR" {
+    let entries = parse_amdgpu_entries("define amdgpu_kernel void @k(ptr addrspace(1) readonly captures(none) %p0, i64 %p1, i32 %p2, float %p3) #0 {\ndefine internal void @f() {")?
+    assert entries.len() == 1 && entries[0].name == "k" && entries[0].params == [.Ptr, .I64, .I32, .F32]
+}
+
+test "ptxas -v is read per kernel" {
+    let stats = parse_ptxas_stats("ptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'a' for 'sm_86'\nptxas info    : Function properties for a\n    16 bytes stack frame, 8 bytes spill stores, 12 bytes spill loads\nptxas info    : Used 30 registers, used 1 barriers, 128 bytes smem\nptxas info    : Compiling entry function 'b' for 'sm_120'\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 9 registers")
+    assert stats == [
+        KernelStats { arch: "sm_86", name: "a", registers: 30, stack_bytes: 16, spill_stores: 8, spill_loads: 12 },
+        KernelStats { arch: "sm_120", name: "b", registers: 9, stack_bytes: 0, spill_stores: 0, spill_loads: 0 },
+    ]
+    assert stats[0].spills() && !stats[1].spills()
+}
+
+test "launchers take typed arguments under their Blood names" {
+    let k = sig("add_kernel", [Param { name: "p_x", kind: .Ptr }, Param { name: "block", kind: .I64 }, Param { name: "eps", kind: .F32 }])
+    let text = host_launchers([HostKernel { sig: k, fp8_only: false }, HostKernel { sig: sig("gemm_w8a8_f8_c0", []), fp8_only: true }], "tusk.kernels")
+    assert text.contains("namespace tusk.kernels\n")
+    assert text.contains("    p_x: tusk_gpu.DevPtr,\n    block_arg: i64,\n    eps: f32,\n")
+    assert text.contains("tusk_gpu.arg_ptr(p_x),") && text.contains("tusk_gpu.arg_i64(block_arg),") && text.contains("tusk_gpu.arg_f32(eps),")
+    assert text.contains("k_add_kernel: m.kernel(\"add_kernel\")?,")
+    assert text.contains("priv k_gemm_w8a8_f8_c0: Vec<tusk_gpu.Kernel>")
+    assert text.contains("gemm_w8a8_f8_c0 needs a GPU with FP8")
+}
+
+test "FP8-only kernels are marked whatever was built" {
+    let host = cuda_host_kernels([sig("cuda_gemm_w8a8_f8_c0", []), sig("add_kernel", []), sig("rocm_tc_kernel", [])])?
+    assert host.len() == 2
+    assert host[0].sig.entry == "gemm_w8a8_f8_c0" && host[0].fp8_only
+    assert host[1].sig.entry == "add_kernel" && !host[1].fp8_only
+}
+
+test "architectures are sorted, unique and checked" {
+    assert parse_archs("120;86, sm_89 86")? == [86, 89, 120]
+    assert failure(try parse_archs("86;x")).contains("x is not a CUDA architecture")
+    assert failure(try parse_archs("75")).contains("sm_75 is not supported")
+}
+
+// ---------------------------------------------------------------------------------------------
+// End to end, on pkg/tusk_kernels
+// ---------------------------------------------------------------------------------------------
+
+/// `pkg/tusk_kernels`, from the workspace root or from this package.
+priv fn kernels_dir() -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("pkg/tusk_kernels/package.blood") ?? false { "pkg/tusk_kernels" } else { "../tusk_kernels" }
+}
+
+/// The base64 literal in `fatbin_data.blood`, decoded.
+priv fn embedded_image(dir: str) -> Vec<u8> needs { std.sys.Fs } fails { CcError, std.Malformed } {
+    for line in read_text("$dir/fatbin_data.blood")?.lines() {
+        if line.starts_with("const FATBIN_BASE64") {
+            return std.enc.base64_decode_vec(std.bytes.of_str(line.split("\"")[1]), .Standard)?
+        }
+    }
+    []
+}
+
+test "tusk_kernels compiles to a fatbin for sm_86, sm_89 and sm_120 without spills" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("tusk_gpu_cc_cuda")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let out: str = t.path()
+        let a = compile(Tools.find(), Options { kernels_dir: kernels_dir(), out_dir: out.clone(), rocm: false, cuda_archs: [86, 89, 120], rocm_arch: "" })?
+        // Every kernel on every architecture, except the FP8-only ones on sm_86.
+        let fp8: u64 = 0
+        for k in a.kernels {
+            if k.fp8_only { fp8 += 1 }
+        }
+        assert fp8 > 0 && a.kernels.len() > fp8
+        assert a.stats.len() == 3 * a.kernels.len() - fp8
+        for s in a.stats {
+            assert s.spill_stores == 0
+            assert s.spill_loads == 0
+            assert s.registers > 0
+        }
+        for arch in ["86", "89", "120"] {
+            assert std.sys.Fs.read("$out/tusk_kernels_sm$arch.cubin")?.len() > 0
+        }
+        let sm86 = read_text("$out/tusk_kernels_sm86.ptx")?
+        let sm89 = read_text("$out/tusk_kernels_sm89.ptx")?
+        assert sm86.contains(".target sm_86") && !sm86.contains("e4m3")
+        assert sm89.contains(".version 8.4") && sm89.contains("cvt.rn.satfinite.e4m3x2.f32") && sm89.contains("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32")
+        for ptx in [sm86, sm89] {
+            // Every loop marked with `unroll()` is gone, so no array needs the stack.
+            assert !ptx.contains("__local_depot") && !ptx.contains(".func") && !ptx.contains("__blood")
+            assert ptx.contains(".maxntid 256")
+        }
+        emit_host_files(a, "$out/host", "tusk.kernels")?
+        assert embedded_image("$out/host")? == std.sys.Fs.read(a.image)?
+        assert read_text("$out/host/kernels_gen.blood")?.contains("pub fn Kernels.add_inplace_bf16_kernel(")
+    }
+}
+
+test "tusk_kernels compiles to a gfx1151 code object without spills" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("tusk_gpu_cc_rocm")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let out: str = t.path()
+        let a = compile(Tools.find(), Options { kernels_dir: kernels_dir(), out_dir: out.clone(), rocm: true, cuda_archs: [], rocm_arch: "gfx1151" })?
+        assert a.image.ends_with("tusk_kernels.hsaco")
+        assert a.stats.len() == a.kernels.len()
+        for s in a.stats {
+            assert s.arch == "gfx1151" && s.registers > 0
+            assert !s.spills()
+            assert s.stack_bytes == 0
+        }
+        let image = std.sys.Fs.read(a.image)?
+        assert image.len() > 4 && image[0] == 0x7f && image[1] == 'E'
+        let names: Vec<str> = [k.sig.entry.clone() for k in a.kernels]
+        assert names.contains("wmma_smoke_kernel") && !names.contains("mma_bf16_smoke_kernel")
+    }
+}

@@ -1,0 +1,438 @@
+/// The continuous batcher: one worker owns the engine and answers requests that arrive from many
+/// threads. Requests that wait together share GPU passes, and equal prefixes are computed once.
+namespace tusk
+
+/// Requests that may wait for the GPU worker. Further callers block until it takes some.
+pub const QUEUE_CAPACITY: u64 = 256
+
+/// A request on its way to the GPU worker.
+priv linear struct QueuedDecision {
+    req: SystemOneRequest
+    debias: u64
+    debug: bool
+    /// Has room for the one answer, so answering never blocks. Releasing it unanswered fails the
+    /// caller's wait.
+    reply: std.sync.Sink<Result<DecisionReply, BackendError>>
+}
+
+/// The queue to the GPU worker and the worker's latest state. Any thread may use it. End it with
+/// `close`, after the worker has returned.
+///
+/// `with_scheduler` runs the whole lifecycle. By hand: `new`, then `run_worker` on one thread while
+/// others call `decide`, then `shutdown` to make `run_worker` return, then `close`.
+pub struct BatchScheduler {
+    priv queue: std.sync.Channel<QueuedDecision>
+    priv info: EngineInfo
+    /// Taken by the worker after every batch, so `/health` and `/metrics` never wait for a running one.
+    priv stats: Mutex<MetricsWorkerInfo>
+    /// False once the worker has stopped taking requests.
+    priv alive: Atomic<bool>
+    priv max_batch_requests: u64
+}
+
+/// A scheduler for `engine`, whose worker answers at most `max_batch_requests` requests together
+/// (0 means 1). Requests queue up until `run_worker` runs.
+pub fn BatchScheduler.new(engine: ElephantEngine, max_batch_requests: u64) -> BatchScheduler needs { tusk_gpu.CudaSys } {
+    new_scheduler(engine.info.clone(), worker_snapshot(engine), max_batch_requests)
+}
+
+priv fn new_scheduler(move info: EngineInfo, move stats: MetricsWorkerInfo, max_batch_requests: u64) -> BatchScheduler {
+    BatchScheduler {
+        queue: std.sync.Channel.new(QUEUE_CAPACITY),
+        info,
+        stats: Mutex.new(stats),
+        alive: Atomic.new(true),
+        max_batch_requests: std.num.max<u64>(max_batch_requests, 1),
+    }
+}
+
+/// Frees the scheduler. Requests still queued because no worker ever ran are dropped.
+pub fn BatchScheduler.close(move s: BatchScheduler) {
+    let BatchScheduler { queue, info: _, stats, alive: _, max_batch_requests: _ } = move s
+    queue.close_drain { move item => drop_request(move item) }
+    let _ = Mutex.into_inner(move stats)
+}
+
+/// Refuses new requests and lets the worker return once it has answered the ones queued.
+pub fn BatchScheduler.shutdown(s: BatchScheduler) { s.queue.close() }
+
+pub fn BatchScheduler.info(s: BatchScheduler) -> EngineInfo { s.info.clone() }
+
+/// Requests queued for the GPU worker and not yet picked up.
+pub fn BatchScheduler.queue_depth(s: BatchScheduler) -> u64 { s.queue.len() }
+
+/// The worker's latest snapshot. Fails once the worker has stopped, when nothing would answer.
+pub fn BatchScheduler.worker_stats(s: BatchScheduler) -> MetricsWorkerInfo fails { BackendError } {
+    if !s.alive.load(.Acquire) { fail worker_gone() }
+    s.stats.with { mut stats => stats.clone() }
+}
+
+/// Queues `req` and waits for its answer.
+pub fn BatchScheduler.decide(
+    s: BatchScheduler, move req: SystemOneRequest, debias: u64, debug: bool,
+) -> DecisionReply fails { BackendError } {
+    let answer: std.sync.Channel<Result<DecisionReply, BackendError>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move answer)
+    match move s.queue.send(QueuedDecision { req, debias, debug, reply: answer.sink() }) {
+        .Ok(_) => {}
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            drop_request(move item)
+            fail worker_gone()
+        }
+    }
+    match move (try answer.recv()) {
+        .Ok(.Ok(reply)) => reply,
+        .Ok(.Err(e)) => fail e,
+        .Err(_) => fail BackendError { msg: "GPU worker dropped the request" },
+    }
+}
+
+/// Answers through a scheduler whose worker runs elsewhere. The compiler lets it borrow only a
+/// function's own parameter, so provide it in a function that takes the scheduler.
+pub layer SchedulerBackend(scheduler: BatchScheduler): DecisionBackend {
+    fn engine_info() -> EngineInfo { scheduler.info() }
+    fn queue_depth() -> u64 { scheduler.queue_depth() }
+    fn worker_stats() -> MetricsWorkerInfo fails { BackendError } { scheduler.worker_stats()? }
+    fn decide(req: SystemOneRequest, debias: u64, debug: bool) -> DecisionReply fails { BackendError } {
+        scheduler.decide(req.clone(), debias, debug)?
+    }
+}
+
+priv fn worker_gone() -> BackendError { BackendError { msg: "GPU worker shut down" } }
+
+priv fn drop_request(move item: QueuedDecision) {
+    let QueuedDecision { req: _, debias: _, debug: _, reply } = move item
+    reply.release()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The worker
+// ---------------------------------------------------------------------------------------------
+
+priv fn worker_snapshot(engine: ElephantEngine) -> MetricsWorkerInfo needs { tusk_gpu.CudaSys } {
+    let (gpu_free_bytes, gpu_total_bytes) = engine.gpu_mem_info_raw()
+    MetricsWorkerInfo { gpu_total_bytes, gpu_free_bytes, cache: engine.cache_stats() }
+}
+
+/// Answers requests with `engine` on this thread until `shutdown`, then answers those still queued
+/// and returns. Afterwards, or at once if this thread cannot use the engine's GPU, every `decide` and
+/// `worker_stats` call fails. Call it once.
+pub fn BatchScheduler.run_worker(s: BatchScheduler, mut engine: ElephantEngine)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } {
+    // The current CUDA context belongs to a thread, and another one may have loaded the engine.
+    if (try engine.rt.bind()) is .Err(e) {
+        std.sys.Stdio.eprintln("error: GPU worker could not select device ${engine.rt.info.device_id}: ${e.msg}")
+        retire(s)
+        return
+    }
+    std.sys.Stdio.eprintln(
+        "GPU continuous batcher started (max_batch_requests=${s.max_batch_requests}, max_batch_suffix_tokens=${engine.max_batch_suffix_tokens})"
+    )
+    run_queue(s) { move items =>
+        run_coalesced_batch(mut engine, move items)
+        worker_snapshot(engine)
+    }
+}
+
+/// Passes the queued requests to `run_batch`, as many at a time as are waiting, until the queue is
+/// closed and empty. `run_batch` returns the state to report from then on.
+priv fn run_queue(s: BatchScheduler, run_batch: (move Vec<QueuedDecision>) -> MetricsWorkerInfo) {
+    while (try s.queue.recv()) is .Ok(first) {
+        let items = Vec.new_linear<QueuedDecision>()
+        items.push_linear(move first)
+        while items.len_linear() < s.max_batch_requests {
+            match move s.queue.try_recv() {
+                .Ok(item) => items.push_linear(move item),
+                .Err(_) => break,
+            }
+        }
+        let now = run_batch(move items)
+        s.stats.with { mut stats => stats = now.clone() }
+    }
+    retire(s)
+}
+
+/// Marks the worker as gone and fails every request that it will not answer.
+priv fn retire(s: BatchScheduler) {
+    s.alive.store(false, .Release)
+    s.queue.close()
+    while s.queue.try_recv() is .Ok(item) { drop_request(move item) }
+}
+
+/// Runs `body` while a worker thread answers with `engine`, and returns what `body` does. Before it
+/// returns, the worker answers what is still queued and closes the engine. A `body` that can fail
+/// returns a `Result`.
+pub fn with_scheduler<R>(
+    move engine: ElephantEngine, max_batch_requests: u64, body: BatchScheduler -> R from { body },
+) -> R
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } {
+    let scheduler = BatchScheduler.new(engine, max_batch_requests)
+    // A forked task cannot be given an owner, but it can take one out of a shared cell.
+    let parked: Mutex<Option<ElephantEngine>> = Mutex.new(.Some(engine))
+    let out = scope {
+        let worker = fork { own_engine(scheduler, parked) }
+        let out = body(scheduler)
+        scheduler.shutdown()
+        std.tasks.Task.join_ok(move worker)
+        out
+    }
+    // Empty by now: the worker always takes the engine.
+    if Mutex.into_inner(move parked) is .Some(unclaimed) { unclaimed.close() }
+    scheduler.close()
+    out
+}
+
+priv fn own_engine(s: BatchScheduler, parked: Mutex<Option<ElephantEngine>>)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } {
+    if parked.with({ mut slot => slot.take() }) is .Some(engine) {
+        s.run_worker(mut engine)
+        engine.close()
+    }
+}
+
+/// `serve_http` with `engine` behind it. Closes the engine when the server stops.
+pub fn serve_with_scheduler(
+    move engine: ElephantEngine, max_batch_requests: u64, config: ServerConfig, metrics: Mutex<MetricsRecorder>,
+)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { ServeError } {
+    let served = with_scheduler(move engine, max_batch_requests) { scheduler =>
+        try serve_scheduler(scheduler, config, metrics)
+    }
+    if served is .Err(e) { fail e.clone() }
+}
+
+priv fn serve_scheduler(scheduler: BatchScheduler, config: ServerConfig, metrics: Mutex<MetricsRecorder>)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks,
+    } fails { ServeError } {
+    provide { SchedulerBackend(scheduler) } { serve_http(config, metrics)? }
+}
+
+// ---------------------------------------------------------------------------------------------
+// One batch
+// ---------------------------------------------------------------------------------------------
+
+/// A request whose prefix is resident and pinned.
+@derive(Copy)
+priv struct Resolved {
+    /// Index into the batch.
+    at: u64
+    prefix: PrefixState
+    cache_hit: bool
+}
+
+/// The requests that continue one prefix, in arrival order, as indices into the batch.
+priv struct PrefixSharers {
+    key: [u8; 32]
+    at: Vec<u64>
+}
+
+/// The requests that the worker picked up together.
+priv struct CoalescedBatch {
+    preps: Vec<PreparedRequest>
+    /// One per entry of `preps`.
+    replies: Vec<std.sync.Sink<Result<DecisionReply, BackendError>>>
+    /// One entry per distinct prefix, in arrival order.
+    sharers: Vec<PrefixSharers>
+    /// Requests ready for their suffix pass.
+    group: Vec<Resolved>
+    /// The pins that `group` relies on: one for each prefix the engine returned.
+    pins: Vec<PrefixState>
+}
+
+/// The requests behind the prefix `key`, which some request in the batch has.
+priv fn sharers_of(b: CoalescedBatch, key: [u8; 32]) -> [u64] {
+    b.sharers[b.sharers.find_index({ s => s.key == key }) ?? b.sharers.len()].at
+}
+
+/// The request that computes the prefix `key` for all that share it.
+priv fn leader_of(b: CoalescedBatch, key: [u8; 32]) -> u64 { sharers_of(b, key)[0] }
+
+priv fn answer(b: CoalescedBatch, at: u64, move outcome: Result<DecisionReply, BackendError>) {
+    // Fails only when the caller is gone.
+    let _ = b.replies[at].try_send(move outcome)
+}
+
+/// Adds every request behind `key` to the group, which takes over the caller's pin on `prefix`.
+priv fn join_group(mut b: CoalescedBatch, key: [u8; 32], prefix: PrefixState, was_cached: bool) {
+    b.pins.push(prefix)
+    let at = sharers_of(b, key).to_vec()
+    for i in 0..at.len() {
+        // Later sharers reuse the state computed for the first.
+        b.group.push(Resolved { at: at[i], prefix, cache_hit: was_cached || i > 0 })
+    }
+}
+
+/// Answers every request in `items`. Leaves no prefix pinned.
+priv fn run_coalesced_batch(mut engine: ElephantEngine, move items: Vec<QueuedDecision>)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } {
+    let b = CoalescedBatch { preps: [], replies: Vec.new_linear(), sharers: [], group: [], pins: [] }
+    for item in move items {
+        let QueuedDecision { req, debias, debug, reply } = move item
+        match move (try engine.prepare_request(move req, debias, debug)) {
+            .Ok(prep) => {
+                let at = b.preps.len()
+                match b.sharers.find_index({ s => s.key == prep.cache_key }) {
+                    .Some(i) => b.sharers[i].at.push(at),
+                    .None => b.sharers.push(PrefixSharers { key: prep.cache_key, at: [at] }),
+                }
+                b.preps.push(prep)
+                b.replies.push_linear(move reply)
+            }
+            .Err(e) => {
+                let _ = reply.try_send(.Err(BackendError { msg: e.msg }))
+                reply.release()
+            }
+        }
+    }
+
+    // Cached prefixes are answered first: their requests need not wait for a cold prefill, and their
+    // pins do not crowd it.
+    let cold: Vec<([u8; 32], u64)> = []
+    let keys: Vec<[u8; 32]> = [s.key for s in b.sharers]
+    for key in keys {
+        match engine.try_get_cached_prefix(key) {
+            .Some(prefix) => join_group(mut b, key, prefix, true),
+            .None => cold.push((key, b.preps[leader_of(b, key)].prefix_ids.len())),
+        }
+    }
+    run_group(mut engine, mut b)
+
+    let max_prefill_batch = if engine.fork_sequential() { 1 } else { engine.max_prefill_batch_size() }
+    for step in plan_cold_steps(cold, engine.prefill_batch_token_cap(), max_prefill_batch) {
+        match step {
+            .Solo { key, flush_before } => {
+                if flush_before { run_group(mut engine, mut b) }
+                prefill_solo_key(mut engine, mut b, key)
+            }
+            .Packed { keys } => prefill_packed_keys(mut engine, mut b, keys),
+        }
+    }
+    run_group(mut engine, mut b)
+
+    b.replies.drain_with { move reply => reply.release() }
+}
+
+/// Computes the prefix `key` and adds its requests to the group, running the group first if the slab
+/// has no room next to its prefixes. If the prefix fails, so do its requests.
+priv fn prefill_solo_key(mut engine: ElephantEngine, mut b: CoalescedBatch, key: [u8; 32])
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, tusk_gpu.CudaSys } {
+    let leader = leader_of(b, key)
+    if !engine.prefix_fits(key, b.preps[leader].prefix_ids.len()) { run_group(mut engine, mut b) }
+    let prefilled = try engine.prefill_cold_prefix(b.preps[leader])
+    if prefilled is .Err(_) && !b.group.is_empty() {
+        // The estimate was optimistic: free what the group holds and try once more.
+        run_group(mut engine, mut b)
+        prefilled = try engine.prefill_cold_prefix(b.preps[leader])
+    }
+    match prefilled {
+        .Ok(prefix) => join_group(mut b, key, prefix, false),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: prefix prefill failed: ${e.msg}")
+            for at in sharers_of(b, key) { answer(b, at, .Err(BackendError { msg: e.msg.clone() })) }
+        }
+    }
+}
+
+/// Computes the prefixes `keys` in one pass and adds their requests to the group. If they do not fit
+/// together, or the pass fails, computes them one at a time, so that a bad request fails alone.
+priv fn prefill_packed_keys(mut engine: ElephantEngine, mut b: CoalescedBatch, keys: [[u8; 32]])
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, tusk_gpu.CudaSys } {
+    let outcome = prefill_leaders(mut engine, mut b, keys)
+    if outcome is .Ok(.NeedSpace) && !b.group.is_empty() {
+        run_group(mut engine, mut b)
+        outcome = prefill_leaders(mut engine, mut b, keys)
+    }
+    match outcome {
+        .Ok(.Ready { prefixes }) => {
+            for i in 0..keys.len() { join_group(mut b, keys[i], prefixes[i], false) }
+        }
+        failed => {
+            if failed is .Err(e) {
+                std.sys.Stdio.eprintln("warning: ragged prefix batch failed (${e.msg}); retrying prefixes individually")
+            }
+            for key in keys { prefill_solo_key(mut engine, mut b, key) }
+        }
+    }
+}
+
+/// One `prefill_cold_prefixes` call for the first request behind each of `keys`.
+priv fn prefill_leaders(
+    mut engine: ElephantEngine, mut b: CoalescedBatch, keys: [[u8; 32]],
+) -> Result<PrefillBatchOutcome, EngineError> needs { std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } {
+    // The engine wants the requests side by side. They may hold decoded images, so they move there and
+    // back instead of being copied.
+    let slots: Vec<Option<PreparedRequest>> = Vec.with_capacity(b.preps.len())
+    for prep in move std.mem.take(mut b.preps) { slots.push(.Some(prep)) }
+    let at: Vec<u64> = [leader_of(b, key) for key in keys]
+    let leaders: Vec<PreparedRequest> = Vec.with_capacity(keys.len())
+    for i in at {
+        if std.mem.take(mut slots[i]) is .Some(prep) { leaders.push(prep) }
+    }
+    let outcome = try engine.prefill_cold_prefixes(leaders)
+    let next: u64 = 0
+    for prep in move leaders {
+        slots[at[next]] = .Some(prep)
+        next += 1
+    }
+    for slot in move slots {
+        if move slot is .Some(prep) { b.preps.push(prep) }
+    }
+    outcome
+}
+
+/// Scores the group's branches, gives back its pins, answers its requests and empties it.
+priv fn run_group(mut engine: ElephantEngine, mut b: CoalescedBatch)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, tusk_gpu.CudaSys } {
+    if b.group.is_empty() { return }
+    let t0 = std.sys.Clock.now()
+    let group = std.mem.take(mut b.group)
+    let pins = std.mem.take(mut b.pins)
+    let branches: Vec<SuffixBranch> = []
+    let any_debug = false
+    for r in group {
+        let prep: view PreparedRequest = b.preps[r.at]
+        any_debug = any_debug || prep.debug
+        branches.append_move(prep.branches(r.prefix))
+    }
+    let scored = try engine.run_branches(branches, any_debug)
+    let forward_s = engine_elapsed(t0)
+    // The logits are on the host, or the pass failed: nothing reads the prefixes any more.
+    for prefix in pins { engine.unpin_prefix(prefix) }
+
+    match move scored {
+        .Ok(out) => {
+            let from: u64 = 0
+            for r in group {
+                let prep: view PreparedRequest = b.preps[r.at]
+                let to = from + prep.suffixes.len()
+                let hidden: Option<[Vec<f32>]> = if out.hidden is .Some(rows) { .Some(rows[from..to]) } else { .None }
+                let outcome: Result<DecisionReply, BackendError> = match move (try engine.assemble_response(prep, out.logits[from..to], hidden, r.cache_hit, forward_s)) {
+                    .Ok(reply) => .Ok(reply),
+                    .Err(e) => .Err(BackendError { msg: e.msg }),
+                }
+                answer(b, r.at, move outcome)
+                from = to
+            }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: suffix batch failed: ${e.msg}")
+            for r in group { answer(b, r.at, .Err(BackendError { msg: e.msg.clone() })) }
+        }
+    }
+}

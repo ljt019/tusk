@@ -1,0 +1,287 @@
+/// Prometheus metrics for `GET /metrics`, mirroring qev's endpoint (same families, labels, path
+/// normalisation and histogram buckets) under a `tusk_` prefix, plus tusk-only queue, prefix-cache
+/// and worker-liveness series.
+namespace tusk
+
+priv const METRICS_N_BUCKETS: u64 = 13
+
+/// Request-duration histogram buckets in seconds (qev's).
+pub const METRICS_BUCKETS: [f64; 13] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+]
+
+/// Paths reported as themselves; anything else is `*`, so scanners cannot grow label cardinality.
+priv const KNOWN_PATHS: [str; 5] = ["/", "/health", "/metrics", "/v1/models", "/v1/systemone"]
+
+/// Standard HTTP methods reported as themselves; anything else is `OTHER`, so client-controlled
+/// extension methods cannot grow label cardinality.
+priv const KNOWN_METHODS: [str; 7] = ["GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE", "PATCH"]
+
+pub fn normalize_path(path: str) -> str {
+    for p in KNOWN_PATHS {
+        if p == path { return p.clone() }
+    }
+    "*"
+}
+
+pub fn normalize_method(method: str) -> str {
+    for m in KNOWN_METHODS {
+        if m == method { return m.clone() }
+    }
+    "OTHER"
+}
+
+/// One path's request durations. `counts[i]` is cumulative: requests at or under
+/// `METRICS_BUCKETS[i]` seconds.
+@derive(Eq, Show)
+pub struct DurationHistogram {
+    pub path: str
+    pub counts: [u64; 13]
+    pub count: u64
+    pub sum: f64
+}
+
+@derive(Eq, Show)
+priv struct RequestCount {
+    path: str
+    method: str
+    status: u16
+    count: u64
+}
+
+/// Both lists stay sorted, so scrapes list series in a stable order.
+priv struct RequestLog {
+    requests: Vec<RequestCount>
+    durations: Vec<DurationHistogram>
+}
+
+priv fn request_count_cmp(r: RequestCount, path: str, method: str, status: u16) -> Ordering {
+    let by_path = r.path.cmp(path)
+    if !(by_path is .Equal) { return by_path }
+    let by_method = r.method.cmp(method)
+    if !(by_method is .Equal) { return by_method }
+    r.status.cmp(status)
+}
+
+priv fn request_log_observe(mut log: RequestLog, path: str, method: str, status: u16, seconds: f64) {
+    let at = log.requests.view_of().partition_point { r => request_count_cmp(r, path, method, status) is .Less }
+    if at == log.requests.len() || !(request_count_cmp(log.requests[at], path, method, status) is .Equal) {
+        let row = RequestCount { path: path.clone(), method: method.clone(), status, count: 0 }
+        log.requests.insert(at, move row) ?? ()
+    }
+    log.requests[at].count += 1
+
+    let h = log.durations.view_of().partition_point { d => d.path.cmp(path) is .Less }
+    if h == log.durations.len() || log.durations[h].path != path {
+        let row = DurationHistogram { path: path.clone(), counts: [0; 13], count: 0, sum: 0.0 }
+        log.durations.insert(h, move row) ?? ()
+    }
+    for i in 0..METRICS_N_BUCKETS {
+        if seconds <= METRICS_BUCKETS[i] { log.durations[h].counts[i] += 1 }
+    }
+    log.durations[h].count += 1
+    log.durations[h].sum += seconds
+}
+
+/// Thread-safe request counters. Share it by reference across workers, or in a `Shared`, and end
+/// it with `close`.
+pub linear struct MetricsRecorder {
+    priv start_time: f64
+    priv in_flight: Atomic<i64>
+    priv log: Mutex<RequestLog>
+}
+
+/// A recorder whose `tusk_start_time_seconds` is the current wall-clock time.
+pub fn MetricsRecorder.new() -> MetricsRecorder needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    MetricsRecorder {
+        start_time: now.ns.to_f64() / 1_000_000_000.0,
+        in_flight: Atomic.new(0i64),
+        log: Mutex.new(RequestLog { requests: [], durations: [] }),
+    }
+}
+
+pub fn MetricsRecorder.close(move m: MetricsRecorder) {
+    let MetricsRecorder { start_time: _, in_flight: _, log } = move m
+    let _ = Mutex.into_inner(move log)
+}
+
+/// Counts a request for `path` as being handled. `/metrics` scrapes are left out. Pair it with
+/// `request_finished` in a `defer`, so a failed or abandoned request is not counted forever.
+pub fn MetricsRecorder.request_started(m: MetricsRecorder, path: str) {
+    if path != "/metrics" { let _ = m.in_flight.fetch_add(1, std.sync.Ordering.Relaxed) }
+}
+
+/// Undoes `request_started` for the same `path`.
+pub fn MetricsRecorder.request_finished(m: MetricsRecorder, path: str) {
+    if path != "/metrics" { let _ = m.in_flight.fetch_sub(1, std.sync.Ordering.Relaxed) }
+}
+
+pub fn MetricsRecorder.in_flight(m: MetricsRecorder) -> i64 {
+    m.in_flight.load(std.sync.Ordering.Relaxed)
+}
+
+/// Records one answered request, `seconds` from its start to the start of its response. `path` and
+/// `method` may be raw: both are normalised here.
+pub fn MetricsRecorder.observe(m: MetricsRecorder, path: str, method: str, status: u16, seconds: f64) {
+    let p = normalize_path(path)
+    let v = normalize_method(method)
+    m.log.with { mut log => request_log_observe(mut log, p, v, status, seconds) }
+}
+
+/// The durations recorded for the normalised `path`, if any.
+pub fn MetricsRecorder.durations(m: MetricsRecorder, path: str) -> Option<DurationHistogram> {
+    m.log.with { mut log =>
+        let found: Option<DurationHistogram> = .None
+        for d in log.durations {
+            if d.path == path { found = .Some(d.clone()) }
+        }
+        found
+    }
+}
+
+/// What the GPU worker answers when a scrape asks it.
+pub struct MetricsWorkerInfo {
+    pub gpu_total_bytes: u64
+    pub gpu_free_bytes: u64
+    pub cache: CacheStats
+}
+
+/// Engine state for one scrape, gathered by the caller.
+pub struct MetricsSnapshotInfo {
+    pub model_name: str
+    pub version: str
+    pub quant_mode: str
+    pub attention: str
+    pub fork_mode: str
+    pub gpu_arch: str
+    pub queue_depth: u64
+    pub resident_vram_bytes: u64
+    pub vram_budget_bytes: u64
+    pub prefix_pool_bytes: u64
+    /// `.None` when the GPU worker did not answer; reported as `tusk_worker_up 0`.
+    pub worker: Option<MetricsWorkerInfo> = .None
+}
+
+/// `v` escaped for a Prometheus label value.
+pub fn escape_label(v: str) -> str {
+    v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+}
+
+/// Resident set size (bytes) and total CPU time (seconds) of a process.
+@derive(Copy, Eq, Show)
+pub struct ProcessStats {
+    pub rss_bytes: Option<u64> = .None
+    pub cpu_seconds: Option<f64> = .None
+}
+
+/// `VmRSS` from the text of `/proc/self/status`, in bytes.
+priv fn parse_status_rss(status: str) -> Option<u64> {
+    let at = status.find("VmRSS:") ?? return .None
+    let value = status[at + 6..status.find_from("\n", at) ?? status.len()].trim()
+    let kb = std.num.parse_u64(value.split(" ")[0]) ?? return .None
+    .Some(kb * 1024)
+}
+
+/// CPU seconds from the text of `/proc/self/stat`. Fields after the parenthesised command name:
+/// state is field 3, utime 14, stime 15, in clock ticks, which /proc always reports at
+/// `USER_HZ` = 100.
+priv fn parse_stat_cpu(stat: str) -> Option<f64> {
+    let close = stat.rfind(")") ?? return .None
+    let rest: view str = stat[close + 1..]
+    let fields = rest.trim().split(" ")
+    let utime = std.num.parse_u64(fields.get(11) ?? return .None) ?? return .None
+    let stime = std.num.parse_u64(fields.get(12) ?? return .None) ?? return .None
+    .Some((utime + stime).to_f64() / 100.0)
+}
+
+/// This process's stats from `/proc` (Linux); a field is `.None` when it cannot be read.
+pub fn process_stats() -> ProcessStats needs { std.sys.Fs } {
+    ProcessStats {
+        rss_bytes: parse_status_rss(std.sys.Fs.read_text("/proc/self/status") ?? ""),
+        cpu_seconds: parse_stat_cpu(std.sys.Fs.read_text("/proc/self/stat") ?? ""),
+    }
+}
+
+priv fn metrics_family(mut out: str, name: str, kind: str, help: str) {
+    out.push("# HELP $name $help\n# TYPE $name $kind\n")
+}
+
+/// A single-sample family whose value is a whole number.
+priv fn metrics_single(mut out: str, name: str, kind: str, help: str, value: u64) {
+    metrics_family(mut out, name, kind, help)
+    out.push("$name $value\n")
+}
+
+priv fn metrics_single_f64(mut out: str, name: str, kind: str, help: str, value: f64) {
+    metrics_family(mut out, name, kind, help)
+    out.push("$name ")
+    out.push_f64_shortest_compact(value)
+    out.push("\n")
+}
+
+priv fn render_requests(mut out: str, log: RequestLog) {
+    metrics_family(mut out, "tusk_requests_total", "counter", "HTTP requests by path, method and status.")
+    for r in log.requests {
+        out.push("tusk_requests_total{path=\"${r.path}\",method=\"${r.method}\",status=\"${r.status}\"} ${r.count}\n")
+    }
+    let name = "tusk_request_duration_seconds"
+    metrics_family(mut out, name, "histogram", "Time from request start to response start, by path.")
+    for d in log.durations {
+        for i in 0..METRICS_N_BUCKETS {
+            out.push("${name}_bucket{path=\"${d.path}\",le=\"")
+            out.push_f64_shortest_compact(METRICS_BUCKETS[i])
+            out.push("\"} ${d.counts[i]}\n")
+        }
+        out.push("${name}_bucket{path=\"${d.path}\",le=\"+Inf\"} ${d.count}\n")
+        out.push("${name}_sum{path=\"${d.path}\"} ")
+        out.push_f64_shortest_compact(d.sum)
+        out.push("\n${name}_count{path=\"${d.path}\"} ${d.count}\n")
+    }
+}
+
+priv fn render_worker(mut out: str, w: MetricsWorkerInfo) {
+    let used = w.gpu_total_bytes - std.num.min<u64>(w.gpu_free_bytes, w.gpu_total_bytes)
+    metrics_single(mut out, "tusk_gpu_memory_used_bytes", "gauge", "Device memory in use (all processes).", used)
+    metrics_single(mut out, "tusk_gpu_memory_total_bytes", "gauge", "Device memory capacity.", w.gpu_total_bytes)
+    let c = w.cache
+    metrics_single(mut out, "tusk_prefix_cache_hits_total", "counter", "Prefix cache hits.", c.hits)
+    metrics_single(mut out, "tusk_prefix_cache_misses_total", "counter", "Prefix cache misses.", c.misses)
+    metrics_single(mut out, "tusk_prefix_cache_evictions_total", "counter", "Prefix cache evictions.", c.evictions)
+    metrics_single(mut out, "tusk_prefix_cache_entries", "gauge", "Cached prefixes.", c.entries)
+    metrics_single(mut out, "tusk_prefix_cache_bytes", "gauge", "GPU memory held by cached prefixes.", c.used_bytes)
+    metrics_single(mut out, "tusk_prefix_cache_max_bytes", "gauge", "Prefix cache budget.", c.max_bytes)
+}
+
+/// The `/metrics` body. Pass `process_stats()` as `process`.
+pub fn render_prometheus(m: MetricsRecorder, info: MetricsSnapshotInfo, process: ProcessStats) -> str {
+    let out = std.text.with_capacity(8192)
+    metrics_family(mut out, "tusk_info", "gauge", "Engine identity; always 1.")
+    let model = escape_label(info.model_name)
+    out.push("tusk_info{model=\"$model\",engine=\"tusk\",version=\"${info.version}\",quant=\"${info.quant_mode}\",attention=\"${info.attention}\",fork_mode=\"${info.fork_mode}\",gpu_arch=\"${info.gpu_arch}\"} 1\n")
+    metrics_single_f64(mut out, "tusk_start_time_seconds", "gauge", "Process start time (Unix seconds).", m.start_time)
+    metrics_family(mut out, "tusk_in_flight", "gauge", "HTTP requests being handled now, excluding /metrics scrapes.")
+    out.push("tusk_in_flight ${m.in_flight()}\n")
+    metrics_single(mut out, "tusk_queue_depth", "gauge", "Messages waiting for the GPU worker.", info.queue_depth)
+
+    out.push(m.log.with { mut log =>
+        let part: str = ""
+        render_requests(mut part, log)
+        part
+    })
+
+    if process.rss_bytes is .Some(rss) {
+        metrics_single(mut out, "tusk_process_resident_memory_bytes", "gauge", "Resident set size.", rss)
+    }
+    if process.cpu_seconds is .Some(cpu) {
+        metrics_single_f64(mut out, "tusk_process_cpu_seconds_total", "counter", "User plus system CPU time.", cpu)
+    }
+
+    metrics_single(mut out, "tusk_model_resident_bytes", "gauge", "GPU memory held by model weights.", info.resident_vram_bytes)
+    metrics_single(mut out, "tusk_vram_budget_bytes", "gauge", "Total pre-allocated GPU memory owned by this tusk instance.", info.vram_budget_bytes)
+    metrics_single(mut out, "tusk_prefix_pool_bytes", "gauge", "Pre-allocated GPU prefix slab capacity.", info.prefix_pool_bytes)
+    let up: u64 = if info.worker is .Some(_) { 1 } else { 0 }
+    metrics_single(mut out, "tusk_worker_up", "gauge", "1 while the GPU worker answers; 0 means inference is unavailable.", up)
+    if info.worker is .Some(w) { render_worker(mut out, w) }
+    out
+}

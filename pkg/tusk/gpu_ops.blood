@@ -1,0 +1,1535 @@
+/// Checked launchers for the compiled kernels. Each one checks its device buffers against the shape
+/// it was given, picks the kernel and grid for that shape, and queues it on `stream`.
+///
+/// Matrices are row-major. BF16 views count 2-byte elements, F32 and I32 views 4-byte ones, and
+/// quantized (FP8 or INT8) views bytes.
+namespace tusk
+
+// ---------------------------------------------------------------------------------------------
+// The loaded kernels
+// ---------------------------------------------------------------------------------------------
+
+/// `1 / theta^(2j / rotary_dim)` for `j < rotary_dim / 2` on the device, in F32.
+pub struct RopeFreqEntry {
+    pub rotary_dim: u64
+    pub theta_bits: u64
+    pub freqs: tusk_gpu.DeviceBuf
+}
+
+/// The kernel module, its entry points, and the RoPE frequency tables. `close` it before its runtime.
+pub struct KernelBundle {
+    pub module: tusk_gpu.Module
+    pub kernels: Kernels
+    pub rope_freqs: Vec<RopeFreqEntry>
+}
+
+/// Loads the kernel image named by `$TUSK_FATBIN_PATH`, or else the one built into the program.
+/// Call `precompute_rope_freqs` before launching a RoPE kernel.
+pub fn KernelBundle.load(
+    rt: tusk_gpu.GpuRuntime,
+) -> KernelBundle needs { std.sys.Env, std.sys.Fs, tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let image = if std.sys.Env.var("TUSK_FATBIN_PATH") is .Some(path) {
+        try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { kind, .. } => fail tusk_gpu.GpuError { msg: "TUSK_FATBIN_PATH: failed to read $path: $kind" }
+        }
+    } else {
+        fatbin_bytes()
+    }
+    let module = tusk_gpu.load_module(rt, image)?
+    errdefer module.close()
+    let kernels = Kernels.load(module)?
+    KernelBundle { module, kernels, rope_freqs: [] }
+}
+
+/// Unloads the module and frees the frequency tables, after waiting for queued work.
+pub fn KernelBundle.close(move b: KernelBundle, rt: tusk_gpu.GpuRuntime) needs { tusk_gpu.CudaSys } {
+    let KernelBundle { module, kernels: _, rope_freqs } = move b
+    for entry in move rope_freqs { tusk_gpu.free_buf(rt, move entry.freqs) }
+    module.close()
+}
+
+/// Device bytes of the RoPE frequency tables.
+pub fn KernelBundle.vram_bytes(b: KernelBundle) -> u64 {
+    let total: u64 = 0
+    for entry in b.rope_freqs { total += entry.freqs.bytes }
+    total
+}
+
+/// Uploads the RoPE frequencies for `rotary_dim` rotated dimensions unless `bundle` has them. Fails
+/// once `rt` is sealed.
+pub fn ensure_rope_freqs(
+    mut bundle: KernelBundle, rt: tusk_gpu.GpuRuntime, stream: tusk_gpu.Stream, rotary_dim: u64, theta: f64,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if find_rope_freqs(bundle, rotary_dim, theta) is .Some(_) { return }
+    let freqs = tusk_gpu.upload_f32(rt, stream, rope_inv_freqs(rotary_dim, theta))?
+    bundle.rope_freqs.push(RopeFreqEntry { rotary_dim, theta_bits: theta.to_bits(), freqs })
+}
+
+/// Uploads every RoPE table that `config`'s decoder and vision tower need. Call it before `rt.seal()`:
+/// the RoPE launchers never allocate, and fail for a table that is not here.
+pub fn precompute_rope_freqs(
+    mut bundle: KernelBundle, rt: tusk_gpu.GpuRuntime, stream: tusk_gpu.Stream, config: ModelConfig,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    ensure_rope_freqs(mut bundle, rt, stream, config.text.rotary_dim(), config.text.rope_parameters.rope_theta)?
+    if config.vision is .Some(v) {
+        // Each of the two axes rotates half of a head.
+        ensure_rope_freqs(mut bundle, rt, stream, v.head_dim() / 2, v.rope_parameters.rope_theta)?
+    }
+}
+
+priv fn rope_inv_freqs(rotary_dim: u64, theta: f64) -> Vec<f32> {
+    let denom = rotary_dim.to_f64()
+    [(1.0 / theta.pow(2.0 * j.to_f64() / denom)).to_f32() for j in 0..rotary_dim / 2]
+}
+
+priv fn find_rope_freqs(b: KernelBundle, rotary_dim: u64, theta: f64) -> Option<tusk_gpu.DevPtr> {
+    for entry in b.rope_freqs {
+        if entry.rotary_dim == rotary_dim && entry.theta_bits == theta.to_bits() {
+            return .Some(entry.freqs.dev_ptr())
+        }
+    }
+    .None
+}
+
+priv fn rope_freq_ptr(
+    b: KernelBundle, rotary_dim: u64, theta: f64,
+) -> tusk_gpu.DevPtr fails { tusk_gpu.GpuError } {
+    let .Some(ptr) = find_rope_freqs(b, rotary_dim, theta) else {
+        fail tusk_gpu.GpuError {
+            msg: "RoPE frequencies for rotary_dim $rotary_dim, theta $theta were not precomputed"
+        }
+    }
+    ptr
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared checks
+// ---------------------------------------------------------------------------------------------
+
+priv const BF16_BYTES: u64 = 2
+priv const F32_BYTES: u64 = 4
+priv const I32_BYTES: u64 = 4
+
+/// Threads per block of the kernels that work row by row.
+priv const ROW_THREADS: u32 = 256
+
+priv fn check_bf16(what: str, v: tusk_gpu.DeviceView, need: u64) fails { tusk_gpu.GpuError } {
+    tusk_gpu.check_len(what, v, BF16_BYTES, need)?
+}
+
+priv fn check_f32(what: str, v: tusk_gpu.DeviceView, need: u64) fails { tusk_gpu.GpuError } {
+    tusk_gpu.check_len(what, v, F32_BYTES, need)?
+}
+
+priv fn check_opt_bf16(what: str, v: Option<tusk_gpu.DeviceView>, need: u64) fails { tusk_gpu.GpuError } {
+    if v is .Some(buf) { check_bf16(what, buf, need)? }
+}
+
+/// As `tusk_gpu.check_len`, for a table that knows its own length.
+priv fn check_count(what: str, have: u64, need: u64) fails { tusk_gpu.GpuError } {
+    if have < need { fail tusk_gpu.GpuError { msg: "$what: device buffer has $have elements, needs $need" } }
+}
+
+/// Grid blocks that cover `count` items at `per_block` each.
+priv fn blocks_for(count: u64, per_block: u32) -> u32 {
+    let per = per_block.to_u64()
+    ((count + per - 1) / per).to_u32()
+}
+
+priv fn flag_i32(on: bool) -> i32 { if on { 1 } else { 0 } }
+
+/// Where a kernel also writes its rows quantized: `q` holds `[m_pad, width]` FP8 or INT8 bytes and
+/// `scales` `[m_pad]` F32. Rows from `m` to `m_pad` are zeroed.
+@derive(Copy)
+pub struct QuantOut {
+    pub mode: QuantMode
+    pub q: tusk_gpu.DeviceView
+    pub scales: tusk_gpu.DeviceView
+}
+
+/// `QuantOut` as kernel parameters.
+@derive(Copy)
+priv struct QuantArgs {
+    mode: i32
+    q: tusk_gpu.DevPtr
+    scales: tusk_gpu.DevPtr
+}
+
+priv fn quant_args(
+    what: str, quant: Option<QuantOut>, m_pad: u64, width: u64,
+) -> QuantArgs fails { tusk_gpu.GpuError } {
+    let .Some(out) = quant else {
+        return QuantArgs { mode: QuantMode.Bf16.kernel_code(), q: tusk_gpu.NULL, scales: tusk_gpu.NULL }
+    }
+    if out.mode is .Bf16 {
+        fail tusk_gpu.GpuError { msg: "$what: a quantized output needs an FP8 or INT8 mode" }
+    }
+    tusk_gpu.check_len(what, out.q, 1, m_pad * width)?
+    check_f32(what, out.scales, m_pad)?
+    QuantArgs { mode: out.mode.kernel_code(), q: out.q.dev_ptr(), scales: out.scales.dev_ptr() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Norms and elementwise BF16
+// ---------------------------------------------------------------------------------------------
+
+/// Zero-centered RMSNorm, `x * rsqrt(mean(x^2) + eps) * (1 + weight)`, of the `[m, h]` BF16 rows of
+/// `residual`, after adding `delta` to them in place when given. Writes BF16 to `out`, a quantized
+/// copy to `quant`, or both.
+pub fn rmsnorm_zc_fused(
+    kernels: Kernels,
+    residual: tusk_gpu.DeviceView,
+    delta: Option<tusk_gpu.DeviceView>,
+    weight: tusk_gpu.DeviceView,
+    out: Option<tusk_gpu.DeviceView>,
+    quant: Option<QuantOut>,
+    m: u64,
+    m_pad: u64,
+    h: u64,
+    eps: f32,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let rows = std.num.max(m_pad, m)
+    if rows == 0 || h == 0 { return }
+    check_bf16("rmsnorm residual", residual, m * h)?
+    check_opt_bf16("rmsnorm delta", delta, m * h)?
+    check_bf16("rmsnorm weight", weight, h)?
+    check_opt_bf16("rmsnorm out", out, m * h)?
+    if out.is_none() && quant.is_none() { fail tusk_gpu.GpuError { msg: "rmsnorm: no output" } }
+    let qa = quant_args("rmsnorm quantized output", quant, rows, h)?
+    kernels.rmsnorm_zc_fused_kernel(
+        tusk_gpu.d1(rows.to_u32()),
+        tusk_gpu.d1(ROW_THREADS),
+        0,
+        stream,
+        residual.dev_ptr(),
+        tusk_gpu.opt_ptr(delta),
+        weight.dev_ptr(),
+        tusk_gpu.opt_ptr(out),
+        qa.q,
+        qa.scales,
+        m.to_i32(),
+        rows.to_i32(),
+        h.to_i32(),
+        eps,
+        qa.mode,
+    )?
+}
+
+/// Widest row that `rmsnorm_gated_quant` can quantize without a BF16 output to read back.
+priv const GATED_NORM_STAGED_COLS: u64 = 6144
+
+/// Gated RMSNorm, `weight * norm(x) * silu(z)` per value head, with an optional quantized copy.
+/// `x` and `z` are `[m, num_v_heads * head_v_dim]` BF16.
+pub fn rmsnorm_gated_quant(
+    kernels: Kernels,
+    x: tusk_gpu.DeviceView,
+    z: tusk_gpu.DeviceView,
+    weight: tusk_gpu.DeviceView,
+    out: Option<tusk_gpu.DeviceView>,
+    quant: Option<QuantOut>,
+    m: u64,
+    m_pad: u64,
+    num_v_heads: u64,
+    head_v_dim: u64,
+    eps: f32,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let rows = std.num.max(m_pad, m)
+    if rows == 0 { return }
+    let h = num_v_heads * head_v_dim
+    check_bf16("gated rmsnorm x", x, m * h)?
+    check_bf16("gated rmsnorm z", z, m * h)?
+    check_bf16("gated rmsnorm weight", weight, head_v_dim)?
+    check_opt_bf16("gated rmsnorm out", out, m * h)?
+    if out.is_none() && (quant.is_none() || h > GATED_NORM_STAGED_COLS) {
+        fail tusk_gpu.GpuError { msg: "gated rmsnorm: needs a bf16 output" }
+    }
+    let qa = quant_args("gated rmsnorm quantized output", quant, rows, h)?
+    kernels.rmsnorm_gated_quant_kernel(
+        tusk_gpu.d1(rows.to_u32()),
+        tusk_gpu.d1(ROW_THREADS),
+        0,
+        stream,
+        x.dev_ptr(),
+        z.dev_ptr(),
+        weight.dev_ptr(),
+        tusk_gpu.opt_ptr(out),
+        qa.q,
+        qa.scales,
+        m.to_i32(),
+        rows.to_i32(),
+        num_v_heads.to_i32(),
+        head_v_dim.to_i32(),
+        eps,
+        qa.mode,
+    )?
+}
+
+/// LayerNorm with weight and bias over the `[m, h]` BF16 rows of `x`.
+pub fn layernorm_bf16(
+    kernels: Kernels,
+    x: tusk_gpu.DeviceView,
+    weight: tusk_gpu.DeviceView,
+    bias: tusk_gpu.DeviceView,
+    out: tusk_gpu.DeviceView,
+    m: u64,
+    h: u64,
+    eps: f32,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if m == 0 || h == 0 { return }
+    check_bf16("layernorm x", x, m * h)?
+    check_bf16("layernorm weight", weight, h)?
+    check_bf16("layernorm bias", bias, h)?
+    check_bf16("layernorm out", out, m * h)?
+    kernels.layernorm_bf16_kernel(
+        tusk_gpu.d1(m.to_u32()),
+        tusk_gpu.d1(ROW_THREADS),
+        0,
+        stream,
+        x.dev_ptr(),
+        weight.dev_ptr(),
+        bias.dev_ptr(),
+        out.dev_ptr(),
+        m.to_i32(),
+        h.to_i32(),
+        eps,
+    )?
+}
+
+/// `dst[i] += src[i]` for the first `n` BF16 elements.
+pub fn add_inplace_bf16(
+    kernels: Kernels, dst: tusk_gpu.DeviceView, src: tusk_gpu.DeviceView, n: u64, stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if n == 0 { return }
+    check_bf16("add_inplace dst", dst, n)?
+    check_bf16("add_inplace src", src, n)?
+    kernels.add_inplace_bf16_kernel(
+        tusk_gpu.d1(blocks_for(n, ROW_THREADS)),
+        tusk_gpu.d1(ROW_THREADS),
+        0,
+        stream,
+        dst.dev_ptr(),
+        src.dev_ptr(),
+        n.to_i64(),
+    )?
+}
+
+/// Grid of a kernel that covers `n` columns of `m` rows `lanes` elements per thread at a time.
+priv fn column_grid(m: u64, n: u64, lanes: u64) -> tusk_gpu.Dim3 {
+    tusk_gpu.d2(m.to_u32(), blocks_for(n / lanes, ROW_THREADS))
+}
+
+/// `x[m, n] += bias[n]` in BF16.
+pub fn add_bias_bf16(
+    kernels: Kernels, x: tusk_gpu.DeviceView, bias: tusk_gpu.DeviceView, m: u64, n: u64, stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if m == 0 || n == 0 { return }
+    check_bf16("add_bias x", x, m * n)?
+    check_bf16("add_bias bias", bias, n)?
+    let (xp, bp, mi, ni) = (x.dev_ptr(), bias.dev_ptr(), m.to_i32(), n.to_i32())
+    let block = tusk_gpu.d1(ROW_THREADS)
+    if n % 8 == 0 {
+        kernels.add_bias_bf16_vec8_kernel(column_grid(m, n, 8), block, 0, stream, xp, bp, mi, ni)?
+    } else {
+        kernels.add_bias_bf16_scalar_kernel(column_grid(m, n, 1), block, 0, stream, xp, bp, mi, ni)?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Quantization
+// ---------------------------------------------------------------------------------------------
+
+/// Largest Hadamard block that rows are rotated in.
+priv const HADAMARD_MAX_BLOCK: u64 = 4096
+
+/// The Hadamard block for rows of `k`: the largest power of two that divides `k`, at most 4096, or 0
+/// when `k` is 0.
+pub fn hadamard_block_size(k: u64) -> u64 {
+    if k == 0 { return 0 }
+    std.num.min(1 << k.trailing_zeros(), HADAMARD_MAX_BLOCK)
+}
+
+/// FP8 (e4m3) quantization of the weight rows `w[n, k]`: bytes to `q`, one F32 scale per row to
+/// `scales`.
+pub fn quantize_rows_fp8(
+    kernels: Kernels,
+    w: tusk_gpu.DeviceView,
+    q: tusk_gpu.DeviceView,
+    scales: tusk_gpu.DeviceView,
+    n: u64,
+    k: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if n == 0 || k == 0 { return }
+    check_bf16("quantize_rows_fp8 w", w, n * k)?
+    tusk_gpu.check_len("quantize_rows_fp8 q", q, 1, n * k)?
+    check_f32("quantize_rows_fp8 scales", scales, n)?
+    kernels.quantize_rows_fp8_kernel(
+        tusk_gpu.d1(n.to_u32()),
+        tusk_gpu.d1(ROW_THREADS),
+        0,
+        stream,
+        w.dev_ptr(),
+        q.dev_ptr(),
+        scales.dev_ptr(),
+        n.to_i32(),
+        k.to_i32(),
+    )?
+}
+
+/// FP8 quantization of the activation rows `x[m, k]`. Rows from `m` to `m_pad` of `q` and `scales`
+/// are zeroed.
+pub fn quantize_tokens_fp8(
+    kernels: Kernels,
+    x: tusk_gpu.DeviceView,
+    q: tusk_gpu.DeviceView,
+    scales: tusk_gpu.DeviceView,
+    m: u64,
+    m_pad: u64,
+    k: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let rows = std.num.max(m_pad, m)
+    if rows == 0 || k == 0 { return }
+    check_bf16("quantize_tokens_fp8 x", x, m * k)?
+    tusk_gpu.check_len("quantize_tokens_fp8 q", q, 1, rows * k)?
+    check_f32("quantize_tokens_fp8 scales", scales, rows)?
+    kernels.quantize_tokens_fp8_kernel(
+        tusk_gpu.d1(rows.to_u32()),
+        tusk_gpu.d1(ROW_THREADS),
+        0,
+        stream,
+        x.dev_ptr(),
+        q.dev_ptr(),
+        scales.dev_ptr(),
+        m.to_i32(),
+        rows.to_i32(),
+        k.to_i32(),
+    )?
+}
+
+/// INT8 quantization of the BF16 rows `x[m, k]` after a block-diagonal Hadamard rotation along `k`.
+/// Weight and activation rows get the same rotation, which keeps `x . w`. Rows from `m` to `m_pad`
+/// are zeroed. The kernels for common widths and the generic one write the same bits.
+pub fn hadamard_quantize_rows_int8(
+    kernels: Kernels,
+    x: tusk_gpu.DeviceView,
+    q: tusk_gpu.DeviceView,
+    scales: tusk_gpu.DeviceView,
+    m: u64,
+    m_pad: u64,
+    k: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let rows = std.num.max(m_pad, m)
+    if rows == 0 || k == 0 { return }
+    check_hadamard(x, q, scales, m, rows, k)?
+    let (xp, qp, sp, mi, ri) = (x.dev_ptr(), q.dev_ptr(), scales.dev_ptr(), m.to_i32(), rows.to_i32())
+    let grid = tusk_gpu.d1(rows.to_u32())
+    let (wide, narrow) = (tusk_gpu.d1(256), tusk_gpu.d1(128))
+    match k {
+        2048 => kernels.hadamard2048x1_quantize_rows_int8_kernel(grid, wide, 0, stream, xp, qp, sp, mi, ri)?,
+        4096 => kernels.hadamard4096x1_quantize_rows_int8_kernel(grid, wide, 0, stream, xp, qp, sp, mi, ri)?,
+        5120 => kernels.hadamard1024x5_quantize_rows_int8_kernel(grid, narrow, 0, stream, xp, qp, sp, mi, ri)?,
+        6144 => kernels.hadamard2048x3_quantize_rows_int8_kernel(grid, wide, 0, stream, xp, qp, sp, mi, ri)?,
+        8192 => kernels.hadamard4096x2_quantize_rows_int8_kernel(grid, wide, 0, stream, xp, qp, sp, mi, ri)?,
+        12288 => kernels.hadamard4096x3_quantize_rows_int8_kernel(grid, wide, 0, stream, xp, qp, sp, mi, ri)?,
+        _ => {
+            let block = hadamard_block_size(k)
+            if block == 1024 {
+                let blocks = (k / 1024).to_i32()
+                kernels.hadamard1024_multi_quantize_rows_int8_kernel(grid, narrow, 0, stream, xp, qp, sp, mi, ri, blocks)?
+            } else {
+                hadamard_quantize_rows_int8_generic(kernels, x, q, scales, m, rows, k, block, stream)?
+            }
+        }
+    }
+}
+
+priv fn check_hadamard(
+    x: tusk_gpu.DeviceView, q: tusk_gpu.DeviceView, scales: tusk_gpu.DeviceView, m: u64, m_pad: u64, k: u64,
+) fails { tusk_gpu.GpuError } {
+    check_bf16("hadamard quantize x", x, m * k)?
+    tusk_gpu.check_len("hadamard quantize q", q, 1, m_pad * k)?
+    check_f32("hadamard quantize scales", scales, m_pad)?
+}
+
+/// `hadamard_quantize_rows_int8` through shared memory, for any width and power-of-two block.
+priv fn hadamard_quantize_rows_int8_generic(
+    kernels: Kernels,
+    x: tusk_gpu.DeviceView,
+    q: tusk_gpu.DeviceView,
+    scales: tusk_gpu.DeviceView,
+    m: u64,
+    m_pad: u64,
+    k: u64,
+    block: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if block == 0 || block & (block - 1) != 0 || block > HADAMARD_MAX_BLOCK || k % block != 0 {
+        fail tusk_gpu.GpuError { msg: "hadamard quantize: unsupported K $k (block $block)" }
+    }
+    check_hadamard(x, q, scales, m, m_pad, k)?
+    kernels.hadamard_quantize_rows_int8_kernel(
+        tusk_gpu.d1(m_pad.to_u32()),
+        tusk_gpu.d1(512),
+        (block * F32_BYTES).to_u32(),
+        stream,
+        x.dev_ptr(),
+        q.dev_ptr(),
+        scales.dev_ptr(),
+        m.to_i32(),
+        m_pad.to_i32(),
+        k.to_i32(),
+        block.to_i32(),
+    )?
+}
+
+/// `out[m, n] = bf16(acc[m, n] * sx[m] * sw[n])` for the I32 accumulator of an INT8 GEMM.
+pub fn dequant_i32_to_bf16(
+    kernels: Kernels,
+    acc: tusk_gpu.DeviceView,
+    sx: tusk_gpu.DeviceView,
+    sw: tusk_gpu.DeviceView,
+    out: tusk_gpu.DeviceView,
+    m: u64,
+    n: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    check_dequant(acc, sx, sw, out, m, n)?
+    if m == 0 || n == 0 { return }
+    let (ap, xp, wp, op) = (acc.dev_ptr(), sx.dev_ptr(), sw.dev_ptr(), out.dev_ptr())
+    let (block, mi, ni) = (tusk_gpu.d1(ROW_THREADS), m.to_i32(), n.to_i32())
+    if n % 4 == 0 {
+        kernels.dequant_i32_to_bf16_vec4_kernel(column_grid(m, n, 4), block, 0, stream, ap, xp, wp, op, mi, ni)?
+    } else {
+        kernels.dequant_i32_to_bf16_scalar_kernel(column_grid(m, n, 1), block, 0, stream, ap, xp, wp, op, mi, ni)?
+    }
+}
+
+/// As `dequant_i32_to_bf16`, for the F32 accumulator of an FP8 GEMM.
+pub fn dequant_f32_to_bf16(
+    kernels: Kernels,
+    acc: tusk_gpu.DeviceView,
+    sx: tusk_gpu.DeviceView,
+    sw: tusk_gpu.DeviceView,
+    out: tusk_gpu.DeviceView,
+    m: u64,
+    n: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    check_dequant(acc, sx, sw, out, m, n)?
+    if m == 0 || n == 0 { return }
+    let (ap, xp, wp, op) = (acc.dev_ptr(), sx.dev_ptr(), sw.dev_ptr(), out.dev_ptr())
+    let (block, mi, ni) = (tusk_gpu.d1(ROW_THREADS), m.to_i32(), n.to_i32())
+    if n % 4 == 0 {
+        kernels.dequant_f32_to_bf16_vec4_kernel(column_grid(m, n, 4), block, 0, stream, ap, xp, wp, op, mi, ni)?
+    } else {
+        kernels.dequant_f32_to_bf16_scalar_kernel(column_grid(m, n, 1), block, 0, stream, ap, xp, wp, op, mi, ni)?
+    }
+}
+
+priv fn check_dequant(
+    acc: tusk_gpu.DeviceView,
+    sx: tusk_gpu.DeviceView,
+    sw: tusk_gpu.DeviceView,
+    out: tusk_gpu.DeviceView,
+    m: u64,
+    n: u64,
+) fails { tusk_gpu.GpuError } {
+    // I32 and F32 accumulators have the same element size.
+    check_f32("dequant acc", acc, m * n)?
+    check_f32("dequant sx", sx, m)?
+    check_f32("dequant sw", sw, n)?
+    check_bf16("dequant out", out, m * n)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// QKV splitting and rotary embeddings
+// ---------------------------------------------------------------------------------------------
+
+/// Shape and rotation of `attn_qkv_prep` and `attn_qkv_prep_ragged`.
+@derive(Copy)
+pub struct QkvPrepShape {
+    /// Rows; the ragged launcher takes them from its `cu_seqlens` instead.
+    pub t: u64
+    pub num_q_heads: u64
+    pub num_kv_heads: u64
+    pub head_dim: u64
+    pub rotary_dim: u64
+    /// Where the interleaved M-RoPE sections change from time to height, and from height to width.
+    pub sec1: i32
+    pub sec2: i32
+    pub rope_theta: f64
+    pub eps: f32
+    /// Write K and V as `[kv_heads, t, head_dim]`, as the prefix cache holds them, instead of
+    /// `[t, kv_heads, head_dim]`. The ragged launcher always does.
+    pub kv_head_major: bool
+}
+
+priv fn check_qkv_geometry(what: str, s: QkvPrepShape) fails { tusk_gpu.GpuError } {
+    let (hd, rd) = (s.head_dim, s.rotary_dim)
+    if hd == 0 || hd > 256 || hd % 32 != 0 || rd == 0 || rd > 128 {
+        fail tusk_gpu.GpuError { msg: "$what: unsupported head_dim $hd / rotary_dim $rd" }
+    }
+}
+
+/// Splits the BF16 rows `[q_heads * (q, gate) | kv_heads * k | kv_heads * v]` of `qkv_raw`, applies
+/// zero-centered RMSNorm to Q and K, then interleaved 3D M-RoPE at the I32 positions `pos_t`,
+/// `pos_h` and `pos_w`. `q_out` and `gate_out` are `[t, q_heads, head_dim]`.
+pub fn attn_qkv_prep(
+    bundle: KernelBundle,
+    s: QkvPrepShape,
+    qkv_raw: tusk_gpu.DeviceView,
+    q_norm_w: tusk_gpu.DeviceView,
+    k_norm_w: tusk_gpu.DeviceView,
+    pos_t: tusk_gpu.DeviceView,
+    pos_h: tusk_gpu.DeviceView,
+    pos_w: tusk_gpu.DeviceView,
+    q_out: tusk_gpu.DeviceView,
+    gate_out: tusk_gpu.DeviceView,
+    k_out: tusk_gpu.DeviceView,
+    v_out: tusk_gpu.DeviceView,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if s.t == 0 { return }
+    check_qkv_geometry("attn_qkv_prep", s)?
+    let (t, qh, kvh, hd) = (s.t, s.num_q_heads, s.num_kv_heads, s.head_dim)
+    check_bf16("attn_qkv_prep qkv_raw", qkv_raw, t * (qh * 2 * hd + 2 * kvh * hd))?
+    check_bf16("attn_qkv_prep q_norm_w", q_norm_w, hd)?
+    check_bf16("attn_qkv_prep k_norm_w", k_norm_w, hd)?
+    for p in [pos_t, pos_h, pos_w] { tusk_gpu.check_len("attn_qkv_prep positions", p, I32_BYTES, t)? }
+    check_bf16("attn_qkv_prep q_out", q_out, t * qh * hd)?
+    check_bf16("attn_qkv_prep gate_out", gate_out, t * qh * hd)?
+    check_bf16("attn_qkv_prep k_out", k_out, t * kvh * hd)?
+    check_bf16("attn_qkv_prep v_out", v_out, t * kvh * hd)?
+    let freqs = rope_freq_ptr(bundle, s.rotary_dim, s.rope_theta)?
+    bundle.kernels.attn_qkv_prep_kernel(
+        tusk_gpu.d2(t.to_u32(), (qh + kvh).to_u32()),
+        tusk_gpu.d1(hd.to_u32()),
+        0,
+        stream,
+        qkv_raw.dev_ptr(),
+        q_norm_w.dev_ptr(),
+        k_norm_w.dev_ptr(),
+        freqs,
+        pos_t.dev_ptr(),
+        pos_h.dev_ptr(),
+        pos_w.dev_ptr(),
+        q_out.dev_ptr(),
+        gate_out.dev_ptr(),
+        k_out.dev_ptr(),
+        v_out.dev_ptr(),
+        t.to_i32(),
+        qh.to_i32(),
+        kvh.to_i32(),
+        hd.to_i32(),
+        s.rotary_dim.to_i32(),
+        s.sec1,
+        s.sec2,
+        s.eps,
+        flag_i32(s.kv_head_major),
+    )?
+}
+
+/// Fails unless `tok2br` maps exactly the tokens and branches of `cu_seqlens`.
+priv fn check_tok2br(
+    what: str, tok2br: tusk_gpu.TokToBranch, cu_seqlens: tusk_gpu.SeqLens,
+) fails { tusk_gpu.GpuError } {
+    if tok2br.len() != cu_seqlens.total_tokens() || tok2br.num_branches != cu_seqlens.num_seqs() {
+        fail tusk_gpu.GpuError { msg: "$what: token_to_branch does not match cu_seqlens" }
+    }
+}
+
+/// `attn_qkv_prep` for several prefixes packed back to back. Q and gate stay packed, and prefix `b`
+/// writes K and V as `[kv_heads, len_b, head_dim]` to the buffers at `k_ptrs[b]` and `v_ptrs[b]`.
+pub fn attn_qkv_prep_ragged(
+    bundle: KernelBundle,
+    s: QkvPrepShape,
+    qkv_raw: tusk_gpu.DeviceView,
+    q_norm_w: tusk_gpu.DeviceView,
+    k_norm_w: tusk_gpu.DeviceView,
+    pos_t: tusk_gpu.DeviceView,
+    pos_h: tusk_gpu.DeviceView,
+    pos_w: tusk_gpu.DeviceView,
+    cu_seqlens: tusk_gpu.SeqLens,
+    tok2br: tusk_gpu.TokToBranch,
+    q_out: tusk_gpu.DeviceView,
+    gate_out: tusk_gpu.DeviceView,
+    k_ptrs: tusk_gpu.PtrTable,
+    v_ptrs: tusk_gpu.PtrTable,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let t = cu_seqlens.total_tokens()
+    if t == 0 { return }
+    check_qkv_geometry("attn_qkv_prep_ragged", s)?
+    check_tok2br("attn_qkv_prep_ragged", tok2br, cu_seqlens)?
+    let (qh, kvh, hd) = (s.num_q_heads, s.num_kv_heads, s.head_dim)
+    check_bf16("attn_qkv_prep_ragged qkv_raw", qkv_raw, t * (qh * 2 * hd + 2 * kvh * hd))?
+    check_bf16("attn_qkv_prep_ragged q_norm_w", q_norm_w, hd)?
+    check_bf16("attn_qkv_prep_ragged k_norm_w", k_norm_w, hd)?
+    for p in [pos_t, pos_h, pos_w] { tusk_gpu.check_len("attn_qkv_prep_ragged positions", p, I32_BYTES, t)? }
+    check_bf16("attn_qkv_prep_ragged q_out", q_out, t * qh * hd)?
+    check_bf16("attn_qkv_prep_ragged gate_out", gate_out, t * qh * hd)?
+    check_count("attn_qkv_prep_ragged k_ptrs", k_ptrs.len(), cu_seqlens.num_seqs())?
+    check_count("attn_qkv_prep_ragged v_ptrs", v_ptrs.len(), cu_seqlens.num_seqs())?
+    check_count("attn_qkv_prep_ragged k stride", k_ptrs.min_elems, kvh * hd)?
+    check_count("attn_qkv_prep_ragged v stride", v_ptrs.min_elems, kvh * hd)?
+    let freqs = rope_freq_ptr(bundle, s.rotary_dim, s.rope_theta)?
+    bundle.kernels.attn_qkv_prep_ragged_kernel(
+        tusk_gpu.d2(t.to_u32(), (qh + kvh).to_u32()),
+        tusk_gpu.d1(hd.to_u32()),
+        0,
+        stream,
+        qkv_raw.dev_ptr(),
+        q_norm_w.dev_ptr(),
+        k_norm_w.dev_ptr(),
+        freqs,
+        pos_t.dev_ptr(),
+        pos_h.dev_ptr(),
+        pos_w.dev_ptr(),
+        cu_seqlens.dev_ptr(),
+        tok2br.dev_ptr(),
+        q_out.dev_ptr(),
+        gate_out.dev_ptr(),
+        k_ptrs.dev_ptr(),
+        v_ptrs.dev_ptr(),
+        t.to_i32(),
+        qh.to_i32(),
+        kvh.to_i32(),
+        hd.to_i32(),
+        s.rotary_dim.to_i32(),
+        s.sec1,
+        s.sec2,
+        s.eps,
+    )?
+}
+
+/// `hidden[p] += sum over 4 taps of weights[p, tap] * pos_embed[indices[p, tap]]`, the vision
+/// tower's bilinear position embedding. `hidden` is `[n, h]` BF16, `weights` `[n, 4]` F32.
+pub fn vision_pos_embed_add(
+    kernels: Kernels,
+    hidden: tusk_gpu.DeviceView,
+    pos_embed: tusk_gpu.DeviceView,
+    indices: tusk_gpu.RowIndices,
+    weights: tusk_gpu.DeviceView,
+    n: u64,
+    h: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if n == 0 || h == 0 { return }
+    check_bf16("vision_pos_embed_add hidden", hidden, n * h)?
+    check_bf16("vision_pos_embed_add pos_embed", pos_embed, indices.row_limit * h)?
+    check_count("vision_pos_embed_add indices", indices.len(), 4 * n)?
+    check_f32("vision_pos_embed_add weights", weights, 4 * n)?
+    kernels.vision_pos_embed_add_kernel(
+        tusk_gpu.d1(n.to_u32()),
+        tusk_gpu.d1(ROW_THREADS),
+        0,
+        stream,
+        hidden.dev_ptr(),
+        pos_embed.dev_ptr(),
+        indices.dev_ptr(),
+        weights.dev_ptr(),
+        n.to_i32(),
+        h.to_i32(),
+    )?
+}
+
+/// Splits the vision tower's BF16 `[n, 3, heads, head_dim]` QKV rows and applies 2D axial RoPE at the
+/// I32 `(row, col)` patch positions `pos_hw`. The outputs are `[n, heads, head_dim]`.
+pub fn vision_qkv_rope(
+    bundle: KernelBundle,
+    qkv: tusk_gpu.DeviceView,
+    pos_hw: tusk_gpu.DeviceView,
+    q_out: tusk_gpu.DeviceView,
+    k_out: tusk_gpu.DeviceView,
+    v_out: tusk_gpu.DeviceView,
+    n: u64,
+    num_heads: u64,
+    head_dim: u64,
+    rope_theta: f64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if n == 0 { return }
+    if head_dim == 0 || head_dim > 128 || head_dim % 4 != 0 {
+        fail tusk_gpu.GpuError { msg: "vision_qkv_rope: unsupported head_dim $head_dim" }
+    }
+    let dim = num_heads * head_dim
+    check_bf16("vision_qkv_rope qkv", qkv, n * 3 * dim)?
+    tusk_gpu.check_len("vision_qkv_rope pos_hw", pos_hw, I32_BYTES, 2 * n)?
+    for out in [q_out, k_out, v_out] { check_bf16("vision_qkv_rope output", out, n * dim)? }
+    let freqs = rope_freq_ptr(bundle, head_dim / 2, rope_theta)?
+    bundle.kernels.vision_qkv_rope_kernel(
+        tusk_gpu.d2(n.to_u32(), num_heads.to_u32()),
+        tusk_gpu.d1(((head_dim + 31) / 32 * 32).to_u32()),
+        0,
+        stream,
+        qkv.dev_ptr(),
+        pos_hw.dev_ptr(),
+        freqs,
+        q_out.dev_ptr(),
+        k_out.dev_ptr(),
+        v_out.dev_ptr(),
+        n.to_i32(),
+        num_heads.to_i32(),
+        head_dim.to_i32(),
+    )?
+}
+
+// ---------------------------------------------------------------------------------------------
+// MLP, embeddings and readout
+// ---------------------------------------------------------------------------------------------
+
+/// `silu(gate) * up` of the BF16 rows `[gate | up]` of `gate_up`, each half `inter` wide. Writes BF16
+/// to `out`, a quantized copy to `quant`, or both.
+pub fn swiglu_quant(
+    kernels: Kernels,
+    gate_up: tusk_gpu.DeviceView,
+    out: Option<tusk_gpu.DeviceView>,
+    quant: Option<QuantOut>,
+    m: u64,
+    m_pad: u64,
+    inter: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let rows = std.num.max(m_pad, m)
+    if rows == 0 || inter == 0 { return }
+    check_bf16("swiglu gate_up", gate_up, m * 2 * inter)?
+    check_opt_bf16("swiglu out", out, m * inter)?
+    if out.is_none() && quant.is_none() { fail tusk_gpu.GpuError { msg: "swiglu: no output" } }
+    let qa = quant_args("swiglu quantized output", quant, rows, inter)?
+    let threads: u32 = if inter % 8 == 0 && inter <= 20_480 { 512 } else { 256 }
+    kernels.swiglu_quant_kernel(
+        tusk_gpu.d1(rows.to_u32()),
+        tusk_gpu.d1(threads),
+        0,
+        stream,
+        gate_up.dev_ptr(),
+        tusk_gpu.opt_ptr(out),
+        qa.q,
+        qa.scales,
+        m.to_i32(),
+        rows.to_i32(),
+        inter.to_i32(),
+        qa.mode,
+    )?
+}
+
+/// Which GELU `gelu_bias` applies.
+@derive(Copy, Eq, Show)
+pub enum GeluKind {
+    Tanh
+    Exact
+}
+
+/// `x[m, n] = gelu(x[m, n] + bias[n])` in place, in BF16.
+pub fn gelu_bias(
+    kernels: Kernels,
+    kind: GeluKind,
+    x: tusk_gpu.DeviceView,
+    bias: tusk_gpu.DeviceView,
+    m: u64,
+    n: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if m == 0 || n == 0 { return }
+    check_bf16("gelu x", x, m * n)?
+    check_bf16("gelu bias", bias, n)?
+    let (xp, bp, mi, ni) = (x.dev_ptr(), bias.dev_ptr(), m.to_i32(), n.to_i32())
+    let block = tusk_gpu.d1(ROW_THREADS)
+    if n % 8 == 0 {
+        let grid = column_grid(m, n, 8)
+        match kind {
+            .Tanh => kernels.gelu_tanh_bias_vec8_kernel(grid, block, 0, stream, xp, bp, mi, ni)?,
+            .Exact => kernels.gelu_exact_bias_vec8_kernel(grid, block, 0, stream, xp, bp, mi, ni)?,
+        }
+    } else {
+        let grid = column_grid(m, n, 1)
+        match kind {
+            .Tanh => kernels.gelu_tanh_bias_scalar_kernel(grid, block, 0, stream, xp, bp, mi, ni)?,
+            .Exact => kernels.gelu_exact_bias_scalar_kernel(grid, block, 0, stream, xp, bp, mi, ni)?,
+        }
+    }
+}
+
+/// `out[i] = table[token_ids[i]]` for `t` U32 ids into the BF16 `[vocab_size, h]` table. An id
+/// outside the vocabulary gives a zero row.
+pub fn embed_gather_bf16(
+    kernels: Kernels,
+    table: tusk_gpu.DeviceView,
+    token_ids: tusk_gpu.DeviceView,
+    out: tusk_gpu.DeviceView,
+    t: u64,
+    h: u64,
+    vocab_size: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if t == 0 || h == 0 { return }
+    check_bf16("embed_gather table", table, vocab_size * h)?
+    tusk_gpu.check_len("embed_gather ids", token_ids, I32_BYTES, t)?
+    check_bf16("embed_gather out", out, t * h)?
+    kernels.embed_gather_bf16_kernel(
+        tusk_gpu.d1(t.to_u32()),
+        tusk_gpu.d1(ROW_THREADS),
+        0,
+        stream,
+        table.dev_ptr(),
+        token_ids.dev_ptr(),
+        out.dev_ptr(),
+        t.to_i32(),
+        h.to_i32(),
+        vocab_size.to_i32(),
+    )?
+}
+
+/// `prefix_embeds[vis_positions[i]] = vis_embeds[i]` for `n_vis` BF16 rows of `h`.
+pub fn scatter_vision_embeds(
+    kernels: Kernels,
+    prefix_embeds: tusk_gpu.DeviceView,
+    vis_embeds: tusk_gpu.DeviceView,
+    vis_positions: tusk_gpu.RowIndices,
+    n_vis: u64,
+    h: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if n_vis == 0 || h == 0 { return }
+    check_bf16("scatter_vision_embeds prefix_embeds", prefix_embeds, vis_positions.row_limit * h)?
+    check_bf16("scatter_vision_embeds vis_embeds", vis_embeds, n_vis * h)?
+    check_count("scatter_vision_embeds positions", vis_positions.len(), n_vis)?
+    kernels.scatter_vision_embeds_kernel(
+        tusk_gpu.d1(n_vis.to_u32()),
+        tusk_gpu.d1(ROW_THREADS),
+        0,
+        stream,
+        prefix_embeds.dev_ptr(),
+        vis_embeds.dev_ptr(),
+        vis_positions.dev_ptr(),
+        n_vis.to_i32(),
+        h.to_i32(),
+    )?
+}
+
+/// For each of `b` branches, the RMSNorm of row `end_indices[b]` of `residual`, plus `delta` when
+/// given, as F32 `[b, h]`.
+pub fn gather_final_norm_f32(
+    kernels: Kernels,
+    residual: tusk_gpu.DeviceView,
+    delta: Option<tusk_gpu.DeviceView>,
+    norm_w: tusk_gpu.DeviceView,
+    end_indices: tusk_gpu.RowIndices,
+    out: tusk_gpu.DeviceView,
+    b: u64,
+    h: u64,
+    eps: f32,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if b == 0 || h == 0 { return }
+    let need = end_indices.row_limit * h
+    check_bf16("gather_final_norm residual", residual, need)?
+    check_opt_bf16("gather_final_norm delta", delta, need)?
+    check_bf16("gather_final_norm norm_w", norm_w, h)?
+    check_count("gather_final_norm end_indices", end_indices.len(), b)?
+    check_f32("gather_final_norm out", out, b * h)?
+    kernels.gather_final_norm_f32_kernel(
+        tusk_gpu.d1(b.to_u32()),
+        tusk_gpu.d1(ROW_THREADS),
+        0,
+        stream,
+        residual.dev_ptr(),
+        tusk_gpu.opt_ptr(delta),
+        norm_w.dev_ptr(),
+        end_indices.dev_ptr(),
+        out.dev_ptr(),
+        b.to_i32(),
+        h.to_i32(),
+        eps,
+    )?
+}
+
+/// `logits[b, s] = h_f32[b] . slot_w[s]`, all F32.
+pub fn slot_readout_f32(
+    kernels: Kernels,
+    h_f32: tusk_gpu.DeviceView,
+    slot_w: tusk_gpu.DeviceView,
+    logits: tusk_gpu.DeviceView,
+    b: u64,
+    n_slots: u64,
+    h: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if b == 0 || n_slots == 0 || h == 0 { return }
+    check_f32("slot_readout h", h_f32, b * h)?
+    check_f32("slot_readout slot_w", slot_w, n_slots * h)?
+    check_f32("slot_readout logits", logits, b * n_slots)?
+    kernels.slot_readout_f32_kernel(
+        tusk_gpu.d2(n_slots.to_u32(), blocks_for(b, 4)),
+        tusk_gpu.d1(128),
+        0,
+        stream,
+        h_f32.dev_ptr(),
+        slot_w.dev_ptr(),
+        logits.dev_ptr(),
+        b.to_i32(),
+        n_slots.to_i32(),
+        h.to_i32(),
+    )?
+}
+
+/// Rounds the first `n` F32 values of `src` to BF16.
+pub fn f32_to_bf16(
+    kernels: Kernels, src: tusk_gpu.DeviceView, dst: tusk_gpu.DeviceView, n: u64, stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if n == 0 { return }
+    check_f32("f32_to_bf16 src", src, n)?
+    check_bf16("f32_to_bf16 dst", dst, n)?
+    kernels.f32_to_bf16_kernel(
+        tusk_gpu.d1(blocks_for(n, ROW_THREADS)),
+        tusk_gpu.d1(ROW_THREADS),
+        0,
+        stream,
+        src.dev_ptr(),
+        dst.dev_ptr(),
+        n.to_i64(),
+    )?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gated DeltaNet linear attention
+// ---------------------------------------------------------------------------------------------
+
+priv const GDN_K_DIM: u64 = 128
+priv const GDN_V_TILE: u64 = 32
+/// Inputs of history that the convolution needs per channel.
+priv const GDN_CONV_HISTORY: u64 = 3
+
+/// The decay and beta projections: `a[t, v] = x[t] . wa[v]` and `b[t, v] = x[t] . wb[v]`, in BF16 with
+/// rows of `h`.
+pub fn gdn_ab_proj(
+    kernels: Kernels,
+    x: tusk_gpu.DeviceView,
+    wa: tusk_gpu.DeviceView,
+    wb: tusk_gpu.DeviceView,
+    out_a: tusk_gpu.DeviceView,
+    out_b: tusk_gpu.DeviceView,
+    t: u64,
+    v: u64,
+    h: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if t == 0 || v == 0 || h == 0 { return }
+    check_bf16("gdn_ab_proj x", x, t * h)?
+    check_bf16("gdn_ab_proj wa", wa, v * h)?
+    check_bf16("gdn_ab_proj wb", wb, v * h)?
+    check_bf16("gdn_ab_proj out_a", out_a, t * v)?
+    check_bf16("gdn_ab_proj out_b", out_b, t * v)?
+    kernels.gdn_ab_proj_bf16_kernel(
+        tusk_gpu.d2(t.to_u32(), v.to_u32()),
+        tusk_gpu.d1(128),
+        0,
+        stream,
+        x.dev_ptr(),
+        wa.dev_ptr(),
+        wb.dev_ptr(),
+        out_a.dev_ptr(),
+        out_b.dev_ptr(),
+        t.to_i32(),
+        v.to_i32(),
+        h.to_i32(),
+    )?
+}
+
+/// BF16 outputs of the convolution: `q` and `k` are `[t, key_dim]`, `v` and `z` `[t, value_dim]`.
+@derive(Copy)
+pub struct ConvOut {
+    pub q: tusk_gpu.DeviceView
+    pub k: tusk_gpu.DeviceView
+    pub v: tusk_gpu.DeviceView
+    pub z: tusk_gpu.DeviceView
+}
+
+priv fn check_conv_out(
+    out: ConvOut, t: u64, key_dim: u64, value_dim: u64,
+) fails { tusk_gpu.GpuError } {
+    check_bf16("gdn conv q", out.q, t * key_dim)?
+    check_bf16("gdn conv k", out.k, t * key_dim)?
+    check_bf16("gdn conv v", out.v, t * value_dim)?
+    check_bf16("gdn conv z", out.z, t * value_dim)?
+}
+
+/// Tokens on `grid.x`, which has the larger limit, and tiles of channels on `grid.y`.
+priv fn conv_grid(t: u64, key_dim: u64, value_dim: u64) -> tusk_gpu.Dim3 {
+    tusk_gpu.d2(t.to_u32(), blocks_for(2 * key_dim + 2 * value_dim, ROW_THREADS))
+}
+
+/// Causal depthwise convolution of width 4, then SiLU, over the BF16 rows `[q | k | v | z]` of one
+/// prefix. Saves the last three inputs to `conv_state_out`, zeroed for an empty prefix.
+pub fn gdn_conv1d_prefix(
+    kernels: Kernels,
+    qkvz: tusk_gpu.DeviceView,
+    conv_w: tusk_gpu.DeviceView,
+    conv_state_out: Option<tusk_gpu.DeviceView>,
+    out: ConvOut,
+    t: u64,
+    key_dim: u64,
+    value_dim: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let conv_dim = 2 * key_dim + value_dim
+    let state_elems = conv_dim * GDN_CONV_HISTORY
+    check_opt_bf16("gdn conv state", conv_state_out, state_elems)?
+    if t == 0 {
+        if conv_state_out is .Some(state) {
+            tusk_gpu.zero_bytes(stream, state.slice_elems(BF16_BYTES, 0, state_elems)?)?
+        }
+        return
+    }
+    check_bf16("gdn conv qkvz", qkvz, t * (conv_dim + value_dim))?
+    check_bf16("gdn conv weight", conv_w, conv_dim * 4)?
+    check_conv_out(out, t, key_dim, value_dim)?
+    kernels.gdn_conv1d_prefix_kernel(
+        conv_grid(t, key_dim, value_dim),
+        tusk_gpu.d1(ROW_THREADS),
+        0,
+        stream,
+        qkvz.dev_ptr(),
+        conv_w.dev_ptr(),
+        tusk_gpu.opt_ptr(conv_state_out),
+        out.q.dev_ptr(),
+        out.k.dev_ptr(),
+        out.v.dev_ptr(),
+        out.z.dev_ptr(),
+        t.to_i32(),
+        key_dim.to_i32(),
+        value_dim.to_i32(),
+    )?
+}
+
+priv fn check_ragged_conv(
+    what: str,
+    qkvz: tusk_gpu.DeviceView,
+    conv_w: tusk_gpu.DeviceView,
+    cu_seqlens: tusk_gpu.SeqLens,
+    tok2br: tusk_gpu.TokToBranch,
+    state_ptrs: tusk_gpu.PtrTable,
+    out: ConvOut,
+    key_dim: u64,
+    value_dim: u64,
+) fails { tusk_gpu.GpuError } {
+    let t = cu_seqlens.total_tokens()
+    let conv_dim = 2 * key_dim + value_dim
+    check_bf16(what, qkvz, t * (conv_dim + value_dim))?
+    check_bf16(what, conv_w, conv_dim * 4)?
+    check_tok2br(what, tok2br, cu_seqlens)?
+    check_count(what, state_ptrs.len(), cu_seqlens.num_seqs())?
+    check_count(what, state_ptrs.min_elems, conv_dim * GDN_CONV_HISTORY)?
+    check_conv_out(out, t, key_dim, value_dim)?
+}
+
+/// `gdn_conv1d_prefix` for several prefixes packed back to back. Each starts with no history, and
+/// prefix `b` saves its last three inputs, `[conv_dim, 3]` BF16, at `conv_state_ptrs[b]`.
+pub fn gdn_conv1d_prefix_ragged(
+    kernels: Kernels,
+    qkvz: tusk_gpu.DeviceView,
+    conv_w: tusk_gpu.DeviceView,
+    cu_seqlens: tusk_gpu.SeqLens,
+    tok2br: tusk_gpu.TokToBranch,
+    conv_state_ptrs: tusk_gpu.PtrTable,
+    out: ConvOut,
+    key_dim: u64,
+    value_dim: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let t = cu_seqlens.total_tokens()
+    if t == 0 { return }
+    check_ragged_conv("gdn prefix ragged conv", qkvz, conv_w, cu_seqlens, tok2br, conv_state_ptrs, out, key_dim, value_dim)?
+    kernels.gdn_conv1d_prefix_ragged_kernel(
+        conv_grid(t, key_dim, value_dim),
+        tusk_gpu.d1(ROW_THREADS),
+        0,
+        stream,
+        qkvz.dev_ptr(),
+        conv_w.dev_ptr(),
+        cu_seqlens.dev_ptr(),
+        tok2br.dev_ptr(),
+        conv_state_ptrs.dev_ptr(),
+        out.q.dev_ptr(),
+        out.k.dev_ptr(),
+        out.v.dev_ptr(),
+        out.z.dev_ptr(),
+        t.to_i32(),
+        key_dim.to_i32(),
+        value_dim.to_i32(),
+    )?
+}
+
+/// The convolution for suffix branches packed back to back, branch `b` continuing the history that
+/// its prefix saved at `prefix_conv_ptrs[b]`.
+pub fn gdn_conv1d_suffix_ragged(
+    kernels: Kernels,
+    qkvz: tusk_gpu.DeviceView,
+    conv_w: tusk_gpu.DeviceView,
+    cu_seqlens: tusk_gpu.SeqLens,
+    tok2br: tusk_gpu.TokToBranch,
+    prefix_conv_ptrs: tusk_gpu.PtrTable,
+    out: ConvOut,
+    key_dim: u64,
+    value_dim: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let t = cu_seqlens.total_tokens()
+    if t == 0 { return }
+    check_ragged_conv("gdn suffix conv", qkvz, conv_w, cu_seqlens, tok2br, prefix_conv_ptrs, out, key_dim, value_dim)?
+    kernels.gdn_conv1d_suffix_ragged_kernel(
+        conv_grid(t, key_dim, value_dim),
+        tusk_gpu.d1(ROW_THREADS),
+        0,
+        stream,
+        qkvz.dev_ptr(),
+        conv_w.dev_ptr(),
+        cu_seqlens.dev_ptr(),
+        tok2br.dev_ptr(),
+        prefix_conv_ptrs.dev_ptr(),
+        out.q.dev_ptr(),
+        out.k.dev_ptr(),
+        out.v.dev_ptr(),
+        out.z.dev_ptr(),
+        t.to_i32(),
+        key_dim.to_i32(),
+        value_dim.to_i32(),
+    )?
+}
+
+/// BF16 inputs of `gdn_recurrence`, one row per token with branches packed back to back: `q` and `k`
+/// are `[t, k_heads, 128]`, `v` `[t, v_heads, 128]`, `a_proj` and `b_proj` `[t, v_heads]`, and
+/// `a_log` and `dt_bias` `[v_heads]`.
+pub struct RecurrenceIn {
+    pub q: tusk_gpu.DeviceView
+    pub k: tusk_gpu.DeviceView
+    pub v: tusk_gpu.DeviceView
+    pub a_proj: tusk_gpu.DeviceView
+    pub b_proj: tusk_gpu.DeviceView
+    pub a_log: tusk_gpu.DeviceView
+    pub dt_bias: tusk_gpu.DeviceView
+}
+
+/// Where each branch's final F32 `[v_heads, 128, 128]` state goes.
+@derive(Copy)
+pub enum RecurrenceFinalState {
+    /// Nowhere.
+    None
+    /// One `[num_branches, v_heads, 128, 128]` buffer.
+    Contiguous(tusk_gpu.DeviceView)
+    /// One buffer per branch, as disjoint prefix-cache slots are.
+    Scattered(tusk_gpu.PtrTable)
+}
+
+/// Runs the gated delta rule over each branch, from the F32 state at `init_state_ptrs[b]` or from
+/// zero. `out` is `[t, v_heads, 128]` BF16.
+pub fn gdn_recurrence(
+    kernels: Kernels,
+    input: RecurrenceIn,
+    cu_seqlens: tusk_gpu.SeqLens,
+    init_state_ptrs: Option<tusk_gpu.PtrTable>,
+    final_state: RecurrenceFinalState,
+    out: tusk_gpu.DeviceView,
+    num_k_heads: u64,
+    num_v_heads: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let branches = cu_seqlens.num_seqs()
+    if branches == 0 { return }
+    if num_k_heads == 0 || num_v_heads == 0 || num_v_heads % num_k_heads != 0 {
+        fail tusk_gpu.GpuError { msg: "gdn_recurrence: $num_v_heads value heads over $num_k_heads key heads" }
+    }
+    let t = cu_seqlens.total_tokens()
+    let state_elems = num_v_heads * GDN_K_DIM * GDN_K_DIM
+    check_bf16("gdn_recurrence q", input.q, t * num_k_heads * GDN_K_DIM)?
+    check_bf16("gdn_recurrence k", input.k, t * num_k_heads * GDN_K_DIM)?
+    check_bf16("gdn_recurrence v", input.v, t * num_v_heads * GDN_K_DIM)?
+    check_bf16("gdn_recurrence a_proj", input.a_proj, t * num_v_heads)?
+    check_bf16("gdn_recurrence b_proj", input.b_proj, t * num_v_heads)?
+    check_bf16("gdn_recurrence a_log", input.a_log, num_v_heads)?
+    check_bf16("gdn_recurrence dt_bias", input.dt_bias, num_v_heads)?
+    check_bf16("gdn_recurrence out", out, t * num_v_heads * GDN_K_DIM)?
+    let init_ptr = tusk_gpu.NULL
+    if init_state_ptrs is .Some(p) {
+        check_count("gdn_recurrence init states", p.len(), branches)?
+        check_count("gdn_recurrence init state size", p.min_elems, state_elems)?
+        init_ptr = p.dev_ptr()
+    }
+    let (final_out, final_ptrs) = (tusk_gpu.NULL, tusk_gpu.NULL)
+    match final_state {
+        .None => {},
+        .Contiguous(f) => {
+            check_f32("gdn_recurrence final_state_out", f, branches * state_elems)?
+            final_out = f.dev_ptr()
+        }
+        .Scattered(p) => {
+            check_count("gdn_recurrence final_state_ptrs", p.len(), branches)?
+            check_count("gdn_recurrence final state size", p.min_elems, state_elems)?
+            final_ptrs = p.dev_ptr()
+        }
+    }
+    kernels.gdn_recurrence_kernel(
+        tusk_gpu.d2((branches * num_v_heads).to_u32(), (GDN_K_DIM / GDN_V_TILE).to_u32()),
+        tusk_gpu.d1(GDN_K_DIM.to_u32()),
+        0,
+        stream,
+        input.q.dev_ptr(),
+        input.k.dev_ptr(),
+        input.v.dev_ptr(),
+        input.a_proj.dev_ptr(),
+        input.b_proj.dev_ptr(),
+        input.a_log.dev_ptr(),
+        input.dt_bias.dev_ptr(),
+        cu_seqlens.dev_ptr(),
+        init_ptr,
+        final_out,
+        final_ptrs,
+        out.dev_ptr(),
+        branches.to_i32(),
+        num_k_heads.to_i32(),
+        num_v_heads.to_i32(),
+    )?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Full attention
+// ---------------------------------------------------------------------------------------------
+
+/// Dimensions per head of the full-attention kernels.
+priv const ATTN_HEAD_DIM: u64 = 256
+
+/// Query rows per block and threads per block of an attention kernel.
+@derive(Copy)
+priv struct AttnTile {
+    rows: u32
+    threads: u32
+}
+
+priv const ATTN_PREFILL_GQA4: AttnTile = AttnTile { rows: 16, threads: 128 }
+priv const ATTN_SUFFIX_GQA4: AttnTile = AttnTile { rows: 8, threads: 64 }
+priv const ATTN_GQA6: AttnTile = AttnTile { rows: 8, threads: 96 }
+priv const ATTN_GEN: AttnTile = AttnTile { rows: 4, threads: 128 }
+priv const ATTN_VISION: AttnTile = AttnTile { rows: 64, threads: 128 }
+
+/// How query heads share KV heads, which picks the kernel.
+@derive(Copy)
+priv enum AttnGrouping {
+    Gqa4
+    Gqa6
+    Gen
+}
+
+priv fn attn_grouping(
+    num_q_heads: u64, num_kv_heads: u64,
+) -> AttnGrouping fails { tusk_gpu.GpuError } {
+    if num_kv_heads == 0 || num_q_heads == 0 || num_q_heads % num_kv_heads != 0 {
+        fail tusk_gpu.GpuError { msg: "attention: $num_q_heads query heads over $num_kv_heads KV heads" }
+    }
+    if num_q_heads == num_kv_heads * 4 {
+        .Gqa4
+    } else if num_q_heads == num_kv_heads * 6 {
+        .Gqa6
+    } else {
+        .Gen
+    }
+}
+
+/// Blocks over the rows of the longest sequence, times `lanes` independent heads or head groups.
+priv fn attn_grid(max_rows: u64, tile: AttnTile, lanes: u64) -> tusk_gpu.Dim3 {
+    tusk_gpu.d2(blocks_for(max_rows, tile.rows), lanes.to_u32())
+}
+
+/// Gated attention over one prefix of `t` tokens: `out = sigmoid(gate) * softmax(q . k) v`, causal or
+/// over the whole prefix. `q`, `gate` and `out` are `[t, q_heads, 256]` BF16, and the caches
+/// `[kv_heads, t, 256]`.
+pub fn attn_prefill(
+    kernels: Kernels,
+    q: tusk_gpu.DeviceView,
+    gate: tusk_gpu.DeviceView,
+    k_cache: tusk_gpu.DeviceView,
+    v_cache: tusk_gpu.DeviceView,
+    out: tusk_gpu.DeviceView,
+    t: u64,
+    num_q_heads: u64,
+    num_kv_heads: u64,
+    causal: bool,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if t == 0 { return }
+    let grouping = attn_grouping(num_q_heads, num_kv_heads)?
+    let q_elems = t * num_q_heads * ATTN_HEAD_DIM
+    let kv_elems = t * num_kv_heads * ATTN_HEAD_DIM
+    check_bf16("attn_prefill q", q, q_elems)?
+    check_bf16("attn_prefill gate", gate, q_elems)?
+    check_bf16("attn_prefill out", out, q_elems)?
+    check_bf16("attn_prefill k", k_cache, kv_elems)?
+    check_bf16("attn_prefill v", v_cache, kv_elems)?
+    let (qp, gp, kp, vp, op) = (q.dev_ptr(), gate.dev_ptr(), k_cache.dev_ptr(), v_cache.dev_ptr(), out.dev_ptr())
+    let (ti, qh, kvh, c) = (t.to_i32(), num_q_heads.to_i32(), num_kv_heads.to_i32(), flag_i32(causal))
+    match grouping {
+        .Gqa4 => {
+            let grid = attn_grid(t, ATTN_PREFILL_GQA4, num_kv_heads)
+            let block = tusk_gpu.d1(ATTN_PREFILL_GQA4.threads)
+            kernels.attn_prefill_d256_gqa4_tc_kernel(grid, block, 0, stream, qp, gp, kp, vp, op, ti, qh, c)?
+        }
+        .Gqa6 => {
+            let grid = attn_grid(t, ATTN_GQA6, num_kv_heads)
+            let block = tusk_gpu.d1(ATTN_GQA6.threads)
+            kernels.attn_prefill_d256_gqa6_tc_kernel(grid, block, 0, stream, qp, gp, kp, vp, op, ti, qh, c)?
+        }
+        .Gen => {
+            let grid = attn_grid(t, ATTN_GEN, num_q_heads)
+            let block = tusk_gpu.d1(ATTN_GEN.threads)
+            kernels.attn_prefill_d256_gen_kernel(grid, block, 0, stream, qp, gp, kp, vp, op, ti, qh, kvh, c)?
+        }
+    }
+}
+
+/// `attn_prefill` over several prefixes packed back to back, prefix `b` attending to its own
+/// `[kv_heads, len_b, 256]` caches at `k_ptrs[b]` and `v_ptrs[b]`.
+pub fn attn_prefill_ragged(
+    kernels: Kernels,
+    q: tusk_gpu.DeviceView,
+    gate: tusk_gpu.DeviceView,
+    cu_seqlens: tusk_gpu.SeqLens,
+    k_ptrs: tusk_gpu.PtrTable,
+    v_ptrs: tusk_gpu.PtrTable,
+    out: tusk_gpu.DeviceView,
+    num_q_heads: u64,
+    num_kv_heads: u64,
+    causal: bool,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let (prefixes, max_len) = (cu_seqlens.num_seqs(), cu_seqlens.max_seq_len())
+    if prefixes == 0 || max_len == 0 { return }
+    let grouping = attn_grouping(num_q_heads, num_kv_heads)?
+    let q_elems = cu_seqlens.total_tokens() * num_q_heads * ATTN_HEAD_DIM
+    check_bf16("attn_prefill_ragged q", q, q_elems)?
+    check_bf16("attn_prefill_ragged gate", gate, q_elems)?
+    check_bf16("attn_prefill_ragged out", out, q_elems)?
+    check_count("attn_prefill_ragged k_ptrs", k_ptrs.len(), prefixes)?
+    check_count("attn_prefill_ragged v_ptrs", v_ptrs.len(), prefixes)?
+    check_count("attn_prefill_ragged k stride", k_ptrs.min_elems, num_kv_heads * ATTN_HEAD_DIM)?
+    check_count("attn_prefill_ragged v stride", v_ptrs.min_elems, num_kv_heads * ATTN_HEAD_DIM)?
+    let (qp, gp, op) = (q.dev_ptr(), gate.dev_ptr(), out.dev_ptr())
+    let (cu, kp, vp) = (cu_seqlens.dev_ptr(), k_ptrs.dev_ptr(), v_ptrs.dev_ptr())
+    let (np, qh, kvh, c) = (prefixes.to_i32(), num_q_heads.to_i32(), num_kv_heads.to_i32(), flag_i32(causal))
+    match grouping {
+        .Gqa4 => {
+            let grid = attn_grid(max_len, ATTN_PREFILL_GQA4, prefixes * num_kv_heads)
+            let block = tusk_gpu.d1(ATTN_PREFILL_GQA4.threads)
+            kernels.attn_prefill_d256_gqa4_ragged_tc_kernel(grid, block, 0, stream, qp, gp, cu, kp, vp, op, np, qh, kvh, c)?
+        }
+        .Gqa6 => {
+            let grid = attn_grid(max_len, ATTN_GQA6, prefixes * num_kv_heads)
+            let block = tusk_gpu.d1(ATTN_GQA6.threads)
+            kernels.attn_prefill_d256_gqa6_ragged_tc_kernel(grid, block, 0, stream, qp, gp, cu, kp, vp, op, np, qh, kvh, c)?
+        }
+        .Gen => {
+            let grid = attn_grid(max_len, ATTN_GEN, prefixes * num_q_heads)
+            let block = tusk_gpu.d1(ATTN_GEN.threads)
+            kernels.attn_prefill_d256_ragged_gen_kernel(grid, block, 0, stream, qp, gp, cu, kp, vp, op, np, qh, kvh, c)?
+        }
+    }
+}
+
+/// BF16 rows of the suffix tokens, branches packed back to back: `q` and `gate` are
+/// `[t, q_heads, 256]`, `k` and `v` `[t, kv_heads, 256]`.
+@derive(Copy)
+pub struct SuffixIn {
+    pub q: tusk_gpu.DeviceView
+    pub gate: tusk_gpu.DeviceView
+    pub k: tusk_gpu.DeviceView
+    pub v: tusk_gpu.DeviceView
+}
+
+/// Gated attention of each suffix branch over its cached prefix and itself. Branch `b` reads
+/// `[kv_heads, prefix_lens[b], 256]` caches at `prefix_k_ptrs[b]` and `prefix_v_ptrs[b]`.
+pub fn attn_suffix_splitkv(
+    kernels: Kernels,
+    input: SuffixIn,
+    cu_seqlens: tusk_gpu.SeqLens,
+    prefix_lens: tusk_gpu.PrefixLens,
+    prefix_k_ptrs: tusk_gpu.PtrTable,
+    prefix_v_ptrs: tusk_gpu.PtrTable,
+    out: tusk_gpu.DeviceView,
+    num_q_heads: u64,
+    num_kv_heads: u64,
+    causal: bool,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let (branches, max_len) = (cu_seqlens.num_seqs(), cu_seqlens.max_seq_len())
+    if branches == 0 || max_len == 0 { return }
+    let grouping = attn_grouping(num_q_heads, num_kv_heads)?
+    let q_elems = cu_seqlens.total_tokens() * num_q_heads * ATTN_HEAD_DIM
+    let kv_elems = cu_seqlens.total_tokens() * num_kv_heads * ATTN_HEAD_DIM
+    check_bf16("attn_suffix q", input.q, q_elems)?
+    check_bf16("attn_suffix gate", input.gate, q_elems)?
+    check_bf16("attn_suffix k", input.k, kv_elems)?
+    check_bf16("attn_suffix v", input.v, kv_elems)?
+    check_bf16("attn_suffix out", out, q_elems)?
+    for have in [prefix_lens.len(), prefix_k_ptrs.len(), prefix_v_ptrs.len()] {
+        check_count("attn_suffix per-branch table", have, branches)?
+    }
+    check_count("attn_suffix prefix_k stride", prefix_k_ptrs.min_elems, num_kv_heads * ATTN_HEAD_DIM)?
+    check_count("attn_suffix prefix_v stride", prefix_v_ptrs.min_elems, num_kv_heads * ATTN_HEAD_DIM)?
+    let (qp, gp, kp, vp) = (input.q.dev_ptr(), input.gate.dev_ptr(), input.k.dev_ptr(), input.v.dev_ptr())
+    let (cu, pl, op) = (cu_seqlens.dev_ptr(), prefix_lens.dev_ptr(), out.dev_ptr())
+    let (pk, pv) = (prefix_k_ptrs.dev_ptr(), prefix_v_ptrs.dev_ptr())
+    let (nb, qh, kvh, c) = (branches.to_i32(), num_q_heads.to_i32(), num_kv_heads.to_i32(), flag_i32(causal))
+    match grouping {
+        .Gqa4 => {
+            let grid = attn_grid(max_len, ATTN_SUFFIX_GQA4, branches * num_kv_heads)
+            let block = tusk_gpu.d1(ATTN_SUFFIX_GQA4.threads)
+            kernels.attn_suffix_splitkv_d256_gqa4_tc_kernel(grid, block, 0, stream, qp, gp, kp, vp, cu, pl, pk, pv, op, nb, qh, kvh, c)?
+        }
+        .Gqa6 => {
+            let grid = attn_grid(max_len, ATTN_GQA6, branches * num_kv_heads)
+            let block = tusk_gpu.d1(ATTN_GQA6.threads)
+            kernels.attn_suffix_splitkv_d256_gqa6_tc_kernel(grid, block, 0, stream, qp, gp, kp, vp, cu, pl, pk, pv, op, nb, qh, kvh, c)?
+        }
+        .Gen => {
+            let grid = attn_grid(max_len, ATTN_GEN, branches * num_q_heads)
+            let block = tusk_gpu.d1(ATTN_GEN.threads)
+            kernels.attn_suffix_splitkv_d256_gen_kernel(grid, block, 0, stream, qp, gp, kp, vp, cu, pl, pk, pv, op, nb, qh, kvh, c)?
+        }
+    }
+}
+
+/// Bidirectional attention within each segment (an image or video frame) of the vision tower. The
+/// BF16 buffers are `[n, heads, head_dim]`, and `head_dim` is 64 or 72.
+pub fn vision_attn_varlen(
+    kernels: Kernels,
+    q: tusk_gpu.DeviceView,
+    k: tusk_gpu.DeviceView,
+    v: tusk_gpu.DeviceView,
+    cu_seqlens: tusk_gpu.SeqLens,
+    out: tusk_gpu.DeviceView,
+    num_heads: u64,
+    head_dim: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let (segs, max_len) = (cu_seqlens.num_seqs(), cu_seqlens.max_seq_len())
+    if segs == 0 || max_len == 0 { return }
+    let need = cu_seqlens.total_tokens() * num_heads * head_dim
+    check_bf16("vision_attn q", q, need)?
+    check_bf16("vision_attn k", k, need)?
+    check_bf16("vision_attn v", v, need)?
+    check_bf16("vision_attn out", out, need)?
+    let grid = attn_grid(max_len, ATTN_VISION, segs * num_heads)
+    let block = tusk_gpu.d1(ATTN_VISION.threads)
+    let (qp, kp, vp, cu, op) = (q.dev_ptr(), k.dev_ptr(), v.dev_ptr(), cu_seqlens.dev_ptr(), out.dev_ptr())
+    let (ns, nh) = (segs.to_i32(), num_heads.to_i32())
+    match head_dim {
+        64 => kernels.vision_attn_varlen_d64_tc_kernel(grid, block, 0, stream, qp, kp, vp, cu, op, ns, nh)?,
+        72 => kernels.vision_attn_varlen_d72_tc_kernel(grid, block, 0, stream, qp, kp, vp, cu, op, ns, nh)?,
+        _ => fail tusk_gpu.GpuError {
+            msg: "vision_attn_varlen: unsupported head_dim $head_dim (expected 64 or 72)"
+        },
+    }
+}

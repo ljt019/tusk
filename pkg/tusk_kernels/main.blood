@@ -1,0 +1,25 @@
+/// tusk's GPU kernels. Nothing here runs on the host: `pkg/tusk_gpu_cc` compiles the LLVM IR of
+/// this package to PTX and AMDGCN. See `arch.blood` for what it expects of a kernel.
+namespace tusk_kernels
+
+/// Calls every kernel once, which is what makes Blood emit it. A kernel missing here is missing
+/// from the fatbin.
+pub fn main() -> u8 {
+    provide { GpuDev } {
+        // smoke.blood (kept for tusk_gpu_cc compiler test suite)
+        rmsnorm_smoke_kernel(0, 0, 0, 0, 0.0, 0)
+        math_smoke_kernel(0, 0, 0)
+        memory_smoke_kernel(0, 0, 0)
+        cuda_mma_bf16_smoke_kernel(0, 0, 0)
+        cuda_gemm_w8a8_i8_smoke(0, 0, 0, 0)
+        cuda_gemm_w8a8_f8_smoke(0, 0, 0, 0)
+        rocm_wmma_smoke_kernel(0, 0)
+
+        // All model kernels
+        touch_core_kernels()
+        touch_gdn_gemm_kernels()
+        touch_attn_kernels()
+    }
+    let kept = tusk_kernels.softmath.keep_all(0.0)
+    if kept == 0.0 { 0 } else { 1 }
+}

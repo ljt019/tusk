@@ -1,0 +1,1071 @@
+/// Image and video preprocessing for the vision tower, bit-exact with transformers'
+/// `Qwen2VLImageProcessor` / `Qwen3VLVideoProcessor` as the Rust `tusk` ports them: loading (base64,
+/// files, public URLs), decoding, bicubic resize, patch packing, vision geometry and M-RoPE.
+namespace tusk
+
+/// Largest accepted image width or height, in pixels. Every image is resized to the vision
+/// tower's budget anyway; this stops a small file from decoding into a huge pixel buffer.
+pub const MAX_IMAGE_SIDE: u32 = 8192
+/// Frames grouped per patch along time; tusk's video path is built for Qwen3.5's 2.
+pub const VIDEO_TEMPORAL_PATCH: u64 = 2
+/// Most frames one video may carry (the Qwen3-VL video processor's `max_frames`).
+pub const MAX_VIDEO_FRAMES: u64 = 768
+
+/// A fetch gives up at its fifth redirect, as reqwest's policy in the Rust server did.
+priv const MAX_REDIRECTS: u64 = 5
+priv const FETCH_TOTAL_MS: u64 = 20_000
+priv const FETCH_CONNECT_MS: u64 = 5_000
+
+/// Why an image or video was refused. `msg` is safe to return to the client. `detail` holds what
+/// must only be logged: network failure reasons, which would let a caller probe the network.
+@derive(Eq, Show)
+pub struct MediaError {
+    pub msg: str
+    pub detail: str = ""
+}
+
+/// `e` with `context: ` in front of its message.
+priv fn media_context(e: MediaError, context: str) -> MediaError {
+    MediaError { msg: "$context: ${e.msg}", detail: e.detail.clone() }
+}
+
+/// Where images may be loaded from, and how large they may be.
+pub struct MediaPolicy {
+    /// Root directory for local paths. When set, paths that resolve outside it are refused.
+    pub media_root: Option<str> = .None
+    pub allow_local_paths: bool = false
+    /// Allow fetching `http(s)` image URLs. Only public addresses are ever contacted.
+    pub allow_remote: bool = false
+    /// Maximum encoded size of one image (URL download or base64 payload).
+    pub max_image_bytes: u64
+    /// Test-only: permit loopback and private destinations so tests can use a local server.
+    pub allow_private_addrs: bool = false
+}
+
+/// One image reference. The first of `data`, `url`, `path` that is set wins.
+@derive(Eq, Show)
+pub struct MediaSource {
+    pub path: Option<str> = .None
+    pub url: Option<str> = .None
+    /// Base64, with or without a `data:` URI prefix.
+    pub data: Option<str> = .None
+}
+
+/// `image_processor` settings the image path needs; the defaults are transformers'.
+@derive(Copy)
+pub struct ImageProcParams {
+    pub image_mean: [f32; 3] = [0.5, 0.5, 0.5]
+    pub image_std: [f32; 3] = [0.5, 0.5, 0.5]
+    pub patch_size: u64 = 16
+    pub merge_size: u64 = 2
+    pub temporal_patch_size: u64 = 2
+    /// Smallest and largest pixel count of a resized image.
+    pub shortest_edge: u64 = 65_536
+    pub longest_edge: u64 = 16_777_216
+}
+
+/// `video_processor` settings the video path needs; the defaults are transformers'.
+@derive(Copy)
+pub struct VideoProcParams {
+    pub image_mean: [f32; 3] = [0.5, 0.5, 0.5]
+    pub image_std: [f32; 3] = [0.5, 0.5, 0.5]
+    pub patch_size: u64 = 16
+    pub merge_size: u64 = 2
+    pub shortest_edge: u64 = 4_096
+    pub longest_edge: u64 = 25_165_824
+    /// Per-frame cap in merged vision tokens, applied with `cap_pixels_per_frame` (qev sets it).
+    pub max_video_tokens: u64 = 768
+}
+
+/// One preprocessed image, or one temporal patch of a video.
+pub struct PreprocessedImage {
+    /// `[grid_h * grid_w, 3 * temporal_patch * patch * patch]`, in spatial-merge block order.
+    pub pixel_values: Vec<f32>
+    /// `(t = 1, grid_h, grid_w)`.
+    pub grid_thw: [u64; 3]
+    /// Merged LLM vision tokens: `(grid_h / merge_size) * (grid_w / merge_size)`.
+    pub num_llm_tokens: u64
+    /// BLAKE3 of the raw encoded bytes, for prefix caching.
+    pub content_hash: [u8; 32]
+    /// A temporal patch of a video (two consecutive frames) rather than an image.
+    pub is_video: bool
+}
+
+/// Vision geometry for all images of one request (matching `transformers/vision_utils.py`).
+pub struct VisionBatchMeta {
+    pub total_patches: u64
+    pub total_llm_tokens: u64
+    /// `[total_patches, patch_dim]`.
+    pub pixel_values: Vec<f32>
+    /// `[num_frames + 1]` prefix sums for bidirectional varlen vision attention.
+    pub cu_seqlens: Vec<i32>
+    /// `[total_patches, 2]`: `(h, w)` patch coordinates for 2D axial RoPE.
+    pub vision_pos_ids: Vec<i32>
+    /// `[total_patches, 4]`: bilinear tap indices into the square `pos_embed` grid.
+    pub interp_indices: Vec<i32>
+    /// `[total_patches, 4]`: bilinear tap weights (`align_corners=True`).
+    pub interp_weights: Vec<f32>
+    /// Per-image `(t, grid_h, grid_w)`.
+    pub grids: Vec<[u64; 3]>
+}
+
+// ---- Resize geometry ----
+
+/// Python's `round(x)`: ties go to the even integer.
+priv fn round_half_to_even(x: f64) -> i64 {
+    let f = x.floor()
+    let frac = x - f
+    let fi = f.to_i64()
+    if frac < 0.5 || (frac == 0.5 && fi % 2 == 0) { fi } else { fi + 1 }
+}
+
+priv fn check_aspect_ratio(h: f64, w: f64) fails { MediaError } {
+    let ratio = h.max(w) / h.min(w)
+    if ratio > 200.0 {
+        let shown = std.text.fmt_f64_fixed_ties_even(ratio, 2)
+        fail MediaError { msg: "absolute aspect ratio must be smaller than 200, got $shown" }
+    }
+}
+
+/// `(height, width)` an image is resized to: port of
+/// `transformers.models.qwen2_vl.image_processing_qwen2_vl.smart_resize`.
+pub fn smart_resize(height: u64, width: u64, factor: u64, min_pixels: u64, max_pixels: u64) -> (u64, u64) fails { MediaError } {
+    let h = height.to_f64()
+    let w = width.to_f64()
+    let f = factor.to_f64()
+    check_aspect_ratio(h, w)?
+    let h_bar = std.num.max<u64>(round_half_to_even(h / f).to_u64(), 1) * factor
+    let w_bar = std.num.max<u64>(round_half_to_even(w / f).to_u64(), 1) * factor
+    if h_bar * w_bar > max_pixels {
+        let beta = ((h * w) / max_pixels.to_f64()).sqrt()
+        h_bar = std.num.max<u64>((h / beta / f).floor().to_u64() * factor, factor)
+        w_bar = std.num.max<u64>((w / beta / f).floor().to_u64() * factor, factor)
+    } else if h_bar * w_bar < min_pixels {
+        let beta = (min_pixels.to_f64() / (h * w)).sqrt()
+        h_bar = (h * beta / f).ceil().to_u64() * factor
+        w_bar = (w * beta / f).ceil().to_u64() * factor
+    }
+    (h_bar, w_bar)
+}
+
+/// transformers' Qwen3-VL video `smart_resize` (with `num_frames` and the temporal factor).
+priv fn video_smart_resize(
+    num_frames: u64,
+    src_height: u64,
+    src_width: u64,
+    factor: u64,
+    min_pixels: u64,
+    max_pixels: u64,
+) -> (u64, u64) fails { MediaError } {
+    if num_frames < VIDEO_TEMPORAL_PATCH {
+        fail MediaError { msg: "a video needs at least $VIDEO_TEMPORAL_PATCH frames, got $num_frames" }
+    }
+    let height = src_height
+    let width = src_width
+    let f = factor.to_f64()
+    if height < factor || width < factor {
+        let scale = (f / height.to_f64()).max(f / width.to_f64())
+        height = (height.to_f64() * scale).to_u64()
+        width = (width.to_f64() * scale).to_u64()
+    }
+    let h = height.to_f64()
+    let w = width.to_f64()
+    check_aspect_ratio(h, w)?
+    let n = num_frames.to_f64()
+    let h_bar = round_half_to_even(h / f).to_u64() * factor
+    let w_bar = round_half_to_even(w / f).to_u64() * factor
+    let t_bar = round_half_to_even(n / VIDEO_TEMPORAL_PATCH.to_f64()).to_u64() * VIDEO_TEMPORAL_PATCH
+    if t_bar * h_bar * w_bar > max_pixels {
+        let beta = ((n * h * w) / max_pixels.to_f64()).sqrt()
+        h_bar = std.num.max<u64>(factor, (h / beta / f).floor().to_u64() * factor)
+        w_bar = std.num.max<u64>(factor, (w / beta / f).floor().to_u64() * factor)
+    } else if t_bar * h_bar * w_bar < min_pixels {
+        let beta = (min_pixels.to_f64() / (n * h * w)).sqrt()
+        h_bar = (h * beta / f).ceil().to_u64() * factor
+        w_bar = (w * beta / f).ceil().to_u64() * factor
+    }
+    (h_bar, w_bar)
+}
+
+// ---- Bicubic resize ----
+
+/// Keys bicubic kernel with `a = -0.5` (Pillow `BICUBIC`, torchvision `BICUBIC(antialias=True)`).
+priv fn bicubic_kernel(x: f64) -> f64 {
+    let ax = x.abs()
+    if ax < 1.0 {
+        ((1.5 * ax - 2.5) * ax) * ax + 1.0
+    } else if ax < 2.0 {
+        ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// Fixed-point weights for one dimension. Output pixel `i` reads source pixels from `starts[i]`,
+/// with weights `weights[offs[i]..offs[i + 1]]`, scaled by `2^precision`.
+priv struct ResampleTaps {
+    starts: Vec<u64>
+    offs: Vec<u64>
+    weights: Vec<i32>
+    precision: u32
+}
+
+/// Bicubic antialiased resampling weights for one dimension, as torchvision's uint8 resize computes
+/// them (PyTorch's AVX antialias kernel, a port of Pillow-SIMD): taps outside the image are dropped
+/// and the rest renormalized, then all weights of the dimension become int16 with the largest
+/// precision at which the biggest weight still fits.
+priv fn resample_taps(in_size: u64, out_size: u64) -> ResampleTaps {
+    let scale = in_size.to_f64() / out_size.to_f64()
+    let filter_scale = scale.max(1.0)
+    let support = 2.0 * filter_scale
+    let ss = 1.0 / filter_scale
+    let starts: Vec<u64> = Vec.with_capacity(out_size)
+    let offs: Vec<u64> = Vec.with_capacity(out_size + 1)
+    let floats: Vec<f64> = []
+    offs.push(0)
+    let max_weight: f64 = 0.0
+    for xx in 0..out_size {
+        let center = (xx.to_f64() + 0.5) * scale
+        // Float to unsigned conversion truncates and clamps negatives to 0.
+        let xmin = (center - support + 0.5).to_u64()
+        let xmax = std.num.min<u64>((center + support + 0.5).to_u64(), in_size)
+        let first = floats.len()
+        let total: f64 = 0.0
+        for x in xmin..xmax {
+            let w = bicubic_kernel((x.to_f64() - center + 0.5) * ss)
+            total += w
+            floats.push(w)
+        }
+        for i in first..floats.len() {
+            if total != 0.0 { floats[i] /= total }
+            max_weight = max_weight.max(floats[i])
+        }
+        starts.push(xmin)
+        offs.push(floats.len())
+    }
+    let precision: u32 = 0
+    while precision < 22 {
+        let next = (0.5 + max_weight * (1u64 << (precision + 1)).to_f64()).to_i64()
+        if next >= 1 << 15 { break }
+        precision += 1
+    }
+    let one = (1u64 << precision).to_f64()
+    let weights: Vec<i32> = Vec.with_capacity(floats.len())
+    for v in floats {
+        weights.push(if v < 0.0 { (v * one - 0.5).to_i32() } else { (v * one + 0.5).to_i32() })
+    }
+    ResampleTaps { starts, offs, weights, precision }
+}
+
+@inline
+@overflow(wrap)
+priv fn clip8(acc: i32, bits: u32) -> u8 {
+    let v = acc >> bits.to_i32()
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
+}
+
+// Accumulators are i32: the weights of one output pixel sum to about `2^precision <= 2^22`, with
+// little cancellation, so `255 * sum(|w|)` stays under `2^31`.
+
+@overflow(wrap)
+priv fn resample_horizontal(src: [u8], src_w: u64, h: u64, dst_w: u64) -> Vec<u8> {
+    let taps = resample_taps(src_w, dst_w)
+    let bits = taps.precision
+    let half: i32 = 1i32 << (bits.to_i32() - 1)
+    let out: Vec<u8> = Vec.with_capacity(h * dst_w * 3)
+    for y in 0..h {
+        let row = src[y * src_w * 3..(y + 1) * src_w * 3]
+        for dx in 0..dst_w {
+            let ws = taps.weights.view_of()[taps.offs[dx]..taps.offs[dx + 1]]
+            let px = row[taps.starts[dx] * 3..(taps.starts[dx] + ws.len()) * 3]
+            let r = half
+            let g = half
+            let b = half
+            for k in 0..ws.len() {
+                let w = ws[k]
+                r += px[k * 3].to_i32() * w
+                g += px[k * 3 + 1].to_i32() * w
+                b += px[k * 3 + 2].to_i32() * w
+            }
+            out.push(clip8(r, bits))
+            out.push(clip8(g, bits))
+            out.push(clip8(b, bits))
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn resample_accumulate(mut acc: [i32], row: [u8], w: i32) {
+    if row.len() != acc.len() { return }
+    for x in 0..acc.len() { acc[x] += row[x].to_i32() * w }
+}
+
+@overflow(wrap)
+priv fn resample_vertical(src: [u8], w: u64, src_h: u64, dst_h: u64) -> Vec<u8> {
+    let taps = resample_taps(src_h, dst_h)
+    let bits = taps.precision
+    let half: i32 = 1i32 << (bits.to_i32() - 1)
+    let stride = w * 3
+    let out: Vec<u8> = Vec.with_capacity(dst_h * stride)
+    let acc: Vec<i32> = Vec.filled(stride, half)
+    for dy in 0..dst_h {
+        for x in 0..stride { acc[x] = half }
+        for i in taps.offs[dy]..taps.offs[dy + 1] {
+            let y = taps.starts[dy] + i - taps.offs[dy]
+            resample_accumulate(mut acc, src[y * stride..(y + 1) * stride], taps.weights[i])
+        }
+        for v in acc { out.push(clip8(v, bits)) }
+    }
+    out
+}
+
+/// Bicubic resize of an RGB8 image matching torchvision's antialiased uint8 resize, which
+/// transformers' Qwen image and video processors use: separable, horizontal pass first, each pass
+/// rounded and clamped to 8 bits. (Pillow itself differs by at most one level through its 22-bit
+/// weights.)
+priv fn resize_rgb_bicubic(src: [u8], src_w: u64, src_h: u64, dst_w: u64, dst_h: u64) -> Vec<u8> {
+    let wide = if dst_w != src_w { resample_horizontal(src, src_w, src_h, dst_w) } else { src.to_vec() }
+    if dst_h != src_h { resample_vertical(wide, dst_w, src_h, dst_h) } else { wide }
+}
+
+// ---- Decoding ----
+
+/// Tightly packed RGB8 pixels, `w * h * 3` bytes.
+@derive(Eq)
+pub struct RgbImage {
+    pub w: u64
+    pub h: u64
+    pub pixels: Vec<u8>
+}
+
+priv fn decode_failed(why: str) -> MediaError {
+    let max = MAX_IMAGE_SIDE
+    MediaError { msg: "failed to decode image bytes (supported: png/jpeg/webp/gif/bmp, at most ${max}x$max pixels): $why" }
+}
+
+priv fn decode_error_text(e: image.Error) -> str {
+    match e {
+        .Malformed => "malformed image data"
+        .Unsupported => "unsupported image format"
+        .PixelLimit { w, h } => "image is ${w}x$h pixels"
+    }
+}
+
+/// Decodes a PNG, JPEG, WebP, GIF (first frame) or BMP to RGB, dropping any alpha channel. Images
+/// wider or taller than `MAX_IMAGE_SIDE` are refused from their header, before pixels are decoded.
+pub fn decode_rgb(raw_bytes: [u8]) -> RgbImage fails { MediaError } {
+    let side = MAX_IMAGE_SIDE.to_u64()
+    // Chunks are bounded by the encoded size, which the caller already limits.
+    let caps = image.Caps { max_pixels: side * side, max_chunks: raw_bytes.len() }
+    let header = try { image.inspect(raw_bytes, caps)? } catch { e => fail decode_failed(decode_error_text(e)) }
+    if header.format is .Qoi | .Ppm { fail decode_failed("unsupported image format") }
+    if header.w > MAX_IMAGE_SIDE || header.h > MAX_IMAGE_SIDE {
+        fail decode_failed("image is ${header.w}x${header.h} pixels")
+    }
+    let img = try { image.decode(raw_bytes, caps)? } catch { e => fail decode_failed(decode_error_text(e)) }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let pixels = std.mem.take(mut img.pixels)
+    pack_rgba_to_rgb(mut pixels)
+    pixels.truncate(w * h * 3)
+    RgbImage { w, h, pixels }
+}
+
+/// Moves every RGBA8 pixel's RGB to the front of `px`, in place.
+@overflow(wrap)
+priv fn pack_rgba_to_rgb(mut px: [u8]) {
+    for i in 0..px.len() / 4 {
+        px[i * 3] = px[i * 4]
+        px[i * 3 + 1] = px[i * 4 + 1]
+        px[i * 3 + 2] = px[i * 4 + 2]
+    }
+}
+
+/// A `data:` URI holding a solid-colour PNG, for multimodal self-tests.
+pub fn encode_solid_png_data_uri(width: u32, height: u32, rgb: [u8; 3]) -> str fails { MediaError } {
+    let n = width.to_u64() * height.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(n * 4)
+    for _ in 0..n {
+        pixels.push(rgb[0])
+        pixels.push(rgb[1])
+        pixels.push(rgb[2])
+        pixels.push(255)
+    }
+    let png = try { image.png_encode(image.Image { w: width, h: height, pixels })? } catch {
+        e => fail MediaError { msg: "failed to encode a ${width}x$height png: ${decode_error_text(e)}" }
+    }
+    "data:image/png;base64,${std.enc.base64_str(png, .Standard)}"
+}
+
+// ---- Loading: base64 and URLs ----
+
+priv fn image_data_too_large(max_bytes: u64) -> MediaError {
+    MediaError { msg: "image data exceeds the $max_bytes-byte limit" }
+}
+
+/// Decodes base64 image data, given bare or as a `data:...;base64,` URI, up to `max_bytes`.
+pub fn decode_base64_data(s: str, max_bytes: u64) -> Vec<u8> fails { MediaError } {
+    let from: u64 = 0
+    if s.starts_with("data:") {
+        from = (s.find(",") ?? fail MediaError { msg: "malformed data: URI (missing comma)" }) + 1
+    }
+    let payload = s[from..].trim_view()
+    // 4 base64 characters encode 3 bytes; reject clearly oversized payloads before decoding.
+    if payload.len() / 4 * 3 > max_bytes + 2 { fail image_data_too_large(max_bytes) }
+    let bytes = try { std.enc.base64_decode_vec(payload, .Standard)? } catch {
+        std.Malformed { at } => fail MediaError { msg: "failed to base64 decode image data (at byte $at)" }
+    }
+    if bytes.len() > max_bytes { fail image_data_too_large(max_bytes) }
+    bytes
+}
+
+pub fn is_public_v4(ip: std.sys.Ipv4Addr) -> bool {
+    let o = ip.octets()
+    let a = o[0]
+    let b = o[1]
+    let c = o[2]
+    !(a == 0 // "this network"
+        || a == 10 // private
+        || a == 127 // loopback
+        || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10 carrier-grade NAT
+        || (a == 169 && b == 254) // link-local, including cloud metadata endpoints
+        || (a == 172 && (b & 0xf0) == 16) // private
+        || (a == 192 && b == 0 && (c == 0 || c == 2)) // IETF protocol assignments, TEST-NET-1
+        || (a == 192 && b == 168) // private
+        || (a == 198 && (b & 0xfe) == 18) // benchmarking
+        || (a == 198 && b == 51 && c == 100) // TEST-NET-2
+        || (a == 203 && b == 0 && c == 113) // TEST-NET-3
+        || a >= 224) // multicast, reserved, broadcast
+}
+
+/// The IPv4 address inside an IPv4-mapped address (`::ffff:a.b.c.d`).
+priv fn mapped_v4(ip: std.sys.Ipv6Addr) -> Option<std.sys.Ipv4Addr> {
+    if ip.hi == 0 && (ip.lo >> 32) == 0xffff { .Some(std.sys.Ipv4Addr.from_bits(ip.lo.to_u32())) } else { .None }
+}
+
+pub fn is_public_v6(ip: std.sys.Ipv6Addr) -> bool {
+    if mapped_v4(ip) is .Some(v4) { return is_public_v4(v4) }
+    if ip.hi == 0x0064_ff9b_0000_0000 && (ip.lo >> 32) == 0 {
+        return is_public_v4(std.sys.Ipv4Addr.from_bits(ip.lo.to_u32())) // NAT64 64:ff9b::/96
+    }
+    let first = ip.hi >> 48
+    if first == 0x2002 {
+        return is_public_v4(std.sys.Ipv4Addr.from_bits((ip.hi >> 16).to_u32())) // 6to4 2002::/16
+    }
+    !((ip.hi == 0 && (ip.lo >> 32) == 0) // ::, ::1, deprecated IPv4-compatible ::a.b.c.d
+        || (first & 0xff00) == 0xff00 // multicast ff00::/8
+        || (first & 0xfe00) == 0xfc00 // unique local fc00::/7
+        || (first & 0xffc0) == 0xfe80 // link-local fe80::/10
+        || (first & 0xffc0) == 0xfec0 // site-local fec0::/10
+        || (ip.hi >> 32) == 0x2001_0000 // Teredo 2001::/32
+        || (ip.hi >> 32) == 0x2001_0db8) // documentation
+}
+
+/// Whether `ip` is a globally routable address the server may contact for a remote image.
+pub fn is_public_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => is_public_v4(v4)
+        .V6(v6) => is_public_v6(v6)
+    }
+}
+
+/// One label of a numeric IPv4 host: decimal, `0x` hex or `0` octal, as browsers read it.
+priv fn parse_v4_number(label: str) -> Option<u64> {
+    let radix: u64 = 10
+    let from: u64 = 0
+    if label.len() >= 2 && label.byte(0) == '0' {
+        let hex = label.byte(1) == 'x' || label.byte(1) == 'X'
+        radix = if hex { 16 } else { 8 }
+        from = if hex { 2 } else { 1 }
+    }
+    if label.len() == 0 { return .None }
+    let v: u64 = 0
+    for i in from..label.len() {
+        let d = std.num.digit_value(label.byte(i)).to_u64()
+        if d >= radix || v > 0xffff_ffff { return .None }
+        v = v * radix + d
+    }
+    .Some(v)
+}
+
+/// What a URL host is before any lookup.
+@derive(Copy)
+priv enum HostKind { Name, Ip(std.sys.IpAddr), Bad }
+
+/// Reads `host` as an address literal by the WHATWG URL rules, so `2130706433`, `0x7f.1` and
+/// `127.1` are all seen as the loopback address they reach.
+priv fn classify_host(host: str) -> HostKind {
+    if host.starts_with("[") {
+        if !host.ends_with("]") { return .Bad }
+        let inner = host[1..host.len() - 1]
+        let ip = std.sys.Ipv6Addr.parse(inner) ?? return .Bad
+        return .Ip(.V6(ip))
+    }
+    let parts = host.split(".")
+    if parts.len() > 1 && parts[parts.len() - 1].len() == 0 { parts.truncate(parts.len() - 1) }
+    let last = parts[parts.len() - 1]
+    let digits = last.len() > 0
+    for i in 0..last.len() { digits = digits && std.text.is_ascii_digit(last.byte(i)) }
+    if !digits && !(last.starts_with("0x") && parse_v4_number(last) is .Some(_)) { return .Name }
+    if parts.len() > 4 { return .Bad }
+    let bits: u64 = 0
+    for i in 0..parts.len() {
+        let .Some(v) = parse_v4_number(parts[i]) else { return .Bad }
+        // The last number fills every byte the earlier ones left.
+        let width: u64 = if i + 1 == parts.len() { 8 * (4 - i) } else { 8 }
+        if v >> width != 0 { return .Bad }
+        bits = bits << width | v
+    }
+    .Ip(.V4(std.sys.Ipv4Addr.from_bits(bits.to_u32())))
+}
+
+/// Percent-encodes the bytes a request line cannot carry (spaces, quotes, non-ASCII).
+priv fn encode_url_bytes(url: str) -> str {
+    let out = std.text.with_capacity(url.len())
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b >= 127 || b == '"' || b == '<' || b == '>' {
+            out.push("%")
+            out.push_hex_u64_upper(b.to_u64(), 2)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+priv fn blocked_address(url: str, ip: std.sys.IpAddr) -> MediaError {
+    MediaError { msg: "image URL $url rejected: ${ip.text()} is not a public address" }
+}
+
+/// Parses `url`, requiring `http(s)` and, unless `allow_private`, refusing a host written as a
+/// non-public address in any notation. The result names a numeric host in canonical form. A host
+/// name still has to pass `resolve_public`.
+pub fn check_url_public(url: str, allow_private: bool) -> http.Url fails { MediaError } {
+    let scheme_end = url.find("://") ?? fail MediaError { msg: "invalid image URL \"$url\"" }
+    let scheme = url[..scheme_end].lower()
+    if scheme != "http" && scheme != "https" {
+        fail MediaError { msg: "image URL $url rejected: unsupported URL scheme \"$scheme\"" }
+    }
+    let parsed = http.parse_url(encode_url_bytes(url)) ?? fail MediaError { msg: "invalid image URL \"$url\"" }
+    match classify_host(parsed.host) {
+        .Name => ()
+        .Bad => fail MediaError { msg: "invalid image URL \"$url\"" }
+        .Ip(ip) => {
+            if !allow_private && !is_public_ip(ip) { fail blocked_address(url, ip) }
+            parsed.host = match ip {
+                .V4(v4) => v4.text()
+                .V6(v6) => "[${v6.text()}]"
+            }
+        }
+    }
+    parsed
+}
+
+/// A failure reported without its cause, so callers cannot use error text to probe the network.
+priv fn fetch_failed(url: str, detail: str) -> MediaError {
+    MediaError { msg: "failed to fetch image URL $url", detail: detail.clone() }
+}
+
+/// The addresses to dial for `host`, refusing it when any of its addresses is not public.
+priv fn resolve_public(url: str, host: str, allow_private: bool) -> Vec<str> needs { std.sys.Dns } fails { MediaError } {
+    let ips: Vec<std.sys.IpAddr> = []
+    if classify_host(host) is .Ip(ip) {
+        ips.push(ip)
+    } else {
+        let answers = std.sys.Dns.resolve(host) ?? fail fetch_failed(url, "cannot resolve $host")
+        for a in answers {
+            ips.push(std.sys.IpAddr.parse(a) ?? fail fetch_failed(url, "$host resolved to unusable address $a"))
+        }
+    }
+    let dial: Vec<str> = []
+    for ip in ips {
+        if !allow_private && !is_public_ip(ip) { fail blocked_address(url, ip) }
+        // `http` can only dial IPv4, so other addresses are checked and then left out.
+        match ip {
+            .V4(v4) => dial.push(v4.text())
+            .V6(v6) => if mapped_v4(v6) is .Some(v4) { dial.push(v4.text()) }
+        }
+    }
+    if dial.len() == 0 { fail fetch_failed(url, "$host has no IPv4 address") }
+    dial
+}
+
+/// Answers every lookup with addresses that were already checked. `http` dials only what its
+/// lookup returns, so a name cannot pass the check and then connect elsewhere.
+priv layer CheckedLookup(move addrs: Vec<str>): http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if addrs.len() == 0 { fail http.FetchError.NoAddress { host: host.clone() } }
+        addrs.clone()
+    }
+}
+
+/// One request to `target`, dialing only `addrs`.
+priv fn fetch_hop(url: str, target: http.Url, move addrs: Vec<str>, left_ms: u64, policy: MediaPolicy) -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { MediaError } {
+    let connect_ms = std.num.min<u64>(FETCH_CONNECT_MS, left_ms)
+    let timeout = http.ClientTimeout { connect_ms, headers_ms: left_ms, total_ms: left_ms, idle_ms: left_ms }
+    let req = http.ClientRequest.get(http.url_text(target))
+        .with_timeout(timeout)
+        .with_max_response_bytes(policy.max_image_bytes)
+        .with_header("User-Agent", "tusk") ?? fail fetch_failed(url, "bad request header")
+    // No proxy is ever used: it would resolve names itself, bypassing the address check.
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: policy.allow_private_addrs }
+    provide { CheckedLookup(move addrs), http.ClientFetch(config) } {
+        try { http.Client.execute(req)? } catch {
+            http.ClientError.Response { kind: .BodyTooLarge { .. }, .. } => {
+                fail MediaError { msg: "image at $url exceeds the ${policy.max_image_bytes}-byte limit" }
+            }
+            e => fail fetch_failed(url, e.describe())
+        }
+    }
+}
+
+/// Downloads the image at `url`: at most `max_image_bytes`, within 20 s, following redirects whose
+/// every hop passes the same address check.
+pub fn fetch_image_url(url: str, policy: MediaPolicy) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { MediaError } {
+    if !policy.allow_remote {
+        fail MediaError {
+            msg: "remote image URLs are disabled on this server (start it with --allow-remote-media); send the image as base64 `data` or a data: URI instead"
+        }
+    }
+    let allow_private = policy.allow_private_addrs
+    let target = check_url_public(url, allow_private)?
+    let deadline = std.sys.Clock.now() + FETCH_TOTAL_MS * 1_000_000
+    for hop in 1..=MAX_REDIRECTS {
+        let addrs = resolve_public(url, target.host, allow_private)?
+        let now = std.sys.Clock.now()
+        // A zero timeout means none to `http`, so anything under 1 ms counts as expired.
+        if now + 1_000_000 > deadline { fail fetch_failed(url, "timed out after $hop requests") }
+        let resp = fetch_hop(url, target, move addrs, (deadline - now) / 1_000_000, policy)?
+        if resp.is_ok() { return std.mem.take(mut resp.body) }
+        let location: Option<str> = if http.is_redirect(resp.status) { resp.header("Location") } else { .None }
+        let .Some(loc) = location else {
+            fail MediaError { msg: "HTTP ${resp.status} ${http.reason(resp.status)} fetching image URL $url" }
+        }
+        let next = http.resolve_location(target, encode_url_bytes(loc)) ?? fail fetch_failed(url, "bad redirect to $loc")
+        target = try { check_url_public(http.url_text(next), allow_private)? } catch {
+            // Name the URL the client sent, whichever hop was refused.
+            MediaError { msg, .. } => fail MediaError { msg: "image URL $url rejected: redirect refused: $msg" }
+        }
+    }
+    fail fetch_failed(url, "too many redirects")
+}
+
+// ---- Loading: files and dispatch ----
+
+/// `path` resolved to a real file path. With a `media_root`, relative paths start there and the
+/// result (after following symlinks) must stay inside it.
+priv fn resolve_local_path(path: str, media_root: Option<str>) -> str needs { std.sys.Fs } fails { MediaError } {
+    let .Some(root) = media_root else { return path.clone() }
+    let base = std.sys.Fs.resolve(root) ?? fail MediaError { msg: "media_root not found: $root" }
+    // An absolute `path` replaces `base`.
+    let full = std.path.join(base, path)
+    let real = std.sys.Fs.resolve(full) ?? fail MediaError { msg: "image path not found: $full" }
+    let inside = if base.ends_with("/") { base.clone() } else { "$base/" }
+    if real != base && !real.starts_with(inside) {
+        fail MediaError { msg: "path \"$path\" escapes media_root $base" }
+    }
+    // `resolve` accepts a missing last component.
+    if !(std.sys.Fs.exists(real) ?? false) { fail MediaError { msg: "image path not found: $full" } }
+    real
+}
+
+/// The encoded bytes of one image, from wherever `src` says and `policy` allows.
+pub fn load_image_bytes(src: MediaSource, policy: MediaPolicy) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { MediaError } {
+    if src.data is .Some(d) { return decode_base64_data(d, policy.max_image_bytes)? }
+    if src.url is .Some(u) {
+        if u.starts_with("data:") { return decode_base64_data(u, policy.max_image_bytes)? }
+        if u.starts_with("http://") || u.starts_with("https://") { return fetch_image_url(u, policy)? }
+        fail MediaError { msg: "unsupported image url scheme: \"$u\"" }
+    }
+    let .Some(p) = src.path else { fail MediaError { msg: "image media item requires one of data, url, or path" } }
+    if !policy.allow_local_paths {
+        fail MediaError { msg: "local paths are disabled on this server; pass a URL or base64 data" }
+    }
+    let resolved = resolve_local_path(p, policy.media_root)?
+    std.sys.Fs.read(resolved) ?? fail MediaError { msg: "failed to read image $resolved" }
+}
+
+/// A video frame given as a string: a `data:` URI, an http(s) URL, or else a local path.
+pub fn MediaSource.from_frame_str(s: str) -> MediaSource {
+    if s.starts_with("data:") || s.starts_with("http://") || s.starts_with("https://") {
+        MediaSource { url: .Some(s.clone()) }
+    } else {
+        MediaSource { path: .Some(s.clone()) }
+    }
+}
+
+/// The optional string at `key`; `.None` when it is absent or null.
+priv fn frame_field(v: std.json.Value, key: str, frame: u64) -> Option<str> fails { MediaError } {
+    let .Some(field) = v.get_view(key) else { return .None }
+    if field.is_null() { return .None }
+    let s = field.as_str() ?? fail MediaError { msg: "video frame $frame is not a valid image reference: $key must be a string" }
+    .Some(s)
+}
+
+/// Reads frame number `frame` of a video item in qev's format: a string, or an object with one of
+/// `path`, `url`, `data` like an image item.
+pub fn MediaSource.from_frame_json(v: std.json.Value, frame: u64) -> MediaSource fails { MediaError } {
+    if v.as_str() is .Some(s) { return MediaSource.from_frame_str(s) }
+    if !v.is_object() {
+        fail MediaError { msg: "video frame $frame must be a string or an object with path, url or data" }
+    }
+    MediaSource {
+        path: frame_field(v, "path", frame)?,
+        url: frame_field(v, "url", frame)?,
+        data: frame_field(v, "data", frame)?,
+    }
+}
+
+priv fn check_frame_count(n: u64) fails { MediaError } {
+    if n == 0 { fail MediaError { msg: "a video item needs a non-empty frames list" } }
+    if n > MAX_VIDEO_FRAMES {
+        fail MediaError { msg: "a video may have at most $MAX_VIDEO_FRAMES frames, got $n" }
+    }
+}
+
+/// The encoded bytes of every frame of a video item, in order.
+pub fn load_video_frames(frames: [MediaSource], policy: MediaPolicy) -> Vec<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { MediaError } {
+    check_frame_count(frames.len())?
+    let out: Vec<Vec<u8>> = Vec.with_capacity(frames.len())
+    for i in 0..frames.len() {
+        out.push(try { load_image_bytes(frames[i], policy)? } catch { e => fail media_context(e, "video frame $i") })
+    }
+    out
+}
+
+// ---- Patch packing ----
+
+/// Rescales (1/255), normalizes and packs resized RGB frames into patches in spatial-merge block
+/// order: `[grid_h/ms, grid_w/ms, ms_h, ms_w, C=3, T, ph, pw]`. Fills `temporal` slots, repeating
+/// the last frame when there are fewer: an image fills every slot with itself. Returns the pixels
+/// and `(grid_h, grid_w)`.
+priv fn pack_patches(
+    frames: [Vec<u8>],
+    temporal: u64,
+    width: u64,
+    height: u64,
+    patch_size: u64,
+    merge_size: u64,
+    mean: [f32; 3],
+    std_dev: [f32; 3],
+) -> (Vec<f32>, u64, u64) {
+    let grid_h = height / patch_size
+    let grid_w = width / patch_size
+    let inv_255: f32 = 1.0f32 / 255.0
+    // Only 256 inputs per channel exist, so normalize each once.
+    let table: Vec<f32> = Vec.with_capacity(768)
+    for c in 0..3u64 {
+        let inv_std: f32 = 1.0f32 / std_dev[c]
+        for v in 0..256u32 { table.push((v.to_f32() * inv_255 - mean[c]) * inv_std) }
+    }
+    let out: Vec<f32> = Vec.with_capacity(grid_h * grid_w * 3 * temporal * patch_size * patch_size)
+    for bh in 0..grid_h / merge_size {
+        for bw in 0..grid_w / merge_size {
+            for mh in 0..merge_size {
+                for mw in 0..merge_size {
+                    let y0 = (bh * merge_size + mh) * patch_size
+                    let x0 = (bw * merge_size + mw) * patch_size
+                    for c in 0..3u64 {
+                        let norm = table.view_of()[c * 256..(c + 1) * 256]
+                        for t in 0..temporal {
+                            let frame = frames[std.num.min<u64>(t, frames.len() - 1)].view_of()
+                            for y in y0..y0 + patch_size {
+                                let from = (y * width + x0) * 3
+                                pack_patch_row(mut out, frame[from..from + patch_size * 3], c, norm)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (move out, grid_h, grid_w)
+}
+
+/// Appends channel `c` of one row of RGB pixels, normalized through `norm`.
+@overflow(wrap)
+priv fn pack_patch_row(mut out: Vec<f32>, row: [u8], c: u64, norm: [f32]) {
+    for x in 0..row.len() / 3 { out.push(norm[row[x * 3 + c].to_u64()]) }
+}
+
+/// Decodes, resizes, normalizes and patchifies an image identically to `Qwen2VLImageProcessor`.
+pub fn preprocess_image_bytes(raw_bytes: [u8], config: ImageProcParams) -> PreprocessedImage fails { MediaError } {
+    let rgb = decode_rgb(raw_bytes)?
+    let factor = config.patch_size * config.merge_size
+    let (dst_h, dst_w) = smart_resize(rgb.h, rgb.w, factor, config.shortest_edge, config.longest_edge)?
+    let frames: Vec<Vec<u8>> = [resize_rgb_bicubic(rgb.pixels, rgb.w, rgb.h, dst_w, dst_h)]
+    let (pixel_values, grid_h, grid_w) = pack_patches(
+        frames, config.temporal_patch_size, dst_w, dst_h, config.patch_size, config.merge_size, config.image_mean, config.image_std,
+    )
+    PreprocessedImage {
+        pixel_values,
+        grid_thw: [1, grid_h, grid_w],
+        num_llm_tokens: (grid_h / config.merge_size) * (grid_w / config.merge_size),
+        content_hash: std.hash.blake3(raw_bytes),
+        is_video: false,
+    }
+}
+
+// ---- Video ----
+
+/// The frame rate a video's timestamps use: qev's `float(fps or 1.0)`.
+pub fn video_fps(fps: Option<f64>) -> f64 fails { MediaError } {
+    let .Some(f) = fps else { return 1.0 }
+    if !(f.is_finite() && f >= 0.0) { fail MediaError { msg: "video fps must be a positive number, got $f" } }
+    if f == 0.0 { 1.0 } else { f }
+}
+
+/// Timestamp of each temporal patch, as transformers' Qwen3VLProcessor computes it for
+/// pre-extracted frames: an odd last frame is repeated, then the first and last frame times of each
+/// patch are averaged.
+pub fn video_timestamps(num_frames: u64, fps: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for p in 0..(num_frames + VIDEO_TEMPORAL_PATCH - 1) / VIDEO_TEMPORAL_PATCH {
+        let first = p * VIDEO_TEMPORAL_PATCH
+        let last = std.num.min<u64>(first + VIDEO_TEMPORAL_PATCH - 1, num_frames - 1)
+        out.push((first.to_f64() / fps + last.to_f64() / fps) / 2.0)
+    }
+    out
+}
+
+/// Python's `f"{x:.1f}"` (round half to even on the exact binary value), used for timestamps.
+pub fn format_seconds(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 1) }
+
+/// Pixel budget of each frame of an `n`-frame video: `max_video_tokens` merged tokens or an even
+/// share of the whole budget, whichever is smaller, but a little over the minimum.
+pub fn cap_pixels_per_frame(n: u64, config: VideoProcParams) -> u64 {
+    let factor = config.patch_size * config.merge_size
+    let cap = std.num.min<u64>(config.max_video_tokens * factor * factor, config.longest_edge / n)
+    std.num.max<u64>(cap, (config.shortest_edge.to_f64() * 1.05).to_u64())
+}
+
+/// Turns a video's encoded frames into one "pseudo-image" per temporal patch (two consecutive
+/// frames, the last one repeated if odd), exactly like transformers' Qwen3VLVideoProcessor with
+/// `cap_pixels_per_frame=True` and `do_sample_frames=False` (qev's settings). The vision tower and
+/// the LLM positions treat each temporal patch as its own `[1, h, w]` grid, so they reuse the
+/// image path unchanged.
+pub fn preprocess_video_frames(frames: [Vec<u8>], config: VideoProcParams) -> Vec<PreprocessedImage> fails { MediaError } {
+    let n = frames.len()
+    check_frame_count(n)?
+    let factor = config.patch_size * config.merge_size
+    let src_w: u64 = 0
+    let src_h: u64 = 0
+    let dst_w: u64 = 0
+    let dst_h: u64 = 0
+    let resized: Vec<Vec<u8>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let rgb = decode_rgb(frames[i])?
+        if i == 0 {
+            src_w = rgb.w
+            src_h = rgb.h
+            let budget = cap_pixels_per_frame(n, config) * n
+            let (h, w) = video_smart_resize(n, src_h, src_w, factor, config.shortest_edge, budget)?
+            dst_h = h
+            dst_w = w
+        } else if rgb.w != src_w || rgb.h != src_h {
+            fail MediaError {
+                msg: "all frames of a video must have the same size: frame 0 is ${src_w}x$src_h, frame $i is ${rgb.w}x${rgb.h}"
+            }
+        }
+        resized.push(resize_rgb_bicubic(rgb.pixels, src_w, src_h, dst_w, dst_h))
+    }
+
+    let out: Vec<PreprocessedImage> = []
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min<u64>(at + VIDEO_TEMPORAL_PATCH, n)
+        let (pixel_values, grid_h, grid_w) = pack_patches(
+            resized.view_of()[at..end], VIDEO_TEMPORAL_PATCH, dst_w, dst_h,
+            config.patch_size, config.merge_size, config.image_mean, config.image_std,
+        )
+        let hasher = std.hash.Blake3.new()
+        hasher.update(b"video-pair")
+        for t in 0..VIDEO_TEMPORAL_PATCH {
+            hasher.update(std.hash.blake3(frames[std.num.min<u64>(at + t, n - 1)]))
+        }
+        out.push(PreprocessedImage {
+            pixel_values,
+            grid_thw: [1, grid_h, grid_w],
+            num_llm_tokens: (grid_h / config.merge_size) * (grid_w / config.merge_size),
+            content_hash: hasher.finish(),
+            is_video: true,
+        })
+        at = end
+    }
+    out
+}
+
+// ---- Vision geometry ----
+
+/// The two bilinear taps of one patch coordinate along one axis of `pos_embed`.
+@derive(Copy)
+priv struct AxisTap { i0: i32, i1: i32, w0: f32, w1: f32 }
+
+/// Taps for the `len` patches of one axis, `align_corners=True`, into `side` positions.
+priv fn axis_taps(len: u64, side: u64) -> Vec<AxisTap> {
+    let max_index = side.to_i64() - 1
+    let side_m1 = (side - 1).to_f32()
+    let denom = std.num.max<u64>(len, 2) - 1
+    let out: Vec<AxisTap> = Vec.with_capacity(len)
+    for p in 0..len {
+        let src: f32 = p.to_f32() * side_m1 / denom.to_f32()
+        let base = src.floor()
+        let i0 = base.to_i64()
+        out.push(AxisTap {
+            i0: std.num.min<i64>(i0, max_index).to_i32(),
+            i1: std.num.min<i64>(i0 + 1, max_index).to_i32(),
+            w0: (1.0f32 - (src - base)).max(0.0),
+            w1: (1.0f32 - (src - (base + 1.0)).abs()).max(0.0),
+        })
+    }
+    out
+}
+
+/// Concatenates `images` and computes `cu_seqlens`, patch coordinates and bilinear `pos_embed`
+/// interpolation taps identically to `transformers/vision_utils.py`.
+pub fn build_vision_batch_meta(images: [PreprocessedImage], spatial_merge_size: u64, num_grid_per_side: u64) -> VisionBatchMeta {
+    let ms = spatial_merge_size
+    let side = num_grid_per_side.to_i32()
+    let total_patches: u64 = 0
+    let total_values: u64 = 0
+    for im in images {
+        total_patches += im.grid_thw[0] * im.grid_thw[1] * im.grid_thw[2]
+        total_values += im.pixel_values.len()
+    }
+    let meta = VisionBatchMeta {
+        total_patches,
+        total_llm_tokens: 0,
+        pixel_values: Vec.with_capacity(total_values),
+        cu_seqlens: [0],
+        vision_pos_ids: Vec.with_capacity(total_patches * 2),
+        interp_indices: Vec.with_capacity(total_patches * 4),
+        interp_weights: Vec.with_capacity(total_patches * 4),
+        grids: Vec.with_capacity(images.len()),
+    }
+    let seqlen: i32 = 0
+    for im in images {
+        let t = im.grid_thw[0]
+        let h = im.grid_thw[1]
+        let w = im.grid_thw[2]
+        meta.grids.push(im.grid_thw)
+        meta.total_llm_tokens += im.num_llm_tokens
+        meta.pixel_values.append_copy(im.pixel_values)
+        let rows = axis_taps(h, num_grid_per_side)
+        let cols = axis_taps(w, num_grid_per_side)
+        for _ in 0..t {
+            seqlen += (h * w).to_i32()
+            meta.cu_seqlens.push(seqlen)
+            for bh in 0..h / ms {
+                for bw in 0..w / ms {
+                    for mh in 0..ms {
+                        for mw in 0..ms {
+                            let row = bh * ms + mh
+                            let col = bw * ms + mw
+                            meta.vision_pos_ids.push(row.to_i32())
+                            meta.vision_pos_ids.push(col.to_i32())
+                            let r = rows[row]
+                            let c = cols[col]
+                            meta.interp_indices.push(r.i0 * side + c.i0)
+                            meta.interp_indices.push(r.i0 * side + c.i1)
+                            meta.interp_indices.push(r.i1 * side + c.i0)
+                            meta.interp_indices.push(r.i1 * side + c.i1)
+                            meta.interp_weights.push(r.w0 * c.w0)
+                            meta.interp_weights.push(r.w0 * c.w1)
+                            meta.interp_weights.push(r.w1 * c.w0)
+                            meta.interp_weights.push(r.w1 * c.w1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    meta
+}
+
+// ---- M-RoPE ----
+
+/// 3D positions of a prefix, one entry per token on each axis.
+@derive(Eq, Show)
+pub struct PrefixMropePositions {
+    pub pos_t: Vec<i32>
+    pub pos_h: Vec<i32>
+    pub pos_w: Vec<i32>
+    /// Added to a later token's index to get its position.
+    pub rope_delta: i32
+}
+
+priv fn mrope_push(mut p: PrefixMropePositions, t: i32, h: i32, w: i32) {
+    p.pos_t.push(t)
+    p.pos_h.push(h)
+    p.pos_w.push(w)
+}
+
+/// Port of `Qwen3_5Model.get_rope_index` for a single prefix. Token types are 0 = text, 1 = image,
+/// 2 = one temporal patch of a video. Every vision run is wrapped in `<|vision_start|>` /
+/// `<|vision_end|>` text tokens, so each contiguous run is exactly one of `image_grids`, which are
+/// in prompt order.
+pub fn compute_prefix_mrope_positions(
+    mm_token_type_ids: [i32],
+    image_grids: [[u64; 3]],
+    spatial_merge_size: u64,
+) -> PrefixMropePositions fails { MediaError } {
+    let p_len = mm_token_type_ids.len()
+    let out = PrefixMropePositions {
+        pos_t: Vec.with_capacity(p_len),
+        pos_h: Vec.with_capacity(p_len),
+        pos_w: Vec.with_capacity(p_len),
+        rope_delta: 0,
+    }
+    if image_grids.len() == 0 {
+        for i in 0..p_len { mrope_push(mut out, i.to_i32(), i.to_i32(), i.to_i32()) }
+        return out
+    }
+
+    let current_pos: i32 = 0
+    let max_pos: i32 = 0
+    let next_grid: u64 = 0
+    let idx: u64 = 0
+    while idx < p_len {
+        let mod_type = mm_token_type_ids[idx]
+        let start = idx
+        while idx < p_len && mm_token_type_ids[idx] == mod_type { idx += 1 }
+        let span = idx - start
+
+        if mod_type == 0 {
+            for d in 0..span.to_i32() { mrope_push(mut out, current_pos + d, current_pos + d, current_pos + d) }
+            current_pos += span.to_i32()
+            max_pos = std.num.max<i32>(max_pos, current_pos - 1)
+        } else if mod_type == 1 || mod_type == 2 {
+            if next_grid == image_grids.len() {
+                fail MediaError { msg: "more vision runs in mm_token_type_ids than vision grids" }
+            }
+            let t = image_grids[next_grid][0]
+            let grid_h = image_grids[next_grid][1]
+            let grid_w = image_grids[next_grid][2]
+            next_grid += 1
+            let h = grid_h / spatial_merge_size
+            let w = grid_w / spatial_merge_size
+            if t * h * w != span {
+                fail MediaError { msg: "image token run len $span != grid [$t, $grid_h, $grid_w] merged ($t*$h*$w)" }
+            }
+            for it in 0..t.to_i32() {
+                for ih in 0..h.to_i32() {
+                    for iw in 0..w.to_i32() { mrope_push(mut out, current_pos + it, current_pos + ih, current_pos + iw) }
+                }
+            }
+            let longest = std.num.max<u64>(h, w).to_i32()
+            max_pos = std.num.max<i32>(max_pos, current_pos + std.num.max<i32>(t.to_i32(), longest) - 1)
+            current_pos += longest
+        } else {
+            fail MediaError { msg: "unsupported mm_token_type_id $mod_type" }
+        }
+    }
+    out.rope_delta = max_pos + 1 - p_len.to_i32()
+    out
+}

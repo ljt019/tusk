@@ -1,0 +1,85 @@
+/// What the HTTP server needs from an inference engine: its identity, and a service that answers
+/// decisions.
+namespace tusk
+
+/// How a request's question branches run after the shared prefix (qev's `--fork-mode`).
+@derive(Copy, Eq, Show)
+pub enum ForkMode {
+    /// Measure `Batched` against `Sequential` at startup and use `Batched` if they agree.
+    Auto
+    /// All branches packed into ragged suffix batches.
+    Batched
+    /// One forward per branch.
+    Sequential
+}
+
+@derive(Eq, Show)
+pub struct EngineInfo {
+    pub model_path: str
+    pub model_type: str
+    pub gpu_arch: str
+    pub quant_mode: str
+    pub fp8_outer_vec: bool
+    pub cpu_embed: bool
+    pub multimodal: bool
+    pub attention: str
+    pub readout: str
+    pub calibration: str
+    pub resident_vram_bytes: u64
+    pub scratch_vram_bytes: u64
+    pub prefix_pool_bytes: u64
+    /// Total fixed VRAM owned by this engine instance (weights + scratch + cuBLAS + prefix pool +
+    /// driver/context overhead).
+    pub vram_budget_bytes: u64
+    pub gpu_memory_utilization: f64
+    pub num_quantized_layers: u64
+    /// Resolved fork mode: "batched" or "sequential".
+    pub fork_mode: str
+    /// Batched-vs-sequential difference measured by `ForkMode.Auto`.
+    pub fork_max_abs_diff: Option<f64>
+}
+
+/// Why the engine refused or failed a call.
+@derive(Eq, Show)
+pub struct BackendError {
+    pub msg: str
+}
+
+pub struct DecisionReply {
+    pub response: SystemOneResponse
+    /// Timing and cache details, sent to the client as `qev`.
+    pub meta: std.json.Value
+}
+
+/// The engine behind the server. Calls arrive from many threads at once and may block.
+pub shareable service DecisionBackend {
+    fn engine_info() -> EngineInfo;
+    /// Messages waiting for the GPU worker.
+    fn queue_depth() -> u64;
+    /// Fails when the GPU worker no longer answers.
+    fn worker_stats() -> MetricsWorkerInfo fails { BackendError };
+    /// Answers `req`, averaging over `debias` option orders. `debug` asks for more in `meta`.
+    fn decide(req: SystemOneRequest, debias: u64, debug: bool) -> DecisionReply fails { BackendError };
+}
+
+/// Every name a request may use for the served model: `jev-latest`, `model_name` with its part
+/// after the last `/` and that part's stem before the first `-`, `raw_model` (the model as given on
+/// the command line), and `extra_aliases`, trimmed.
+pub fn build_model_aliases(model_name: str, raw_model: str, extra_aliases: [str]) -> Set<str> {
+    let aliases: Set<str> = Set.new()
+    aliases.insert("jev-latest")
+    aliases.insert(model_name.clone())
+    aliases.insert(raw_model.clone())
+    let start = if (try model_name.rfind("/")) is .Ok(slash) { slash + 1 } else { 0 }
+    let short = model_name[start..].clone()
+    if !short.is_empty() {
+        let stem = short[..short.find("-") ?? 0].clone()
+        if !stem.is_empty() { aliases.insert(stem) }
+        aliases.insert(short)
+    }
+    for alias in extra_aliases {
+        let name = alias.trim()
+        if !name.is_empty() { aliases.insert(name) }
+    }
+    aliases
+}

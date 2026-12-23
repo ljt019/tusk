@@ -1,0 +1,520 @@
+/// Normalization: zero-centered RMSNorm (+ residual add, + per-token FP8/INT8 quantization), gated
+/// RMSNorm, LayerNorm, and the bf16 add and bias-add helpers.
+namespace tusk_kernels
+
+/// The largest INT8 or FP8 value a `quant_mode` stores.
+pub fn quant_max(mode: i32) -> f32 {
+    if mode == QUANT_FP8 { FP8_E4M3_MAX } else { INT8_MAX_F }
+}
+
+/// The scale that maps a row whose largest magnitude is `amax` onto `[-qmax, qmax]`.
+pub fn quant_scale(amax: f32, qmax: f32) -> f32 needs { GpuDev } {
+    fmaxf(amax, 0.000000000001) * (1.0 / qmax)
+}
+
+/// Zeroes padding row `row` (in `[M, M_pad)`) of a quantized output and its scale.
+@overflow(wrap)
+pub fn zero_pad_row(p_q: u64, p_scales: u64, row: i32, h: i32) needs { GpuDev } {
+    if tid() == 0 {
+        st_f32(p_scales, row.to_u64(), 0.0)
+    }
+    let q_row = p_q + row.to_u64() * h.to_u64()
+    let i = tid()
+    if (h & 7) == 0 {
+        while i < h >> 3 {
+            st2_u8(q_row, i.to_u64() * 8, 0, 0)
+            i += ntid()
+        }
+    } else {
+        while i < h {
+            st_u8(q_row, i.to_u64(), 0)
+            i += ntid()
+        }
+    }
+}
+
+/// The 8 bf16 values of one 16-byte vector, as f32.
+pub fn unpack8(v: U32x4) -> [f32; 8] {
+    [lo_bf(v.a), hi_bf(v.a), lo_bf(v.b), hi_bf(v.b), lo_bf(v.c), hi_bf(v.c), lo_bf(v.d), hi_bf(v.d)]
+}
+
+/// Rounds 8 values to bf16, as one 16-byte vector.
+pub fn pack8(v: [f32; 8]) -> U32x4 needs { GpuDev } {
+    U32x4 {
+        a: pack_bf2(v[0], v[1]),
+        b: pack_bf2(v[2], v[3]),
+        c: pack_bf2(v[4], v[5]),
+        d: pack_bf2(v[6], v[7]),
+    }
+}
+
+/// `sum + v[0]^2 + .. + v[7]^2`, adding the squares in pairs.
+@overflow(wrap)
+priv fn add_squares8(sum: f32, v: [f32; 8]) -> f32 needs { GpuDev } {
+    let out = sum
+    for p in 0u64..4 {
+        unroll()
+        out += v[2 * p] * v[2 * p] + v[2 * p + 1] * v[2 * p + 1]
+    }
+    out
+}
+
+/// The largest of `amax` and the magnitudes in `v`.
+@overflow(wrap)
+pub fn amax8(amax: f32, v: [f32; 8]) -> f32 needs { GpuDev } {
+    let out = amax
+    for p in 0u64..4 {
+        unroll()
+        out = fmaxf(out, fmaxf(f32_abs(v[2 * p]), f32_abs(v[2 * p + 1])))
+    }
+    out
+}
+
+/// Quantizes 8 values and stores them at byte `at`, a multiple of 8.
+pub fn store_q8(mode: i32, q_row: u64, at: u64, v: [f32; 8], inv_scale: f32) needs { GpuDev } {
+    let q = quantize_pack8(mode, v, inv_scale)
+    st2_u8(q_row, at, q.a, q.b)
+}
+
+/// Stores one quantized value (FP8 e4m3 or INT8) of `y * inv_scale`, clamped to the range.
+pub fn store_q1(mode: i32, q_row: u64, i: i32, y: f32, inv_scale: f32) needs { GpuDev } {
+    if mode == QUANT_FP8 {
+        let v = clamp(y * inv_scale, FP8_E4M3_MAX)
+        st_u8(q_row, i.to_u64(), (to_e4m3x2(v, 0.0) & 0xff).to_u8())
+    } else {
+        let v = clamp(y * inv_scale, INT8_MAX_F)
+        st_i8(q_row, i.to_u64(), f2i_rn(v).to_i8())
+    }
+}
+
+/// `(x * inv_rms) * (1 + w)`.
+priv fn scale_zc(x: f32, inv_rms: f32, w: f32) -> f32 {
+    (x * inv_rms) * (1.0 + w)
+}
+
+/// out = bf16((x * rsqrt(mean(x^2) + eps)) * (1 + w)), with an optional fused residual add
+/// (`residual += delta` in place) and per-token quantization; also zeroes padding rows
+/// `[M, M_pad)` of the quantized output. Grid M_pad, block 256.
+@overflow(wrap)
+pub fn rmsnorm_zc_fused_kernel(
+    p_residual: u64,
+    p_delta: u64,
+    p_weight: u64,
+    p_out_bf16: u64,
+    p_out_q: u64,
+    p_out_scales: u64,
+    m: i32,
+    m_pad: i32,
+    h: i32,
+    eps: f32,
+    quant_mode: i32,
+) needs { GpuDev } {
+    let row = bid_x()
+    if row >= m_pad {
+        return
+    }
+    if row >= m {
+        if quant_mode != QUANT_BF16 {
+            zero_pad_row(p_out_q, p_out_scales, row, h)
+        }
+        return
+    }
+    let red = smem_alloc(0, 32 * 4)
+    let roff = row.to_u64() * h.to_u64()
+    let r_row = p_residual + roff * 2
+    let d_row = p_delta + roff * 2
+    let o_row = p_out_bf16 + roff * 2
+    let q_row = p_out_q + roff
+    let add_delta = p_delta != 0
+    let store_bf16 = p_out_bf16 != 0
+
+    // One pass in registers for H <= 6144: 256 threads hold up to 24 values each.
+    if (h & 7) == 0 && h <= 6144 && ntid() == 256 {
+        let vec = h >> 3
+        let regs: [[f32; 8]; 3] = [[0.0; 8]; 3]
+        let sum_sq: f32 = 0.0
+        for u in 0u64..3 {
+            unroll()
+            let idx = tid() + u.to_i32() * 256
+            if idx < vec {
+                let at = idx.to_u64() * 8
+                let r = unpack8(ld4_u16(r_row, at))
+                if add_delta {
+                    let d = unpack8(ld4_u16(d_row, at))
+                    for i in 0u64..8 {
+                        unroll()
+                        r[i] = r[i] + d[i]
+                    }
+                    let sum = pack8(r)
+                    r = unpack8(sum)
+                    st4_u16(r_row, at, sum)
+                }
+                sum_sq = add_squares8(sum_sq, r)
+                regs[u] = r
+            }
+        }
+
+        let inv_rms = rsqrtf(block_sum(sum_sq, red) / h.to_f32() + eps)
+
+        let amax: f32 = 0.0
+        for u in 0u64..3 {
+            unroll()
+            let idx = tid() + u.to_i32() * 256
+            if idx < vec {
+                let at = idx.to_u64() * 8
+                let w = unpack8(ld4_u16(p_weight, at))
+                let y: [f32; 8] = [0.0; 8]
+                for i in 0u64..8 {
+                    unroll()
+                    y[i] = scale_zc(regs[u][i], inv_rms, w[i])
+                }
+                let packed = pack8(y)
+                if quant_mode != QUANT_BF16 {
+                    regs[u] = unpack8(packed)
+                    amax = amax8(amax, regs[u])
+                }
+                if store_bf16 {
+                    st4_u16(o_row, at, packed)
+                }
+            }
+        }
+        if quant_mode == QUANT_BF16 {
+            return
+        }
+
+        let scale = quant_scale(block_max(amax, red), quant_max(quant_mode))
+        let inv_scale = 1.0 / scale
+        if tid() == 0 {
+            st_f32(p_out_scales, row.to_u64(), scale)
+        }
+        for u in 0u64..3 {
+            unroll()
+            let idx = tid() + u.to_i32() * 256
+            if idx < vec {
+                store_q8(quant_mode, q_row, idx.to_u64() * 8, regs[u], inv_scale)
+            }
+        }
+        return
+    }
+
+    // Any other H.
+    let sum_sq: f32 = 0.0
+    let i = tid()
+    while i < h {
+        let at = i.to_u64()
+        let x = bf(ld_u16(r_row, at))
+        if add_delta {
+            let s = to_bf(x + bf(ld_u16(d_row, at)))
+            st_u16(r_row, at, s)
+            x = bf(s)
+        }
+        sum_sq += x * x
+        i += ntid()
+    }
+    let inv_rms = rsqrtf(block_sum(sum_sq, red) / h.to_f32() + eps)
+
+    let amax: f32 = 0.0
+    i = tid()
+    while i < h {
+        let at = i.to_u64()
+        let y = to_bf(scale_zc(bf(ld_u16(r_row, at)), inv_rms, bf(ld_u16(p_weight, at))))
+        if store_bf16 {
+            st_u16(o_row, at, y)
+        }
+        amax = fmaxf(amax, f32_abs(bf(y)))
+        i += ntid()
+    }
+    if quant_mode == QUANT_BF16 {
+        return
+    }
+    let scale = quant_scale(block_max(amax, red), quant_max(quant_mode))
+    let inv_scale = 1.0 / scale
+    if tid() == 0 {
+        st_f32(p_out_scales, row.to_u64(), scale)
+    }
+    i = tid()
+    while i < h {
+        let at = i.to_u64()
+        let y = if store_bf16 {
+            bf(ld_u16(o_row, at))
+        } else {
+            round_bf(scale_zc(bf(ld_u16(r_row, at)), inv_rms, bf(ld_u16(p_weight, at))))
+        }
+        store_q1(quant_mode, q_row, i, y, inv_scale)
+        i += ntid()
+    }
+}
+
+/// Quantizes a row of `h` bf16 values at `y_row`. Each call reads one memory space, so a kernel
+/// whose row can be in shared or global memory calls this once for each.
+@overflow(wrap)
+priv fn quantize_bf16_row(mode: i32, y_row: u64, q_row: u64, h: i32, inv_scale: f32) needs { GpuDev } {
+    let i = tid()
+    if (h & 7) == 0 {
+        while i < h >> 3 {
+            let at = i.to_u64() * 8
+            store_q8(mode, q_row, at, unpack8(ld4_u16(y_row, at)), inv_scale)
+            i += ntid()
+        }
+    } else {
+        while i < h {
+            store_q1(mode, q_row, i, bf(ld_u16(y_row, i.to_u64())), inv_scale)
+            i += ntid()
+        }
+    }
+}
+
+/// Qwen3_5RMSNormGated: per-head RMSNorm with a plain `weight` (not 1 + w), times SiLU(z), plus
+/// optional per-token quantization, staged in shared memory when H <= 6144. Grid M_pad, block 256.
+@overflow(wrap)
+pub fn rmsnorm_gated_quant_kernel(
+    p_x: u64,
+    p_z: u64,
+    p_weight: u64,
+    p_out_bf16: u64,
+    p_out_q: u64,
+    p_out_scales: u64,
+    m: i32,
+    m_pad: i32,
+    num_v_heads: i32,
+    head_v_dim: i32,
+    eps: f32,
+    quant_mode: i32,
+) needs { GpuDev } {
+    let row = bid_x()
+    if row >= m_pad {
+        return
+    }
+    let h = num_v_heads * head_v_dim
+    if row >= m {
+        if quant_mode != QUANT_BF16 {
+            zero_pad_row(p_out_q, p_out_scales, row, h)
+        }
+        return
+    }
+    let red = smem_alloc(0, 32 * 4)
+    let s_y = smem_alloc(1, 6144 * 2)
+    let roff = row.to_u64() * h.to_u64()
+    let x_row = p_x + roff * 2
+    let z_row = p_z + roff * 2
+    let o_row = p_out_bf16 + roff * 2
+    let use_smem = quant_mode != QUANT_BF16 && h <= 6144
+
+    // Each warp takes whole heads, so a head's mean is one warp's sum.
+    let lane = tid() & 31
+    let amax: f32 = 0.0
+    let head = tid() >> 5
+    while head < num_v_heads {
+        let base = head * head_v_dim
+        let sq: f32 = 0.0
+        let d = lane
+        while d < head_v_dim {
+            let x = bf(ld_u16(x_row, (base + d).to_u64()))
+            sq += x * x
+            d += 32
+        }
+        let inv_rms = rsqrtf(warp_sum(sq) / head_v_dim.to_f32() + eps)
+        d = lane
+        while d < head_v_dim {
+            let at = (base + d).to_u64()
+            let normed = round_bf(bf(ld_u16(x_row, at)) * inv_rms)
+            let w = bf(ld_u16(p_weight, d.to_u64()))
+            let z = bf(ld_u16(z_row, at))
+            let y = to_bf(round_bf(w * normed) * silu(z))
+            if p_out_bf16 != 0 {
+                st_u16(o_row, at, y)
+            }
+            if use_smem {
+                st_u16(s_y, at, y)
+            }
+            amax = fmaxf(amax, f32_abs(bf(y)))
+            d += 32
+        }
+        head += ntid() >> 5
+    }
+    if quant_mode == QUANT_BF16 {
+        return
+    }
+
+    // `block_max` has two barriers, so every warp sees all of `s_y` after it.
+    let scale = quant_scale(block_max(amax, red), quant_max(quant_mode))
+    let inv_scale = 1.0 / scale
+    if tid() == 0 {
+        st_f32(p_out_scales, row.to_u64(), scale)
+    }
+    let q_row = p_out_q + roff
+    if use_smem {
+        quantize_bf16_row(quant_mode, s_y, q_row, h, inv_scale)
+    } else {
+        quantize_bf16_row(quant_mode, o_row, q_row, h, inv_scale)
+    }
+}
+
+/// LayerNorm with weight and bias (vision blocks, H = 1152 and 4608). Grid M, block 256.
+@overflow(wrap)
+pub fn layernorm_bf16_kernel(
+    p_x: u64,
+    p_weight: u64,
+    p_bias: u64,
+    p_out: u64,
+    m: i32,
+    h: i32,
+    eps: f32,
+) needs { GpuDev } {
+    let row = bid_x()
+    if row >= m {
+        return
+    }
+    let red = smem_alloc(0, 32 * 4)
+    let roff = row.to_u64() * h.to_u64()
+    let x_row = p_x + roff * 2
+    let o_row = p_out + roff * 2
+    let by_vec = (h & 7) == 0
+    let vec = h >> 3
+
+    let sum: f32 = 0.0
+    let i = tid()
+    if by_vec {
+        while i < vec {
+            let x = unpack8(ld4_u16(x_row, i.to_u64() * 8))
+            for p in 0u64..4 {
+                unroll()
+                sum += x[2 * p] + x[2 * p + 1]
+            }
+            i += ntid()
+        }
+    } else {
+        while i < h {
+            sum += bf(ld_u16(x_row, i.to_u64()))
+            i += ntid()
+        }
+    }
+    let mean = block_sum(sum, red) / h.to_f32()
+
+    let var_sum: f32 = 0.0
+    i = tid()
+    if by_vec {
+        while i < vec {
+            let x = unpack8(ld4_u16(x_row, i.to_u64() * 8))
+            for j in 0u64..8 {
+                unroll()
+                x[j] = x[j] - mean
+            }
+            var_sum = add_squares8(var_sum, x)
+            i += ntid()
+        }
+    } else {
+        while i < h {
+            let d = bf(ld_u16(x_row, i.to_u64())) - mean
+            var_sum += d * d
+            i += ntid()
+        }
+    }
+    let inv_std = rsqrtf(block_sum(var_sum, red) / h.to_f32() + eps)
+
+    i = tid()
+    if by_vec {
+        while i < vec {
+            let at = i.to_u64() * 8
+            let x = unpack8(ld4_u16(x_row, at))
+            let w = unpack8(ld4_u16(p_weight, at))
+            let b = unpack8(ld4_u16(p_bias, at))
+            for j in 0u64..8 {
+                unroll()
+                x[j] = (x[j] - mean) * inv_std * w[j] + b[j]
+            }
+            st4_u16(o_row, at, pack8(x))
+            i += ntid()
+        }
+    } else {
+        while i < h {
+            let at = i.to_u64()
+            let n = (bf(ld_u16(x_row, at)) - mean) * inv_std
+            st_u16(o_row, at, to_bf(n * bf(ld_u16(p_weight, at)) + bf(ld_u16(p_bias, at))))
+            i += ntid()
+        }
+    }
+}
+
+/// dst[i] = bf16(dst[i] + src[i]) over `n` values. Grid ceil(n / 256), block 256.
+@overflow(wrap)
+pub fn add_inplace_bf16_kernel(p_dst: u64, p_src: u64, n: i64) needs { GpuDev } {
+    let i = bid_x().to_i64() * ntid().to_i64() + tid().to_i64()
+    if i < n {
+        let at = i.to_u64()
+        st_u16(p_dst, at, to_bf(bf(ld_u16(p_dst, at)) + bf(ld_u16(p_src, at))))
+    }
+}
+
+/// x[m, :] += bias, 8 columns per thread. Grid (M, ceil(N/8/256)), block 256.
+@overflow(wrap)
+pub fn add_bias_bf16_vec8_kernel(p_x: u64, p_bias: u64, m: i32, n: i32) needs { GpuDev } {
+    let row = bid_x()
+    let col8 = bid_y() * ntid() + tid()
+    if row >= m || col8 >= n >> 3 {
+        return
+    }
+    let col = col8.to_u64() * 8
+    let at = row.to_u64() * n.to_u64() + col
+    let x = unpack8(ld4_u16(p_x, at))
+    let b = unpack8(ld4_u16(p_bias, col))
+    for i in 0u64..8 {
+        unroll()
+        x[i] = x[i] + b[i]
+    }
+    st4_u16(p_x, at, pack8(x))
+}
+
+/// x[m, n] += bias[n]. Grid (M, ceil(N/256)), block 256.
+@overflow(wrap)
+pub fn add_bias_bf16_scalar_kernel(p_x: u64, p_bias: u64, m: i32, n: i32) needs { GpuDev } {
+    let row = bid_x()
+    let col = bid_y() * ntid() + tid()
+    if row >= m || col >= n {
+        return
+    }
+    let at = row.to_u64() * n.to_u64() + col.to_u64()
+    st_u16(p_x, at, to_bf(bf(ld_u16(p_x, at)) + bf(ld_u16(p_bias, col.to_u64()))))
+}
+
+/// Calls every kernel of `norm.blood`, `quant.blood`, `rope.blood` and `mlp.blood`, so that one
+/// call from `main` puts all of them in the fatbin.
+pub fn touch_core_kernels() needs { GpuDev } {
+    rmsnorm_zc_fused_kernel(0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0)
+    rmsnorm_gated_quant_kernel(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0)
+    layernorm_bf16_kernel(0, 0, 0, 0, 0, 0, 0.0)
+    add_inplace_bf16_kernel(0, 0, 0)
+    add_bias_bf16_vec8_kernel(0, 0, 0, 0)
+    add_bias_bf16_scalar_kernel(0, 0, 0, 0)
+
+    quantize_rows_fp8_kernel(0, 0, 0, 0, 0)
+    quantize_tokens_fp8_kernel(0, 0, 0, 0, 0, 0)
+    hadamard_quantize_rows_int8_kernel(0, 0, 0, 0, 0, 0, 0)
+    hadamard4096x1_quantize_rows_int8_kernel(0, 0, 0, 0, 0)
+    hadamard4096x2_quantize_rows_int8_kernel(0, 0, 0, 0, 0)
+    hadamard4096x3_quantize_rows_int8_kernel(0, 0, 0, 0, 0)
+    hadamard2048x1_quantize_rows_int8_kernel(0, 0, 0, 0, 0)
+    hadamard2048x3_quantize_rows_int8_kernel(0, 0, 0, 0, 0)
+    hadamard1024x5_quantize_rows_int8_kernel(0, 0, 0, 0, 0)
+    hadamard1024_multi_quantize_rows_int8_kernel(0, 0, 0, 0, 0, 0)
+    dequant_i32_to_bf16_vec4_kernel(0, 0, 0, 0, 0, 0)
+    dequant_f32_to_bf16_vec4_kernel(0, 0, 0, 0, 0, 0)
+    dequant_i32_to_bf16_scalar_kernel(0, 0, 0, 0, 0, 0)
+    dequant_f32_to_bf16_scalar_kernel(0, 0, 0, 0, 0, 0)
+
+    attn_qkv_prep_kernel(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0)
+    attn_qkv_prep_ragged_kernel(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0)
+    vision_pos_embed_add_kernel(0, 0, 0, 0, 0, 0)
+    vision_qkv_rope_kernel(0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+    swiglu_quant_kernel(0, 0, 0, 0, 0, 0, 0, 0)
+    gelu_tanh_bias_vec8_kernel(0, 0, 0, 0)
+    gelu_exact_bias_vec8_kernel(0, 0, 0, 0)
+    gelu_tanh_bias_scalar_kernel(0, 0, 0, 0)
+    gelu_exact_bias_scalar_kernel(0, 0, 0, 0)
+    embed_gather_bf16_kernel(0, 0, 0, 0, 0, 0)
+    scatter_vision_embeds_kernel(0, 0, 0, 0, 0)
+    gather_final_norm_f32_kernel(0, 0, 0, 0, 0, 0, 0, 0.0)
+    slot_readout_f32_kernel(0, 0, 0, 0, 0, 0)
+    f32_to_bf16_kernel(0, 0, 0)
+}

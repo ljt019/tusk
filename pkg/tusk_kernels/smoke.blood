@@ -1,0 +1,229 @@
+/// Small kernels that use every device operation once, so a toolchain or lowering problem shows up
+/// here rather than inside a model kernel.
+namespace tusk_kernels
+
+/// Shared memory, both block reductions, unrolled register arrays and the INT8/FP8 packing.
+/// `out_q[row, :] = quantize(rmsnorm(x[row, :]))` for rows of 8 values per thread.
+@overflow(wrap)
+pub fn rmsnorm_smoke_kernel(p_x: u64, p_out: u64, p_scale: u64, rows: i32, eps: f32, mode: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let row = bid_x()
+    if row >= rows {
+        return
+    }
+    let red = smem_alloc(0, 32 * 4)
+    let h = ntid() * 8
+    let x_row = p_x + (row * h).to_u64() * 2
+    let at = tid().to_u64() * 8
+    let xv = ld4_u16(x_row, at)
+    let words: [u32; 4] = [xv.a, xv.b, xv.c, xv.d]
+    let vals: [f32; 8] = [0.0; 8]
+    let sum_sq: f32 = 0.0
+    for p in 0u64..4 {
+        unroll()
+        vals[2 * p] = lo_bf(words[p])
+        vals[2 * p + 1] = hi_bf(words[p])
+        sum_sq += vals[2 * p] * vals[2 * p] + vals[2 * p + 1] * vals[2 * p + 1]
+    }
+    let inv_rms = rsqrtf(block_sum(sum_sq, red) / h.to_f32() + eps)
+    let amax: f32 = 0.0
+    for i in 0u64..8 {
+        unroll()
+        vals[i] = round_bf(vals[i] * inv_rms)
+        amax = fmaxf(amax, f32_abs(vals[i]))
+    }
+    amax = block_max(amax, red)
+    let qmax = if mode == QUANT_FP8 { FP8_E4M3_MAX } else { INT8_MAX_F }
+    let scale = fmaxf(amax, 0.000000000001) * (1.0 / qmax)
+    if tid() == 0 {
+        st_f32(p_scale, row.to_u64(), scale)
+    }
+    let q = quantize_pack8(mode, vals, 1.0 / scale)
+    st2_u8(p_out + (row * h).to_u64(), at, q.a, q.b)
+}
+
+/// Every math function: `p_out[f, i] = f(p_x[i])`.
+@overflow(wrap)
+pub fn math_smoke_kernel(p_x: u64, p_out: u64, n: i64) needs { GpuDev } {
+    let i = bid_x().to_i64() * ntid().to_i64() + tid().to_i64()
+    if i >= n {
+        return
+    }
+    let at = i.to_u64()
+    let count = n.to_u64()
+    let x = ld_f32(p_x, at)
+    let ys: [f32; 12] = [
+        expf(x),
+        ln_1pf(x),
+        erff(x),
+        tanhf(x),
+        sin_approx(x),
+        cos_approx(x),
+        rsqrtf(x),
+        sqrtf(f32_abs(x)),
+        silu(x),
+        sigmoid(x),
+        softplus(x),
+        round_bf(x),
+    ]
+    for f in 0u64..12 {
+        unroll()
+        st_f32(p_out, f * count + at, ys[f])
+    }
+}
+
+/// Every load and store shape, a table of global pointers, and a dynamic shared array beside a
+/// static one.
+@overflow(wrap)
+pub fn memory_smoke_kernel(p_ptrs: u64, p_out: u64, n: i32) needs { GpuDev } {
+    let i = tid()
+    let at = i.to_u64()
+    if i >= n || bid_y() != 0 || bid_z() != 0 {
+        return
+    }
+    let src = ld_u64(p_ptrs, 0)
+    let bytes = smem_alloc(0, 1024)
+    let wide = smem_dynamic()
+    st_u8(bytes, at, ld_u8(src, at))
+    sync()
+    let peer = (i ^ 1).to_u64()
+    let a = ld_i8(bytes, peer).to_i32() + ld_i32(src, at)
+    st4_u8(wide, at * 16, ld4_u8(src, at * 16))
+    sync()
+    let v = ld4_f32(wide, peer * 4)
+    st4_f32(p_out, at * 4, F32x4 { a: v.a + a.to_f32(), ..v })
+    let u = ld_u32_at_u16(src, at * 2) + ld_u32(src, at)
+    let out2 = ld_u64(p_ptrs, 1)
+    st_u32_at_u16(out2, at * 2, shuffle_xor_u32(u, 1))
+    st_i32(out2, at + 1024, nbid_x() + nbid_y())
+    st_u16(out2, at + 4096, ld_u16(src, at))
+    st_i8(out2, at + 16384, a.to_i8())
+    st_u32(out2, at + 8192, f32_to_bits(f32_from_bits(u)))
+    st_u64(out2, at + 8192, at)
+    st4_u16(out2, at * 8 + 65536, ld4_u16(src, at * 8))
+}
+
+/// One bf16 tensor-core step: `S = Q @ K^T` from shared memory, then `O = S @ V`.
+@overflow(wrap)
+pub fn cuda_mma_bf16_smoke_kernel(p_q: u64, p_kv: u64, p_out: u64) needs { GpuDev } {
+    launch_bounds(32, 4)
+    let lane = tid().to_u64()
+    let s_kv = smem_alloc(0, 16 * 264 * 2)
+    for r in 0u64..16 {
+        unroll()
+        let idx = lane + r * 32
+        st4_u16(s_kv, (idx >> 5) * 264 + (idx & 31) * 8, ld4_u16(p_kv, idx * 8))
+    }
+    sync()
+    let q: [U32x4; 2] = [ld4_u16(p_q, lane * 8), ld4_u16(p_q, (lane + 32) * 8)]
+    let acc: [F32x4; 4] = [F32X4_ZERO; 4]
+    for nb in 0u64..4 {
+        unroll()
+        for kc in 0u64..2 {
+            unroll()
+            let at = (lane & 7) * 264 + kc * 16 + ((lane >> 3) & 1) * 8 + nb * 32
+            mma_m16n8k16_f32_bf16(mut acc[nb], q[kc], ldmatrix_x2(s_kv + at * 2))
+        }
+    }
+    let pa = U32x4 {
+        a: pack_bf2(acc[0].a, acc[0].b),
+        b: pack_bf2(acc[0].c, acc[0].d),
+        c: pack_bf2(acc[1].a, acc[1].b),
+        d: pack_bf2(acc[1].c, acc[1].d),
+    }
+    for db in 0u64..4 {
+        unroll()
+        let out = F32X4_ZERO
+        mma_m16n8k16_f32_bf16(mut out, pa, ldmatrix_x2_trans(s_kv + ((lane & 15) * 264 + db * 8) * 2))
+        st4_f32(p_out, (db * 32 + lane) * 4, out)
+    }
+}
+
+/// A 16x16 GEMM over 8-bit operands with a two-stage `cp.async` pipeline, as `gemm_w8a8` runs it.
+@overflow(wrap)
+priv fn mma_8bit_smoke(p_x: u64, p_w: u64, p_y: u64, k: i32, fp8: bool) needs { GpuDev } {
+    launch_bounds(32, 1)
+    let t = tid().to_u32()
+    let lane = t & 31
+    let a_base = smem_to_u32(smem_dynamic())
+    let b_base = a_base + 2 * 16 * 64
+    let tiles = k.to_u32() >> 6
+    let iacc: [[I32x4; 2]; 1] = [[I32X4_ZERO; 2]; 1]
+    let facc: [[F32x4; 2]; 1] = [[F32X4_ZERO; 2]; 1]
+    let kt: u32 = 0
+    while kt < tiles {
+        let stage = (kt & 1) * 16 * 64
+        for r in 0u32..2 {
+            unroll()
+            let i = t + r * 32
+            let row = i >> 2
+            let off = (row * k.to_u32() + kt * 64 + (i & 3) * 16).to_u64()
+            let dst = stage + row * 64 + (((i & 3) ^ ((row >> 1) & 3)) << 4)
+            cp_async16(a_base + dst, p_x + off, true)
+            cp_async16(b_base + dst, p_w + off, row < 16)
+        }
+        cp_async_commit_group()
+        cp_async_wait_group(0)
+        sync()
+        for kk in 0u32..2 {
+            unroll()
+            let row = lane & 15
+            let chunk = (kk * 2 + (lane >> 4)) ^ ((row >> 1) & 3)
+            let a = ldmatrix_x4_shared_u32(a_base + stage + row * 64 + (chunk << 4))
+            let b_row = (lane & 7) + (lane >> 4) * 8
+            let b_chunk = (kk * 2 + ((lane >> 3) & 1)) ^ ((b_row >> 1) & 3)
+            let b = ldmatrix_x4_shared_u32(b_base + stage + b_row * 64 + (b_chunk << 4))
+            let bs: [U32x2; 2] = [U32x2 { a: b.a, b: b.b }, U32x2 { a: b.c, b: b.d }]
+            for j in 0u64..2 {
+                unroll()
+                if fp8 {
+                    mma_m16n8k32_f32_e4m3(mut facc[0][j], a, bs[j])
+                } else {
+                    mma_m16n8k32_s32_s8(mut iacc[0][j], a, bs[j])
+                }
+            }
+        }
+        sync()
+        kt += 1
+    }
+    for j in 0u64..2 {
+        unroll()
+        let i = iacc[0][j]
+        let out = if fp8 { facc[0][j] } else { F32x4 { a: i.a.to_f32(), b: i.b.to_f32(), c: i.c.to_f32(), d: i.d.to_f32() } }
+        st_u32(p_y, (j * 64 + lane.to_u64() * 2), pack_bf2(out.a, out.b))
+        st_u32(p_y, (j * 64 + lane.to_u64() * 2 + 1), pack_bf2(out.c, out.d))
+    }
+}
+
+pub fn cuda_gemm_w8a8_i8_smoke(p_x: u64, p_w: u64, p_y: u64, k: i32) needs { GpuDev } {
+    mma_8bit_smoke(p_x, p_w, p_y, k, false)
+}
+
+pub fn cuda_gemm_w8a8_f8_smoke(p_x: u64, p_w: u64, p_y: u64, k: i32) needs { GpuDev } {
+    mma_8bit_smoke(p_x, p_w, p_y, k, true)
+}
+
+/// One bf16 and one INT8 WMMA step from LDS.
+@overflow(wrap)
+pub fn rocm_wmma_smoke_kernel(p_x: u64, p_out: u64) needs { GpuDev } {
+    launch_bounds(32, 1)
+    let lane = tid().to_u64()
+    let lds = smem_alloc(0, 32 * 32)
+    st4_u16(lds, lane * 8, ld4_u16(p_x, lane * 8))
+    sync()
+    let row = lane & 15
+    let v = ld4_u16(lds, row * 8)
+    let frag = U16X16_ZERO
+    let words: [u32; 4] = [v.a, v.b, v.c, v.d]
+    for i in 0u64..8 {
+        unroll()
+        frag.v[2 * i] = words[i >> 1].to_u16()
+        frag.v[2 * i + 1] = (words[i >> 1] >> 16).to_u16()
+    }
+    let f = wmma_f32_bf16(frag, frag, F32X8_ZERO)
+    let n = wmma_i32_i8(v, v, I32X8_ZERO)
+    for i in 0u64..8 {
+        unroll()
+        st_f32(p_out, lane * 8 + i, f.v[i] + n.v[i].to_f32())
+    }
+}

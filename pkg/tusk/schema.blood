@@ -1,0 +1,398 @@
+namespace tusk
+
+pub const MAX_CHOICE_OPTIONS: u64 = 255
+pub const MAX_SCORE_LEVELS: u64 = 10
+
+/// Why a request was refused.
+@derive(Eq)
+pub enum SchemaError {
+    EmptyQuestions
+    EmptyChoice { qid: str }
+    TooManyChoiceOptions { qid: str, count: u64 }
+    EmptyScore { qid: str }
+    TooManyScoreLevels { qid: str, count: u64 }
+    /// The body is not JSON, or not a request.
+    Malformed { why: str }
+}
+
+pub fn SchemaError.message(e: SchemaError) -> str {
+    match e {
+        .EmptyQuestions => "at least one question is required",
+        .EmptyChoice(qid) =>
+            "choice question ${std.json.encode(qid)} needs at least one option in criteria",
+        .TooManyChoiceOptions { qid, count } =>
+            "choice question ${std.json.encode(qid)} has $count options, maximum is $MAX_CHOICE_OPTIONS",
+        .EmptyScore(qid) =>
+            "score question ${std.json.encode(qid)} needs at least one level in criteria",
+        .TooManyScoreLevels { qid, count } =>
+            "score question ${std.json.encode(qid)} has $count levels, maximum is $MAX_SCORE_LEVELS",
+        .Malformed(why) => why.clone(),
+    }
+}
+
+/// What "yes" and "no" mean for a `Noul` question; `.None` keeps the default wording.
+pub struct NoulCriteria {
+    pub yes: Option<std.json.Value> = .None
+    pub no: Option<std.json.Value> = .None
+}
+
+/// One question about the state. Options and levels keep the order they were written in.
+pub enum Question {
+    Noul { instructions: Option<std.json.Value>, criteria: Option<NoulCriteria> }
+    Choice { instructions: Option<std.json.Value>, criteria: Vec<(str, std.json.Value)> }
+    Score { instructions: Option<std.json.Value>, criteria: Vec<std.json.Value> }
+}
+
+pub fn Question.kind(q: Question) -> str {
+    match q {
+        .Noul { .. } => "noul",
+        .Choice { .. } => "choice",
+        .Score { .. } => "score",
+    }
+}
+
+pub enum MediaItem {
+    Image { path: Option<str>, url: Option<str>, data: Option<str> }
+    Video { frames: Vec<std.json.Value>, fps: Option<f64> }
+}
+
+pub struct SystemOneRequest {
+    pub state: std.json.Value
+    pub model: str
+    /// By question id, in the order written.
+    pub questions: Vec<(str, Question)>
+    pub media: Vec<MediaItem>
+}
+
+/// Parses a request body. Limits on questions and options are `validate`'s to check.
+pub fn SystemOneRequest.from_json(body: [u8]) -> SystemOneRequest fails { SchemaError } {
+    let options = std.json.ParseOptions { surrogates: .Reject }
+    let doc = match move (try std.json.Doc.parse_bytes_with(body, options)) {
+        .Ok(doc) => doc,
+        .Err(e) => fail malformed("invalid JSON: ${e.format_in(body)}"),
+    }
+    let root = doc.root()
+    if !root.is_object() { fail malformed("the request must be a JSON object") }
+    let state: std.json.Value = if root.get("state") is .Some(n) { read_json_value(n)? } else { .Null }
+    let model = if root.get("model") is .Some(n) {
+        n.as_str() ?? { fail malformed("model must be a string") }
+    } else {
+        "jev-latest"
+    }
+    let .Some(asked) = root.get("questions") else { fail malformed("missing field `questions`") }
+    if !asked.is_object() { fail malformed("questions must be an object") }
+    let questions: Vec<(str, Question)> = []
+    let fields = asked.fields()
+    while fields.next(asked) is .Some(f) {
+        let qid = f.key_str()
+        let question = read_question(qid, f.value)?
+        questions.push((qid, question))
+    }
+    let media: Vec<MediaItem> = []
+    if present(root, "media") is .Some(list) {
+        if !list.is_array() { fail malformed("media must be a list") }
+        let items = list.elems()
+        while items.next(list) is .Some(item) { media.push(read_media_item(item, media.len() + 1)?) }
+    }
+    SystemOneRequest { state, model, questions: keep_last_fields(move questions), media }
+}
+
+pub fn SystemOneRequest.validate(r: SystemOneRequest) fails { SchemaError } {
+    if r.questions.is_empty() { fail SchemaError.EmptyQuestions }
+    for entry in r.questions {
+        let count = match entry.1 {
+            .Noul { .. } => 1,
+            .Choice { criteria, .. } => criteria.len(),
+            .Score { criteria, .. } => criteria.len(),
+        }
+        match entry.1 {
+            .Noul { .. } => {}
+            .Choice { .. } => {
+                if count == 0 { fail SchemaError.EmptyChoice { qid: entry.0.clone() } }
+                if count > MAX_CHOICE_OPTIONS {
+                    fail SchemaError.TooManyChoiceOptions { qid: entry.0.clone(), count }
+                }
+            }
+            .Score { .. } => {
+                if count == 0 { fail SchemaError.EmptyScore { qid: entry.0.clone() } }
+                if count > MAX_SCORE_LEVELS {
+                    fail SchemaError.TooManyScoreLevels { qid: entry.0.clone(), count }
+                }
+            }
+        }
+    }
+}
+
+priv fn malformed(why: str) -> SchemaError { SchemaError.Malformed { why: why.clone() } }
+
+/// Field `key` of `n`, with `null` read as absent.
+priv fn present(n: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { n } {
+    let .Some(field) = n.get(key) else { return .None }
+    if field.is_null() { .None } else { .Some(field) }
+}
+
+priv fn read_optional(n: std.json.DocNode, key: str) -> Option<std.json.Value> fails { SchemaError } {
+    if present(n, key) is .Some(field) { .Some(read_json_value(field)?) } else { .None }
+}
+
+priv fn read_question(qid: str, n: std.json.DocNode) -> Question fails { SchemaError } {
+    let kind = if n.get("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    let instructions = read_optional(n, "instructions")?
+    let criteria = present(n, "criteria")
+    match kind {
+        "noul" => {
+            let .Some(c) = criteria else { return .Noul { instructions, criteria: .None } }
+            if !c.is_object() { fail malformed("criteria of noul question $qid must be an object") }
+            let meaning = NoulCriteria { yes: read_optional(c, "true")?, no: read_optional(c, "false")? }
+            .Noul { instructions, criteria: .Some(meaning) }
+        }
+        "choice" => {
+            let .Some(c) = criteria else { fail malformed("choice question $qid needs criteria") }
+            if !c.is_object() { fail malformed("criteria of choice question $qid must be an object") }
+            .Choice { instructions, criteria: read_json_fields(c)? }
+        }
+        "score" => {
+            let .Some(c) = criteria else { fail malformed("score question $qid needs criteria") }
+            if !c.is_array() { fail malformed("criteria of score question $qid must be a list") }
+            .Score { instructions, criteria: read_json_elems(c)? }
+        }
+        _ => fail malformed("question $qid needs a type of noul, choice or score"),
+    }
+}
+
+priv fn read_optional_str(n: std.json.DocNode, key: str) -> Option<str> fails { SchemaError } {
+    let .Some(field) = present(n, key) else { return .None }
+    let .Some(text) = field.as_str() else { fail malformed("media $key must be a string") }
+    .Some(text)
+}
+
+priv fn read_media_item(n: std.json.DocNode, number: u64) -> MediaItem fails { SchemaError } {
+    let kind = if n.get("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    match kind {
+        "image" => .Image {
+            path: read_optional_str(n, "path")?
+            url: read_optional_str(n, "url")?
+            data: read_optional_str(n, "data")?
+        },
+        "video" => {
+            let .Some(frames) = present(n, "frames") else { fail malformed("media $number needs frames") }
+            if !frames.is_array() { fail malformed("frames of media $number must be a list") }
+            let fps: Option<f64> = .None
+            if present(n, "fps") is .Some(rate) {
+                fps = rate.as_f64()
+                if fps is .None { fail malformed("fps of media $number must be a number") }
+            }
+            .Video { frames: read_json_elems(frames)?, fps }
+        }
+        _ => fail malformed("media $number needs a type of image or video"),
+    }
+}
+
+/// `n` as serde_json holds it, so that it prints the same: a repeated key keeps its first place
+/// and its last value, and a number outside `f64` is refused.
+priv fn read_json_value(n: std.json.DocNode) -> std.json.Value fails { SchemaError } {
+    match n.kind() {
+        .Object => {
+            let object = std.json.object()
+            for entry in read_json_fields(n)? { object.push(entry.0, entry.1) }
+            object.finish()
+        }
+        .Array => {
+            let items = read_json_elems(n)?
+            .List(move items.items)
+        }
+        .Number => {
+            let x = n.as_f64() ?? std.f64.INFINITY
+            if !x.is_finite() { fail malformed("number out of range") }
+            if n.raw_bytes() == b"-0" { return .Number(std.json.Number { text: "-0.0" }) }
+            n.to_value()
+        }
+        _ => n.to_value(),
+    }
+}
+
+priv fn read_json_elems(n: std.json.DocNode) -> Vec<std.json.Value> fails { SchemaError } {
+    let items: Vec<std.json.Value> = []
+    let elems = n.elems()
+    while elems.next(n) is .Some(item) { items.push(read_json_value(item)?) }
+    items
+}
+
+priv fn read_json_fields(n: std.json.DocNode) -> Vec<(str, std.json.Value)> fails { SchemaError } {
+    let entries: Vec<(str, std.json.Value)> = []
+    let fields = n.fields()
+    while fields.next(n) is .Some(f) { entries.push((f.key_str(), read_json_value(f.value)?)) }
+    keep_last_fields(move entries)
+}
+
+/// Drops repeated keys, keeping each key's first place and last value. Sorts rather than hashes,
+/// since the keys come from the request.
+priv fn keep_last_fields<T>(move entries: Vec<(str, T)>) -> Vec<(str, T)> {
+    let order = Vec.from_fn(entries.len()) { i => i }
+    order.sort_by { a, b =>
+        let by_key = entries[a].0.cmp(entries[b].0)
+        if by_key is .Equal { a.cmp(b) } else { by_key }
+    }
+    let first: u64 = 0
+    let repeated: Vec<u64> = []
+    for i in 1..order.len() {
+        if entries[order[i]].0 != entries[order[first]].0 {
+            first = i
+            continue
+        }
+        // Later repeats come later in `order`, so the last one wins the first place.
+        entries.swap(order[first], order[i])
+        repeated.push(order[i])
+    }
+    if repeated.is_empty() { return entries }
+    repeated.sort()
+    let kept: Vec<(str, T)> = Vec.with_capacity(entries.len() - repeated.len())
+    let skip: u64 = 0
+    let at: u64 = 0
+    for entry in move entries {
+        if skip < repeated.len() && repeated[skip] == at {
+            skip += 1
+        } else {
+            kept.push(entry)
+        }
+        at += 1
+    }
+    kept
+}
+
+/// Probabilities are keyed by option or level, in the order asked.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "lowercase")
+pub enum Answer {
+    Noul { noul: f64 }
+    Choice { choice: str, probabilities: Map<str, f64>, confidence: f64 }
+    Score {
+        score: f64
+        legend: Map<str, std.json.Value>
+        probabilities: Map<str, f64>
+        confidence: f64
+    }
+}
+
+@derive(std.Json, Copy, Eq)
+pub struct Usage {
+    pub input_tokens: u64
+    pub output_tokens: u64
+}
+
+@derive(std.Json)
+pub struct SystemOneResponse {
+    pub model: str
+    pub answers: Map<str, Answer>
+    pub usage: Usage
+}
+
+@derive(std.Json, Eq)
+pub struct ModelMetadata {
+    pub name: str
+    pub description: str
+    pub release_date: str
+}
+
+@derive(std.Json, Eq)
+pub struct ModelMetadataList {
+    pub models: Vec<ModelMetadata>
+}
+
+// Exact math ported from OneJev qev/calibrate.py and qev/answers.py.
+
+pub fn softmax(logits: [f64], temperature: f64) -> Vec<f64> {
+    let top = std.f64.NEG_INFINITY
+    for x in logits { top = std.f64.max(top, x / temperature) }
+    let weights: Vec<f64> = Vec.with_capacity(logits.len())
+    for x in logits { weights.push((x / temperature - top).exp()) }
+    normalize_probs(weights)
+}
+
+/// `probs` scaled to sum to 1, or uniform when their sum is not a positive number.
+priv fn normalize_probs(probs: [f64]) -> Vec<f64> {
+    let total: f64 = 0.0
+    for p in probs { total += p }
+    let out: Vec<f64> = Vec.with_capacity(probs.len())
+    let usable = total > 0.0 && total.is_finite()
+    for p in probs { out.push(if usable { p / total } else { 1.0 / probs.len().to_f64() }) }
+    out
+}
+
+/// Index of the first largest probability.
+priv fn first_peak(probs: [f64]) -> u64 {
+    let best: u64 = 0
+    for i in 1..probs.len() {
+        if probs[i] > probs[best] { best = i }
+    }
+    best
+}
+
+pub fn round6(x: f64) -> f64 { (x * 1_000_000.0).round() / 1_000_000.0 }
+
+/// How far the peak stands above uniform: 0 at uniform, 1 at certainty.
+pub fn choice_confidence(probs: [f64]) -> f64 {
+    if probs.len() <= 1 { return 1.0 }
+    let p = normalize_probs(probs)
+    let uniform = 1.0 / p.len().to_f64()
+    let peak: f64 = 0.0
+    for x in p { peak = std.f64.max(peak, x) }
+    (peak - uniform) / (1.0 - uniform)
+}
+
+/// 1 minus the mean distance from the most likely level, relative to a uniform spread's mean
+/// distance from the center.
+pub fn score_confidence(probs: [f64]) -> f64 {
+    if probs.len() <= 1 { return 1.0 }
+    let p = normalize_probs(probs)
+    let mode = first_peak(p).to_f64()
+    let center = (p.len().to_f64() - 1.0) / 2.0
+    let distance: f64 = 0.0
+    let spread: f64 = 0.0
+    for i in 0..p.len() {
+        distance += p[i] * (i.to_f64() - mode).abs()
+        spread += (i.to_f64() - center).abs()
+    }
+    std.f64.max(1.0 - distance / (spread / p.len().to_f64()), 0.0)
+}
+
+pub fn expected_score(probs: [f64]) -> f64 {
+    let p = normalize_probs(probs)
+    let sum: f64 = 0.0
+    for i in 0..p.len() { sum += i.to_f64() * p[i] }
+    sum
+}
+
+pub fn make_noul(p_yes: f64) -> Answer {
+    let p = if p_yes < 0.0 { 0.0 } else if p_yes > 1.0 { 1.0 } else { p_yes }
+    .Noul { noul: round6(p) }
+}
+
+/// The answer to a choice among `options`, whose probabilities are `probs`.
+pub fn make_choice(options: Vec<str>, probs: [f64]) -> Answer requires options.len() == probs.len() && !options.is_empty() {
+    let p = normalize_probs(probs)
+    let probabilities: Map<str, f64> = Map.with_capacity(options.len())
+    for i in 0..options.len() { probabilities.insert(options[i].clone(), round6(p[i])) }
+    .Choice {
+        choice: options[first_peak(p)].clone()
+        probabilities
+        confidence: round6(choice_confidence(p))
+    }
+}
+
+/// The answer to a rating on `levels`, whose probabilities are `probs`.
+pub fn make_score(levels: Vec<std.json.Value>, probs: [f64]) -> Answer requires levels.len() == probs.len() {
+    let p = normalize_probs(probs)
+    let legend: Map<str, std.json.Value> = Map.with_capacity(levels.len())
+    let probabilities: Map<str, f64> = Map.with_capacity(levels.len())
+    for i in 0..levels.len() {
+        legend.insert("$i", levels[i].clone())
+        probabilities.insert("$i", round6(p[i]))
+    }
+    .Score {
+        score: round6(expected_score(p))
+        legend
+        probabilities
+        confidence: round6(score_confidence(p))
+    }
+}

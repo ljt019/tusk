@@ -1,0 +1,289 @@
+namespace tusk
+
+// CPU only: `run_verify` and `run_bench` themselves need a loaded model.
+
+/// The preprocessed image behind a `data:` URI, loaded the way the engine loads request media.
+priv fn vft_preprocess(uri: str) -> PreprocessedImage
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+    } fails { MediaError } {
+    let raw = load_image_bytes(MediaSource { data: .Some(uri.clone()) }, MediaPolicy { max_image_bytes: 1 << 20 })?
+    let rgb = decode_rgb(raw)?
+    // Uniform before any resizing.
+    for i in 0..rgb.w * rgb.h { assert rgb.pixels.view_of()[i * 3..i * 3 + 3] == [235, 25, 25] }
+    preprocess_image_bytes(raw, ImageProcParams {})?
+}
+
+test "a solid png loads as uniform pixels" {
+    provide { std.sys.Host } {
+        for size in [32u32, 224] {
+            let uri = make_solid_png_data_uri(size, size, [235, 25, 25])?
+            assert uri.starts_with("data:image/png;base64,")
+            let p = vft_preprocess(uri)?
+            // Both sizes are below the smallest area, so both are scaled up to 256x256.
+            assert p.grid_thw == [1, 16, 16] && p.num_llm_tokens == 64 && !p.is_video
+            assert p.pixel_values.len() == 256 * 1536
+            // A patch holds all of its R, then G, then B: two time slots of 16x16 each.
+            let (red, dark) = ((235.0f32 / 255.0 - 0.5) * 2.0, (25.0f32 / 255.0 - 0.5) * 2.0)
+            let worst: f32 = 0.0
+            for i in 0..p.pixel_values.len() {
+                let want = if i % 1536 < 512 { red } else { dark }
+                worst = std.f32.maximum(worst, (p.pixel_values[i] - want).abs())
+            }
+            assert worst < 0.000_001
+        }
+    }
+}
+
+test "the colour request holds its image inline" {
+    let r = sample_color_request()?
+    r.validate()?
+    assert r.media.len() == 1
+    assert r.media[0] is .Image { data: .Some(_), url: .None, path: .None }
+    let .Choice { criteria, .. } = r.questions[0].1 else { fail NotFound {} }
+    assert [c.0.clone() for c in criteria] == ["red", "blue", "green"]
+    assert criteria[1].1.as_str() == .Some("The image is predominantly bright blue")
+}
+
+priv const VFT_ORACLE: str = r#"[
+ {
+  "name": "full",
+  "request": {
+    "model": "elephant-1", "state": {"k": "v"},
+    "questions": {
+      "n": {"type": "noul", "instructions": "Yes?"},
+      "c": {"type": "choice", "criteria": {"b": "B", "a": "A"}},
+      "s": {"type": "score", "criteria": ["lo", "hi"]}
+    }
+  },
+  "debias": 2,
+  "expected_slot_logits": [[1.5, -2], [0.25, 1e1], []],
+  "expected_answers": {
+    "n": {"type": "noul", "noul": 0.75},
+    "c": {"type": "choice", "choice": "b", "probabilities": {"b": 0.9, "a": 0.1}, "confidence": 0.8},
+    "s": {"type": "score", "score": 1, "legend": {"0": "lo", "1": "hi"}, "probabilities": {"0": 0.0, "1": 1}, "confidence": 1.0}
+  },
+  "meta": {"engine": "qev.engine.DecisionEngine", "device": "cpu"}
+ },
+ {"name": "short", "request": {"state": "s", "questions": {"q": {"type": "noul"}}}},
+ {"name": "null", "request": {"state": "s", "questions": {"q": {"type": "noul"}}}, "expected_answers": null}
+]"#
+
+test "an oracle case with every field" {
+    let cases = parse_oracle_cases(VFT_ORACLE)?
+    assert cases.len() == 3
+    let c = cases[0]
+    assert c.name == "full" && c.debias == 2
+    c.request.validate()?
+    assert c.request.model == "elephant-1"
+    assert [q.0.clone() for q in c.request.questions] == ["n", "c", "s"]
+    let logits: Vec<Vec<f64>> = [[1.5, -2.0], [0.25, 10.0], []]
+    assert c.expected_slot_logits == logits
+    let .Some(answers) = c.expected_answers else { fail NotFound {} }
+    assert answers.keys() == ["n", "c", "s"]
+    assert answers.get_view("n") is .Some(.Noul { noul }) && noul == 0.75
+    let .Some(.Choice { choice, probabilities, confidence }) = answers.get_view("c") else { fail NotFound {} }
+    assert choice == "b" && confidence == 0.8
+    assert probabilities.keys() == ["b", "a"] && probabilities.get("a")? == 0.1
+    let .Some(.Score { score, legend, probabilities: levels, .. }) = answers.get_view("s") else { fail NotFound {} }
+    assert score == 1.0 && levels.get("1")? == 1.0
+    assert legend.get("1")?.as_str() == .Some("hi")
+}
+
+test "an oracle case with only the required fields" {
+    let cases = parse_oracle_cases(VFT_ORACLE)?
+    for i in 1..3u64 {
+        assert cases[i].debias == 1
+        assert cases[i].expected_slot_logits.is_empty()
+        assert cases[i].expected_answers is .None
+        assert cases[i].request.questions.len() == 1
+    }
+    assert parse_oracle_cases("[]")?.is_empty()
+}
+
+priv fn vft_oracle_error(text: str) -> str {
+    try {
+        let _ = parse_oracle_cases(text)?
+        ""
+    } catch { EngineError { msg } => msg }
+}
+
+test "malformed oracles are refused" {
+    let ok = "\"name\":\"a\",\"request\":{\"state\":1,\"questions\":{\"q\":{\"type\":\"noul\"}}}"
+    assert vft_oracle_error("[{$ok}]") == ""
+    assert vft_oracle_error("[{").starts_with("invalid oracle JSON: ")
+    assert vft_oracle_error("{$ok}") == "the oracle must be a JSON list of cases"
+    assert vft_oracle_error("[{$ok},7]") == "oracle case 1: a case must be an object"
+    assert vft_oracle_error("[{\"name\":\"a\"}]") == "oracle case 0: missing field `request`"
+    assert vft_oracle_error("[{\"request\":{}}]") == "oracle case 0: missing field `name`"
+    assert vft_oracle_error("[{\"name\":\"a\",\"request\":{}}]") == "oracle case 0: request: missing field `questions`"
+    assert vft_oracle_error("[{$ok,\"debias\":-1}]") == "oracle case 0: debias must be a whole number"
+    assert vft_oracle_error("[{$ok,\"expected_slot_logits\":[1]}]") == "oracle case 0: expected_slot_logits must be a list of lists"
+    assert vft_oracle_error("[{$ok,\"expected_slot_logits\":[[\"x\"]]}]") == "oracle case 0: expected_slot_logits must hold numbers"
+    assert vft_oracle_error("[{$ok,\"expected_answers\":{\"q\":{\"type\":\"essay\"}}}]").starts_with("oracle case 0: expected_answers: ")
+}
+
+test "percentiles take the nearest rank" {
+    assert percentile([], 50.0) == 0.0
+    assert percentile([7.0], 95.0) == 7.0
+    let xs: Vec<f64> = [1.0, 2.0, 3.0, 4.0]
+    // Rank 1.5 rounds up.
+    assert percentile(xs, 50.0) == 3.0
+    assert percentile(xs, 0.0) == 1.0 && percentile(xs, 95.0) == 4.0 && percentile(xs, 100.0) == 4.0
+}
+
+test "argmax takes the first largest value" {
+    assert argmax([]) == 0
+    assert argmax([-3.0, 2.0, 2.0, 1.0]) == 1
+    assert argmax([std.f64.NAN, -1.0]) == 1
+    assert argmax([std.f64.NAN, std.f64.NAN]) == 0
+}
+
+test "answers differ by their largest probability difference" {
+    assert (answer_prob_diff(make_noul(0.25), make_noul(0.75)) - 0.5).abs() < 1e-12
+    let a = make_choice(["x", "y", "z"], [0.5, 0.25, 0.25])
+    let b = make_choice(["z", "y", "x"], [0.125, 0.25, 0.625])
+    assert (answer_prob_diff(a, b) - 0.125).abs() < 1e-12
+    assert answer_prob_diff(a, a) == 0.0
+    // An option that only one answer has does not count.
+    assert answer_prob_diff(a, make_choice(["w"], [1.0])) == 0.0
+    let levels: Vec<std.json.Value> = [.Str("lo"), .Str("hi")]
+    let s = make_score(levels, [0.25, 0.75])
+    assert (answer_prob_diff(s, make_score(levels, [0.75, 0.25])) - 0.5).abs() < 1e-12
+    assert answer_prob_diff(a, s) == 1.0 && answer_prob_diff(s, a) == 1.0
+    assert answer_prob_diff(make_noul(0.5), a) == 1.0 && answer_prob_diff(a, make_noul(0.5)) == 1.0
+    assert answer_prob_diff(.Noul { noul: std.f64.NAN }, make_noul(0.5)).is_nan()
+}
+
+test "logit differences keep NaN and refuse other shapes" {
+    assert row_diff([1.0, 2.0], [1.5, 2.0]) == 0.5
+    assert row_diff([], []) == 0.0
+    // A later, larger difference does not hide the NaN.
+    assert row_diff([std.f64.NAN, 9.0], [0.0, 0.0]).is_nan()
+    assert row_diff([std.f64.INFINITY], [std.f64.INFINITY]).is_nan()
+    assert row_diff([1.0], [1.0, 2.0]) == std.f64.INFINITY
+    let one: Vec<Vec<f64>> = [[1.0]]
+    let two: Vec<Vec<f64>> = [[1.0], [3.0]]
+    assert rows_diff(one, two) == std.f64.INFINITY
+    assert rows_diff(two, two) == 0.0
+}
+
+test "synthetic states have a sentence per 24 words" {
+    for (words, repeats) in [(0u64, 1u64), (23, 1), (80, 3), (350, 14), (1200, 50)] {
+        let text = build_synthetic_state(words).get("ticket_history")?.as_str() ?? ""
+        assert text.starts_with("[log 000] Customer account #91827 reported")
+        assert text.ends_with("credit reversal. ")
+        assert text.split("[log ").len() == repeats + 1
+        assert text.contains("[log ${zero_pad(repeats - 1, 3)}] ")
+    }
+}
+
+test "numbered questions cycle through the kinds" {
+    let r = ask_elephant(.Str("s"), build_n_questions(16))
+    r.validate()?
+    assert r.questions.len() == 16
+    assert [r.questions[i].0.clone() for i in 0..4] == ["q_noul_0", "q_choice_1", "q_score_2", "q_noul_3"]
+    assert [r.questions[i].1.kind() for i in 0..4] == ["noul", "choice", "score", "noul"]
+    let .Choice { instructions, criteria } = r.questions[13].1 else { fail NotFound {} }
+    assert instructions is .Some(.Str(text)) && text == "Check #13: Route this ticket."
+    assert [c.0.clone() for c in criteria] == ["billing", "tech", "sales", "other"]
+    assert build_n_questions(0).is_empty()
+}
+
+test "the large choice has 30 options and one that fits" {
+    let r = sample_large_choice_request(30)
+    r.validate()?
+    assert r.model == "elephant-1" && r.media.is_empty() && r.questions.len() == 1
+    assert r.questions[0].0 == "fine_route"
+    let .Choice { criteria, .. } = r.questions[0].1 else { fail NotFound {} }
+    assert criteria.len() == 30
+    assert criteria[0].0 == "category_00" && criteria[29].0 == "category_29"
+    assert criteria[27].0 == "duplicate_charge_refund"
+    assert criteria[26].1.as_str() == .Some("Unrelated internal workflow category number 26")
+}
+
+test "slot logits come out of debug metadata" {
+    let meta = std.json.Value.parse(r#"{
+        "prefix_cache_hit": true, "prefix_tokens": 123,
+        "diagnostics": {
+            "b": {"allowed_token_mass": 0.5, "slot_logits": [[1.5, -2], [null, 3.0]]},
+            "none": {"allowed_token_mass": null},
+            "a": {"slot_logits": [[0.25]]}
+        }}"#)?
+    let got = extract_slot_logits_from_meta(meta)
+    assert [g.0.clone() for g in got] == ["b", "a"]
+    assert got[0].1.len() == 2 && got[0].1[0] == [1.5, -2.0]
+    assert got[0].1[1].len() == 2 && got[0].1[1][0].is_nan() && got[0].1[1][1] == 3.0
+    assert got[1].1.len() == 1 && got[1].1[0] == [0.25]
+    assert allowed_mass(meta, "b") == 0.5
+    assert allowed_mass(meta, "none").is_nan() && allowed_mass(meta, "gone").is_nan()
+    assert cache_hit_of(meta) && prefix_tokens_of(meta) == 123
+    // The null is a NaN, so even the same metadata fails a tolerance check.
+    assert !(meta_logit_diff(meta, meta) <= CACHE_LOGIT_TOL)
+
+    let bare = std.json.Value.parse("{}")?
+    assert extract_slot_logits_from_meta(bare).is_empty()
+    assert !cache_hit_of(bare) && prefix_tokens_of(bare) == 0
+    // Nothing to compare is not agreement.
+    assert meta_logit_diff(bare, bare) == std.f64.INFINITY
+}
+
+priv fn vft_meta(qid: str, logits: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("{\"diagnostics\":{\"$qid\":{\"slot_logits\":$logits}}}")?
+}
+
+test "metadata differs by its largest logit difference" {
+    let a = vft_meta("q", "[[1.0,2.0],[3.0]]")?
+    assert meta_logit_diff(a, a) == 0.0
+    assert meta_logit_diff(a, vft_meta("q", "[[1.0,2.5],[2.0]]")?) == 1.0
+    assert meta_logit_diff(a, vft_meta("q", "[[1.0,2.0]]")?) == std.f64.INFINITY
+    assert meta_logit_diff(a, vft_meta("r", "[[1.0,2.0],[3.0]]")?) == std.f64.INFINITY
+}
+
+test "an oracle case is compared by logits, probabilities and argmax" {
+    let case = OracleCase {
+        name: "c",
+        request: ask_elephant(.Str("s"), build_n_questions(1)),
+        expected_slot_logits: [[0.0, 1.0], [2.0, 0.0]],
+    }
+    let none: Map<str, Answer> = Map.new()
+    let same = compare_oracle_case(case, case.expected_slot_logits, none)
+    assert same.logit == 0.0 && same.prob == 0.0 && same.argmax_ok
+
+    let flipped: Vec<Vec<f64>> = [[0.0, 1.0], [2.0, 2.5]]
+    let d = compare_oracle_case(case, flipped, none)
+    assert d.logit == 2.5 && !d.argmax_ok
+    assert (d.prob - (softmax([2.0, 0.0], 1.0)[0] - softmax([2.0, 2.5], 1.0)[0])).abs() < 1e-12
+
+    let fewer: Vec<Vec<f64>> = [[0.0, 1.0]]
+    assert compare_oracle_case(case, fewer, none).logit == std.f64.INFINITY
+    let broken: Vec<Vec<f64>> = [[0.0, 1.0], [std.f64.NAN, 0.0]]
+    assert compare_oracle_case(case, broken, none).logit.is_nan()
+
+    // Without expected logits only the answers count.
+    let want: Map<str, Answer> = Map.new()
+    want.insert("q", make_noul(0.5))
+    want.insert("unasked", make_noul(0.0))
+    case.expected_slot_logits = []
+    case.expected_answers = .Some(want)
+    let got: Map<str, Answer> = Map.new()
+    got.insert("q", make_noul(0.75))
+    let e = compare_oracle_case(case, flipped, got)
+    assert e.logit == 0.0 && e.prob == 0.25 && e.argmax_ok
+}
+
+test "report lines" {
+    assert oracle_line("text_mixed_3q", OracleDiff { logit: 0.125, prob: 0.0625 }, true)
+        == "[PASS] text_mixed_3q                max|Δlogit|=0.1250  max|Δprob|=0.0625  argmax_ok=true"
+    assert oracle_line("x", OracleDiff { logit: std.f64.INFINITY, argmax_ok: false }, false).starts_with("[FAIL] x ")
+    assert pad_fixed(3.14159, 7, 2) == "   3.14"
+    let row: Vec<f64> = [1.0, -2.5]
+    assert std.text.show(row) == "[1.0, -2.5]"
+    provide { std.sys.Stdio.Capture } {
+        let failed: Vec<str> = []
+        report("one")?
+        report_failure(mut failed, "two")?
+        assert failed == ["two"]
+        assert std.sys.Stdio.Capture.stdout_text()? == "one\n  FAILED: two\n"
+    }
+}

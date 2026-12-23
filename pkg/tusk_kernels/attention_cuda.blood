@@ -1,0 +1,371 @@
+/// Attention on CUDA's bf16 tensor cores: `mma.sync m16n8k16` fed by `ldmatrix`.
+///
+/// A warp owns 16 query rows. With `t4 = lane & 3`, a lane holds row `lane >> 2` and the row 8
+/// after it, at the two columns `2 * t4` and `2 * t4 + 1` of every 8. The scores `S = Q @ K^T` and
+/// the probabilities `P` have that layout in registers, so `P` goes straight into `O += P @ V` as
+/// operand A.
+namespace tusk_kernels
+
+/// What differs between the head dimensions.
+@derive(Copy)
+priv struct TcShape {
+    /// The head dimension, and the row stride of a tile in shared memory.
+    d: u32
+    stride: u32
+    /// The head dimension in MMA steps: 16 columns of K, or 8 of V.
+    k_steps: u64
+    v_steps: u64
+    scale: f32
+}
+
+const TC_D256: TcShape = TcShape { d: 256, stride: 264, k_steps: 16, v_steps: 32, scale: ATTN_SCALE }
+const TC_D72: TcShape = TcShape { d: 72, stride: 88, k_steps: 5, v_steps: 9, scale: VIS_SCALE }
+const TC_D64: TcShape = TcShape { d: 64, stride: 72, k_steps: 4, v_steps: 8, scale: VIS_SCALE64 }
+
+/// One of the two query rows a lane holds.
+@derive(Copy)
+priv struct TcRow {
+    /// Its token, counted within the sequence.
+    tok: i32
+    /// Its row in q, gate and out (`tokens * num_q_heads <= 2^32`).
+    at: u32
+    /// Whether the sequence has that token.
+    active: bool
+}
+
+/// The query row of token `tok` of `seq` and query head `qh`.
+@overflow(wrap)
+priv fn tc_row(seq: RaggedSeq, tok: i32, qh: i32, num_q_heads: i32) -> TcRow {
+    TcRow {
+        tok,
+        at: (seq.start + tok).to_u32() * num_q_heads.to_u32() + qh.to_u32(),
+        active: tok < seq.len,
+    }
+}
+
+/// The rows of a block whose first token is `q_start`, 4 query heads per K/V head: each warp takes
+/// 4 tokens. `seq.h` is the K/V head.
+@overflow(wrap)
+priv fn gqa4_rows(seq: RaggedSeq, q_start: i32, num_q_heads: i32) -> [TcRow; 2] needs { GpuDev } {
+    let group = (tid() & 31) >> 2
+    let tok = q_start + (tid() >> 5) * 4 + (group >> 2)
+    let qh = seq.h * 4 + (group & 3)
+    [tc_row(seq, tok, qh, num_q_heads), tc_row(seq, tok + 2, qh, num_q_heads)]
+}
+
+/// The same for 6 query heads per K/V head: 3 warps take 2 heads each of the same 8 tokens, so one
+/// K/V tile serves all 6.
+@overflow(wrap)
+priv fn gqa6_rows(seq: RaggedSeq, q_start: i32, num_q_heads: i32) -> [TcRow; 2] needs { GpuDev } {
+    let group = (tid() & 31) >> 2
+    let tok = q_start + (group >> 1)
+    let qh = seq.h * 6 + (tid() >> 5) * 2 + (group & 1)
+    [tc_row(seq, tok, qh, num_q_heads), tc_row(seq, tok + 4, qh, num_q_heads)]
+}
+
+/// Copies a tile to shared memory and fills what the MMAs read past it with zeros: rows up to 32
+/// and columns up to a multiple of 16.
+@overflow(wrap)
+priv fn load_padded_tile(s_k: u64, s_v: u64, shape: TcShape, rows: KvRows, tile_len: i32) needs { GpuDev } {
+    load_kv_tile(s_k, s_v, shape.d, shape.stride, rows, tile_len)
+    let vecs = shape.d / 8
+    if vecs & 1 == 1 && tid() < ATTN_BK {
+        let to = (tid().to_u32() * shape.stride + shape.d).to_u64()
+        st4_u16(s_k, to, U32X4_ZERO)
+        st4_u16(s_v, to, U32X4_ZERO)
+    }
+    let idx = tile_len.to_u32() * vecs + tid().to_u32()
+    while idx < 32 * vecs {
+        let row = idx / vecs
+        let to = (row * shape.stride + (idx - row * vecs) * 8).to_u64()
+        st4_u16(s_k, to, U32X4_ZERO)
+        st4_u16(s_v, to, U32X4_ZERO)
+        idx += ntid().to_u32()
+    }
+}
+
+/// A lane's 8 scores of one query row, in place, become unnormalized probabilities. Returns the
+/// scale for that row's earlier output.
+@overflow(wrap)
+priv fn tc_softmax(mut softmax: OnlineSoftmax, mut s: [f32; 8], scale: f32, visible: i32) -> f32 needs { GpuDev } {
+    let t4 = tid() & 3
+    let rmax = NEG_BIG
+    for i in 0u64..8 {
+        unroll()
+        let col = (i.to_i32() >> 1) * 8 + 2 * t4 + (i.to_i32() & 1)
+        s[i] = if col < visible { s[i] * scale } else { NEG_BIG }
+        rmax = fmaxf(rmax, s[i])
+    }
+    rmax = fmaxf(rmax, shuffle_xor_f32(rmax, 1))
+    rmax = fmaxf(rmax, shuffle_xor_f32(rmax, 2))
+    let alpha = softmax.raise(rmax)
+    let l: f32 = 0.0
+    for nb in 0u64..4 {
+        unroll()
+        s[2 * nb] = softmax.weight(s[2 * nb])
+        s[2 * nb + 1] = softmax.weight(s[2 * nb + 1])
+        l += s[2 * nb] + s[2 * nb + 1]
+    }
+    l += shuffle_xor_f32(l, 1)
+    l += shuffle_xor_f32(l, 2)
+    softmax.l = softmax.l * alpha + l
+    alpha
+}
+
+/// `O += P @ V` for the 16 tile rows from `first`, whose probabilities start at `p0[at]`.
+@overflow(wrap)
+priv fn tc_accumulate(mut acc: [F32x4; 32], s_v: u64, shape: TcShape, first: u64, p0: [f32; 8], p1: [f32; 8], at: u64) needs { GpuDev } {
+    let p = U32x4 {
+        a: pack_bf2(p0[at], p0[at + 1]),
+        b: pack_bf2(p1[at], p1[at + 1]),
+        c: pack_bf2(p0[at + 2], p0[at + 3]),
+        d: pack_bf2(p1[at + 2], p1[at + 3]),
+    }
+    let v_at = s_v + ((tid().to_u32() & 15) * shape.stride * 2).to_u64() + first * shape.stride.to_u64() * 2
+    for db in 0u64..shape.v_steps {
+        unroll()
+        mma_m16n8k16_f32_bf16(mut acc[db], p, ldmatrix_x2_trans(v_at + db * 16))
+    }
+}
+
+/// Attends to the tile in shared memory, of which the lane's two rows see the first `visible0` and
+/// `visible1` K rows.
+@overflow(wrap)
+priv fn tc_tile_step(mut acc: [F32x4; 32], mut softmax0: OnlineSoftmax, mut softmax1: OnlineSoftmax, q: [U32x4; 16], s_k: u64, s_v: u64, shape: TcShape, tile_len: i32, visible0: i32, visible1: i32) needs { GpuDev } {
+    let lane = tid().to_u32() & 31
+
+    // S = Q @ K^T, 16 x 32. The addresses are one base plus constants, which `ldmatrix` encodes;
+    // anything else costs a register each.
+    let s: [F32x4; 4] = [F32X4_ZERO; 4]
+    let k_at = s_k + (((lane & 7) * shape.stride + (lane & 8)) * 2).to_u64()
+    for kc in 0u64..shape.k_steps {
+        unroll()
+        for nb in 0u64..4 {
+            unroll()
+            let k = ldmatrix_x2(k_at + (nb * 8 * shape.stride.to_u64() + kc * 16) * 2)
+            mma_m16n8k16_f32_bf16(mut s[nb], q[kc], k)
+        }
+    }
+
+    let p0: [f32; 8] = [s[0].a, s[0].b, s[1].a, s[1].b, s[2].a, s[2].b, s[3].a, s[3].b]
+    let p1: [f32; 8] = [s[0].c, s[0].d, s[1].c, s[1].d, s[2].c, s[2].d, s[3].c, s[3].d]
+    let alpha0 = tc_softmax(mut softmax0, mut p0, shape.scale, visible0)
+    let alpha1 = tc_softmax(mut softmax1, mut p1, shape.scale, visible1)
+    for db in 0u64..shape.v_steps {
+        unroll()
+        acc[db].a *= alpha0
+        acc[db].b *= alpha0
+        acc[db].c *= alpha1
+        acc[db].d *= alpha1
+    }
+
+    // O += P @ V, 16 x d.
+    tc_accumulate(mut acc, s_v, shape, 0, p0, p1, 0)
+    if tile_len > 16 {
+        tc_accumulate(mut acc, s_v, shape, 16, p0, p1, 4)
+    }
+}
+
+/// Attends to every row of `kv`.
+@overflow(wrap)
+priv fn tc_attend(mut acc: [F32x4; 32], mut softmax0: OnlineSoftmax, mut softmax1: OnlineSoftmax, q: [U32x4; 16], rows: [TcRow; 2], s_k: u64, s_v: u64, shape: TcShape, kv: KvRows) needs { GpuDev } {
+    let k_base: i32 = 0
+    while k_base < kv.len {
+        let tile_len = std.num.min(ATTN_BK, kv.len - k_base)
+        load_padded_tile(s_k, s_v, shape, kv.from_row(k_base), tile_len)
+        sync()
+        let visible0 = kv.visible(rows[0].tok, k_base, tile_len)
+        let visible1 = kv.visible(rows[1].tok, k_base, tile_len)
+        tc_tile_step(mut acc, mut softmax0, mut softmax1, q, s_k, s_v, shape, tile_len, visible0, visible1)
+        sync()
+        k_base += ATTN_BK
+    }
+}
+
+/// Writes one query row of the output: elements `col`, `col + 1` of each `acc`, over the row's sum
+/// and, unless `gate` is 0, times its gate.
+@overflow(wrap)
+priv fn tc_store_row(out: u64, gate: u64, gated: bool, row: TcRow, shape: TcShape, softmax: OnlineSoftmax, acc: [F32x4; 32], second: bool) needs { GpuDev } {
+    if !row.active {
+        return
+    }
+    let inv_l = softmax.inv_sum()
+    for db in 0u64..shape.v_steps {
+        unroll()
+        let at = row.at.to_u64() * shape.d.to_u64() + db * 8 + (2 * (tid() & 3)).to_u64()
+        let y0 = (if second { acc[db].c } else { acc[db].a }) * inv_l
+        let y1 = (if second { acc[db].d } else { acc[db].b }) * inv_l
+        if gated {
+            let g = ld_u32_at_u16(gate, at)
+            y0 *= sigmoid(lo_bf(g))
+            y1 *= sigmoid(hi_bf(g))
+        }
+        st_u32_at_u16(out, at, pack_bf2(y0, y1))
+    }
+}
+
+/// A block's attention: its query rows over `prefix`, then `own`.
+@overflow(wrap)
+priv fn tc_attention(q: u64, gate: u64, gated: bool, out: u64, rows: [TcRow; 2], shape: TcShape, s_k: u64, s_v: u64, prefix: KvRows, own: KvRows) needs { GpuDev } {
+    // Columns past the head dimension, and rows past the sequence, stay zero.
+    let frag: [U32x4; 16] = [U32X4_ZERO; 16]
+    let t4 = (tid() & 3).to_u64()
+    for r in 0u64..2 {
+        unroll()
+        if rows[r].active {
+            let row = q + rows[r].at.to_u64() * shape.d.to_u64() * 2
+            for kc in 0u64..shape.k_steps {
+                unroll()
+                let lo = ld_u32_at_u16(row, kc * 16 + 2 * t4)
+                let hi = if kc * 16 + 8 < shape.d.to_u64() { ld_u32_at_u16(row, kc * 16 + 8 + 2 * t4) } else { 0 }
+                if r == 0 {
+                    frag[kc].a = lo
+                    frag[kc].c = hi
+                } else {
+                    frag[kc].b = lo
+                    frag[kc].d = hi
+                }
+            }
+        }
+    }
+    let acc: [F32x4; 32] = [F32X4_ZERO; 32]
+    let softmax0 = SOFTMAX_START
+    let softmax1 = SOFTMAX_START
+    tc_attend(mut acc, mut softmax0, mut softmax1, frag, rows, s_k, s_v, shape, prefix)
+    tc_attend(mut acc, mut softmax0, mut softmax1, frag, rows, s_k, s_v, shape, own)
+    tc_store_row(out, gate, gated, rows[0], shape, softmax0, acc, false)
+    tc_store_row(out, gate, gated, rows[1], shape, softmax1, acc, true)
+}
+
+/// Prefix of `t_len` tokens, 4 query heads per K/V head. K/V caches are `[num_kv_heads, T, 256]`.
+/// Grid (ceil(T / 16), num_kv_heads), block 128.
+@overflow(wrap)
+pub fn cuda_attn_prefill_d256_gqa4_tc_kernel(q: u64, gate: u64, k_cache: u64, v_cache: u64, out: u64, t_len: i32, num_q_heads: i32, is_causal: i32) needs { GpuDev } {
+    launch_bounds(128, 2)
+    let s_k = smem_alloc(0, 32 * 264 * 2)
+    let s_v = smem_alloc(1, 32 * 264 * 2)
+    let seq = RaggedSeq { b: 0, h: bid_y(), start: 0, len: t_len }
+    let q_start = bid_x() * ATTN_PREFILL_BQ
+    let own = cache_rows(k_cache, v_cache, seq.h, t_len).seen_by(is_causal, q_start + ATTN_PREFILL_BQ)
+    tc_attention(q, gate, true, out, gqa4_rows(seq, q_start, num_q_heads), TC_D256, s_k, s_v, NO_KV_ROWS, own)
+}
+
+/// Prefixes of different lengths, 4 query heads per K/V head, prefix `b` with its own cache
+/// `[num_kv_heads, P_b, 256]` at `k_ptrs[b]` and `v_ptrs[b]`.
+/// Grid (ceil(max_p_len / 16), num_prefixes * num_kv_heads), block 128.
+@overflow(wrap)
+pub fn cuda_attn_prefill_d256_gqa4_ragged_tc_kernel(q: u64, gate: u64, cu_seqlens: u64, k_ptrs: u64, v_ptrs: u64, out: u64, num_prefixes: i32, num_q_heads: i32, num_kv_heads: i32, is_causal: i32) needs { GpuDev } {
+    launch_bounds(128, 2)
+    let seq = ragged_seq(cu_seqlens, num_prefixes, num_kv_heads)
+    let q_start = bid_x() * ATTN_PREFILL_BQ
+    if q_start >= seq.len {
+        return
+    }
+    let s_k = smem_alloc(0, 32 * 264 * 2)
+    let s_v = smem_alloc(1, 32 * 264 * 2)
+    let b = seq.b.to_u64()
+    let own = cache_rows(ld_u64(k_ptrs, b), ld_u64(v_ptrs, b), seq.h, seq.len).seen_by(is_causal, q_start + ATTN_PREFILL_BQ)
+    tc_attention(q, gate, true, out, gqa4_rows(seq, q_start, num_q_heads), TC_D256, s_k, s_v, NO_KV_ROWS, own)
+}
+
+/// Suffix branches, 4 query heads per K/V head, each over its cached prefix `[num_kv_heads, P_b,
+/// 256]` and then its own token-major K/V.
+/// Grid (ceil(max_branch_len / 8), num_branches * num_kv_heads), block 64.
+@overflow(wrap)
+pub fn cuda_attn_suffix_splitkv_d256_gqa4_tc_kernel(q_suf: u64, gate_suf: u64, k_suf: u64, v_suf: u64, cu_seqlens: u64, prefix_lens: u64, prefix_k_ptrs: u64, prefix_v_ptrs: u64, out_suf: u64, num_branches: i32, num_q_heads: i32, num_kv_heads: i32, is_causal: i32) needs { GpuDev } {
+    launch_bounds(64, 2)
+    let seq = ragged_seq(cu_seqlens, num_branches, num_kv_heads)
+    let q_start = bid_x() * ATTN_SUFFIX_BQ
+    if q_start >= seq.len {
+        return
+    }
+    let s_k = smem_alloc(0, 32 * 264 * 2)
+    let s_v = smem_alloc(1, 32 * 264 * 2)
+    let b = seq.b.to_u64()
+    let prefix = cache_rows(ld_u64(prefix_k_ptrs, b), ld_u64(prefix_v_ptrs, b), seq.h, ld_i32(prefix_lens, b))
+    let own = token_rows(k_suf, v_suf, seq, num_kv_heads).seen_by(is_causal, q_start + ATTN_SUFFIX_BQ)
+    tc_attention(q_suf, gate_suf, true, out_suf, gqa4_rows(seq, q_start, num_q_heads), TC_D256, s_k, s_v, prefix, own)
+}
+
+/// Prefix of `t_len` tokens, 6 query heads per K/V head.
+/// Grid (ceil(T / 8), num_kv_heads), block 96.
+@overflow(wrap)
+pub fn cuda_attn_prefill_d256_gqa6_tc_kernel(q: u64, gate: u64, k_cache: u64, v_cache: u64, out: u64, t_len: i32, num_q_heads: i32, is_causal: i32) needs { GpuDev } {
+    launch_bounds(96, 2)
+    let s_k = smem_alloc(0, 32 * 264 * 2)
+    let s_v = smem_alloc(1, 32 * 264 * 2)
+    let seq = RaggedSeq { b: 0, h: bid_y(), start: 0, len: t_len }
+    let q_start = bid_x() * ATTN_GQA6_BQ
+    let own = cache_rows(k_cache, v_cache, seq.h, t_len).seen_by(is_causal, q_start + ATTN_GQA6_BQ)
+    tc_attention(q, gate, true, out, gqa6_rows(seq, q_start, num_q_heads), TC_D256, s_k, s_v, NO_KV_ROWS, own)
+}
+
+/// Prefixes of different lengths, 6 query heads per K/V head.
+/// Grid (ceil(max_p_len / 8), num_prefixes * num_kv_heads), block 96.
+@overflow(wrap)
+pub fn cuda_attn_prefill_d256_gqa6_ragged_tc_kernel(q: u64, gate: u64, cu_seqlens: u64, k_ptrs: u64, v_ptrs: u64, out: u64, num_prefixes: i32, num_q_heads: i32, num_kv_heads: i32, is_causal: i32) needs { GpuDev } {
+    launch_bounds(96, 2)
+    let seq = ragged_seq(cu_seqlens, num_prefixes, num_kv_heads)
+    let q_start = bid_x() * ATTN_GQA6_BQ
+    if q_start >= seq.len {
+        return
+    }
+    let s_k = smem_alloc(0, 32 * 264 * 2)
+    let s_v = smem_alloc(1, 32 * 264 * 2)
+    let b = seq.b.to_u64()
+    let own = cache_rows(ld_u64(k_ptrs, b), ld_u64(v_ptrs, b), seq.h, seq.len).seen_by(is_causal, q_start + ATTN_GQA6_BQ)
+    tc_attention(q, gate, true, out, gqa6_rows(seq, q_start, num_q_heads), TC_D256, s_k, s_v, NO_KV_ROWS, own)
+}
+
+/// Suffix branches over their cached prefixes, 6 query heads per K/V head.
+/// Grid (ceil(max_branch_len / 8), num_branches * num_kv_heads), block 96.
+@overflow(wrap)
+pub fn cuda_attn_suffix_splitkv_d256_gqa6_tc_kernel(q_suf: u64, gate_suf: u64, k_suf: u64, v_suf: u64, cu_seqlens: u64, prefix_lens: u64, prefix_k_ptrs: u64, prefix_v_ptrs: u64, out_suf: u64, num_branches: i32, num_q_heads: i32, num_kv_heads: i32, is_causal: i32) needs { GpuDev } {
+    launch_bounds(96, 2)
+    let seq = ragged_seq(cu_seqlens, num_branches, num_kv_heads)
+    let q_start = bid_x() * ATTN_GQA6_BQ
+    if q_start >= seq.len {
+        return
+    }
+    let s_k = smem_alloc(0, 32 * 264 * 2)
+    let s_v = smem_alloc(1, 32 * 264 * 2)
+    let b = seq.b.to_u64()
+    let prefix = cache_rows(ld_u64(prefix_k_ptrs, b), ld_u64(prefix_v_ptrs, b), seq.h, ld_i32(prefix_lens, b))
+    let own = token_rows(k_suf, v_suf, seq, num_kv_heads).seen_by(is_causal, q_start + ATTN_GQA6_BQ)
+    tc_attention(q_suf, gate_suf, true, out_suf, gqa6_rows(seq, q_start, num_q_heads), TC_D256, s_k, s_v, prefix, own)
+}
+
+/// The two query rows of a vision lane, and the K/V rows of its segment and head.
+@overflow(wrap)
+priv fn vision_attention(q: u64, k: u64, v: u64, out: u64, seg: RaggedSeq, num_heads: i32, shape: TcShape, s_k: u64, s_v: u64) needs { GpuDev } {
+    let tok = bid_x() * VIS_BQ + (tid() >> 5) * 16 + ((tid() & 31) >> 2)
+    let rows: [TcRow; 2] = [tc_row(seg, tok, seg.h, num_heads), tc_row(seg, tok + 8, seg.h, num_heads)]
+    let row_stride = num_heads.to_u64() * shape.d.to_u64()
+    let first = (seg.start.to_u64() * row_stride + seg.h.to_u64() * shape.d.to_u64()) * 2
+    let own = KvRows { k: k + first, v: v + first, row_stride, len: seg.len, causal: false }
+    tc_attention(q, 0, false, out, rows, shape, s_k, s_v, NO_KV_ROWS, own)
+}
+
+/// Bidirectional attention within each vision segment, head dimension 72 padded to 80 along K.
+/// Every tensor is `[tokens, num_heads, 72]`.
+/// Grid (ceil(max_seg_len / 64), num_segs * num_heads), block 128.
+@overflow(wrap)
+pub fn cuda_vision_attn_varlen_d72_tc_kernel(q: u64, k: u64, v: u64, cu_seqlens: u64, out: u64, num_segs: i32, num_heads: i32) needs { GpuDev } {
+    launch_bounds(128, 4)
+    let seg = ragged_seq(cu_seqlens, num_segs, num_heads)
+    if bid_x() * VIS_BQ >= seg.len {
+        return
+    }
+    vision_attention(q, k, v, out, seg, num_heads, TC_D72, smem_alloc(0, 32 * 88 * 2), smem_alloc(1, 32 * 88 * 2))
+}
+
+/// The same with a head dimension of 64.
+@overflow(wrap)
+pub fn cuda_vision_attn_varlen_d64_tc_kernel(q: u64, k: u64, v: u64, cu_seqlens: u64, out: u64, num_segs: i32, num_heads: i32) needs { GpuDev } {
+    launch_bounds(128, 4)
+    let seg = ragged_seq(cu_seqlens, num_segs, num_heads)
+    if bid_x() * VIS_BQ >= seg.len {
+        return
+    }
+    vision_attention(q, k, v, out, seg, num_heads, TC_D64, smem_alloc(0, 32 * 72 * 2), smem_alloc(1, 32 * 72 * 2))
+}

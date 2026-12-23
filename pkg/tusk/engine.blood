@@ -1,0 +1,2178 @@
+/// The inference engine: loads a model into a fixed VRAM budget, caches shared prefixes, scores the
+/// question branches of a request, and turns their logits into answers.
+namespace tusk
+
+/// Most branches packed into one suffix batch. Bounds the pre-allocated readout and pointer tables
+/// to about 9 MiB, however many tiny branches arrive together.
+pub const MAX_MICROBATCH_BRANCHES: u64 = 512
+
+/// Largest logit difference between batched and sequential branches that `ForkMode.Auto` accepts
+/// (qev's default).
+priv const FORK_TOLERANCE: f64 = 0.05
+
+priv const ENGINE_MIB: u64 = 1_048_576
+
+/// Physical VRAM left free for allocations that the driver makes on its own.
+priv const FREE_VRAM_RESERVE: u64 = 64 * ENGINE_MIB
+
+/// Vision segments (images and video patches) in one encoder batch.
+priv const MAX_VISION_SEGMENTS: u64 = 4096
+
+/// Why the engine refused or failed a call.
+@derive(Eq, Show)
+pub struct EngineError {
+    pub msg: str
+}
+
+pub struct EngineConfig {
+    pub model_spec: str
+    pub device_id: i32 = 0
+    pub quant: QuantMode
+    pub cpu_embed_override: Option<bool> = .None
+    pub load_vision: bool = true
+    pub gpu_memory_utilization: f64 = 0.9
+    pub max_branch_tokens: u64 = 16_384
+    pub max_batch_suffix_tokens: u64 = 8_192
+    pub max_request_tokens: u64 = 65_536
+    pub prefix_cache_mb: Option<u64> = .None
+    pub media_root: Option<str> = .None
+    pub allow_local_paths: bool = false
+    pub allow_remote_media: bool = false
+    pub max_image_bytes: u64 = 33_554_432
+    /// Calibration file that replaces the model directory's `calibration.json`.
+    pub calibration_path: Option<str> = .None
+    pub fork_mode: ForkMode = .Auto
+}
+
+pub fn EngineConfig.from_cli(c: EngineCliConfig) -> EngineConfig {
+    EngineConfig {
+        model_spec: c.model_spec.clone(),
+        device_id: c.device_id,
+        quant: match c.quant {
+            .Fp8 => QuantMode.Fp8,
+            .Int8 => QuantMode.Int8,
+            .Bf16 => QuantMode.Bf16,
+        },
+        cpu_embed_override: c.cpu_embed_override,
+        load_vision: c.load_vision,
+        gpu_memory_utilization: c.gpu_memory_utilization,
+        max_branch_tokens: c.max_branch_tokens,
+        max_batch_suffix_tokens: c.max_batch_suffix_tokens,
+        max_request_tokens: c.max_request_tokens,
+        prefix_cache_mb: c.prefix_cache_mb,
+        media_root: c.media_root.clone(),
+        allow_local_paths: c.allow_local_paths,
+        allow_remote_media: c.allow_remote_media,
+        max_image_bytes: c.max_image_bytes,
+        calibration_path: c.calibration_path.clone(),
+        fork_mode: c.fork_mode,
+    }
+}
+
+/// What `ElephantEngine.prefill_cold_prefixes` did.
+pub enum PrefillBatchOutcome {
+    /// Every prefix is in the slab, in the order asked, each holding one pin for the caller.
+    Ready { prefixes: Vec<PrefixState> }
+    /// The slab has no room for all of them next to the prefixes pinned now. Nothing is reserved.
+    NeedSpace
+}
+
+/// A request that is validated, rendered and tokenized, with its media decoded.
+pub struct PreparedRequest {
+    pub req: SystemOneRequest
+    pub debias: u64
+    pub debug: bool
+    /// One entry per branch.
+    pub rendered: Vec<RenderedQuestion>
+    /// `(first branch, branches)` of each question of `req`. A question's branches are its option
+    /// rotations, branch `s` showing option `(i + s) % n` at position `i`; or, for a choice with
+    /// more options than slots, consecutive chunks of its options.
+    pub question_spans: Vec<(u64, u64)>
+    pub prefix_ids: Vec<u32>
+    pub mm_token_type_ids: Vec<i32>
+    /// Token ids of each branch after the shared prefix.
+    pub suffixes: Vec<Vec<u32>>
+    pub vision_meta: Option<VisionBatchMeta>
+    pub cache_key: [u8; 32]
+    pub first_prompt: str
+    /// Tokens of the prefix and of every suffix.
+    pub input_tokens: u64
+    pub num_images: u64
+    pub num_videos: u64
+    pub num_video_patches: u64
+    pub render_s: f64
+    pub media_load_s: f64
+}
+
+/// One question branch, to run after a cached prefix.
+pub struct SuffixBranch {
+    pub prefix: PrefixState
+    pub suffix_ids: Vec<u32>
+    pub n_slots: u64
+}
+
+/// The branches of `prep`, all behind `prefix`. They borrow no pin: keep `prefix` pinned while they run.
+pub fn PreparedRequest.branches(prep: PreparedRequest, prefix: PrefixState) -> Vec<SuffixBranch> {
+    [
+        SuffixBranch { prefix, suffix_ids: prep.suffixes[i].clone(), n_slots: prep.rendered[i].n_slots }
+        for i in 0..prep.suffixes.len()
+    ]
+}
+
+/// One row per branch.
+pub struct SuffixBatchOut {
+    /// The logits of the slots that the branch shows.
+    pub logits: Vec<Vec<f64>>
+    /// The normalized final hidden state, when it was asked for.
+    pub hidden: Option<Vec<Vec<f32>>>
+}
+
+/// A loaded model. Use it from one thread at a time, and end it with `close`.
+///
+/// Prefix pins: `try_get_cached_prefix`, `prefill_cold_prefix`, `prefill_cold_prefixes` and
+/// `get_or_prefill_prefix` give the caller one pin on each `PrefixState` they return. A pinned prefix
+/// is neither evicted nor overwritten. Give every pin back once with `unpin_prefix`; no other method
+/// changes pins, and a failed call leaves none behind.
+pub linear struct ElephantEngine {
+    pub rt: tusk_gpu.GpuRuntime
+    pub stream: tusk_gpu.Stream
+    pub blas: tusk_gpu.BlasContext
+    pub bundle: KernelBundle
+    pub selector: GemmSelector
+    pub config: ModelConfig
+    pub tokenizer: ElephantTokenizer
+    pub weights: ModelWeights
+    pub prefix_cache: PrefixPool
+    pub media_policy: MediaPolicy
+    pub max_branch_tokens: u64
+    pub max_batch_suffix_tokens: u64
+    pub max_request_tokens: u64
+    pub info: EngineInfo
+    pub fork_sequential_flag: bool
+    priv scratch: ScratchBuffers
+    /// The shard with the embedding table when it stays on disk, open for the engine's lifetime.
+    priv embed_fd: Option<std.os.Fd>
+    /// `TUSK_DUMP_DIR` at load: where to write intermediate tensors for comparison with a reference.
+    priv dump_dir: Option<str>
+    /// Quantized GEMMs dumped since the last prefill began.
+    priv dump_seq: u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors and small helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Names the step that failed.
+priv fn engine_gpu<T>(move r: Result<T, tusk_gpu.GpuError>, what: str) -> T fails { EngineError } {
+    match move r {
+        .Ok(x) => x,
+        .Err(e) => fail EngineError { msg: "$what: ${e.msg}" },
+    }
+}
+
+/// Names the kernel that failed, and in which pass.
+priv fn pass_step(move r: Result<(), tusk_gpu.GpuError>, pass: str, step: str) fails { EngineError } {
+    if move r is .Err(e) { fail EngineError { msg: "$pass.$step: ${e.msg}" } }
+}
+
+priv fn engine_weights<T>(move r: Result<T, WeightsError>) -> T fails { EngineError } {
+    match move r {
+        .Ok(x) => x,
+        .Err(e) => fail EngineError { msg: e.msg },
+    }
+}
+
+priv fn engine_cache<T>(move r: Result<T, CacheError>) -> T fails { EngineError } {
+    match move r {
+        .Ok(x) => x,
+        .Err(e) => fail EngineError { msg: e.msg },
+    }
+}
+
+priv fn engine_prompt<T>(move r: Result<T, PromptError>) -> T fails { EngineError } {
+    match move r {
+        .Ok(x) => x,
+        .Err(e) => fail EngineError { msg: e.why },
+    }
+}
+
+/// Media failures reach the client, so this leaves out `detail`, which is for the server's log.
+priv fn engine_media<T>(move r: Result<T, MediaError>, context: str) -> T fails { EngineError } {
+    match move r {
+        .Ok(x) => x,
+        .Err(e) => fail EngineError { msg: if context.is_empty() { e.msg } else { "$context: ${e.msg}" } },
+    }
+}
+
+/// Seconds since `t0`, a `Clock.now()` reading.
+priv fn engine_elapsed(t0: u64) -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_sub(t0).to_f64() / 1_000_000_000.0
+}
+
+priv fn align16(n: u64) -> u64 { (n + 15) / 16 * 16 }
+
+/// 128 BF16 elements are 256 bytes, the alignment of regions inside the work arena.
+priv fn align128_elems(n: u64) -> u64 { (n + 127) / 128 * 128 }
+
+priv fn ceil_div(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+// ---------------------------------------------------------------------------------------------
+// Scratch memory
+// ---------------------------------------------------------------------------------------------
+
+/// Elements of the work arena.
+@derive(Copy)
+priv struct Region {
+    off: u64
+    len: u64
+}
+
+/// Hands out aligned regions front to back.
+@derive(Copy)
+priv struct RegionCursor {
+    at: u64 = 0
+}
+
+priv fn RegionCursor.take(mut c: RegionCursor, elems: u64) -> Region {
+    let r = Region { off: c.at, len: elems }
+    c.at += align128_elems(elems)
+    r
+}
+
+/// Where each intermediate of a decoder layer lives in the work arena, in BF16 elements. The GDN,
+/// attention and MLP phases never overlap in time, so each starts again at 0; so does the vision tower.
+priv struct ArenaPlan {
+    elems: u64
+    gdn_qkvz: Region
+    /// On top of `gdn_qkvz`, which is consumed by then.
+    gdn_core: Region
+    gdn_q: Region
+    gdn_k: Region
+    gdn_v: Region
+    gdn_z: Region
+    gdn_a: Region
+    gdn_b: Region
+    attn_qkv_raw: Region
+    /// On top of `attn_qkv_raw`, which is consumed by then.
+    attn_out: Region
+    attn_q: Region
+    attn_gate: Region
+    attn_k_suf: Region
+    attn_v_suf: Region
+    mlp_gate_up: Region
+    /// The SwiGLU output. Empty in FP8 mode, which quantizes it on the way out.
+    mlp_mid: Region
+}
+
+/// The plan for `t` rows; `t` is a multiple of 16.
+priv fn plan_arena(t: u64, c: TextConfig, quant: QuantMode) -> ArenaPlan {
+    let (kd, vd, vh) = (c.gdn_key_dim(), c.gdn_value_dim(), c.linear_num_value_heads)
+    let gdn = RegionCursor {}
+    let gdn_qkvz = gdn.take(t * (c.gdn_conv_dim() + vd))
+    let gdn_q = gdn.take(t * kd)
+    let gdn_k = gdn.take(t * kd)
+    let gdn_v = gdn.take(t * vd)
+    let gdn_z = gdn.take(t * vd)
+    let gdn_a = gdn.take(t * vh)
+    let gdn_b = gdn.take(t * vh)
+
+    let (qw, kvw) = (c.num_attention_heads * c.head_dim, c.num_key_value_heads * c.head_dim)
+    let attn = RegionCursor {}
+    let attn_qkv_raw = attn.take(t * (2 * qw + 2 * kvw))
+    let attn_q = attn.take(t * qw)
+    let attn_gate = attn.take(t * qw)
+    let attn_k_suf = attn.take(t * kvw)
+    let attn_v_suf = attn.take(t * kvw)
+
+    let mlp = RegionCursor {}
+    let mlp_gate_up = mlp.take(t * 2 * c.intermediate_size)
+    let mlp_mid = mlp.take(if quant is .Fp8 { 0 } else { t * c.intermediate_size })
+
+    ArenaPlan {
+        elems: std.num.max(gdn.at, std.num.max(attn.at, mlp.at)),
+        gdn_qkvz, gdn_core: Region { off: 0, len: t * vd }, gdn_q, gdn_k, gdn_v, gdn_z, gdn_a, gdn_b,
+        attn_qkv_raw, attn_out: Region { off: 0, len: t * qw }, attn_q, attn_gate, attn_k_suf, attn_v_suf,
+        mlp_gate_up, mlp_mid,
+    }
+}
+
+/// The capacities that decide how much scratch memory the engine needs.
+@derive(Copy)
+priv struct ScratchLimits {
+    /// Token rows.
+    tokens: u64
+    branches: u64
+    quant: QuantMode
+    cpu_embed: bool
+    has_vision: bool
+    n_slots: u64
+}
+
+/// The size of every scratch buffer, in bytes. Both the VRAM estimate and the allocation use it, so
+/// they cannot disagree.
+priv struct ScratchSizes {
+    rows: u64
+    branches: u64
+    plan: ArenaPlan
+    /// One `[rows, hidden]` BF16 matrix.
+    hidden: u64
+    normed: u64
+    act_q: u64
+    act_scales: u64
+    token_ids: u64
+    /// Host memory, so not part of `scratch_vram_bytes`.
+    pinned_embeds: u64
+    /// One `i32` per row.
+    per_row: u64
+    /// One `i32` per branch.
+    per_branch: u64
+    ptr_table: u64
+    readout: u64
+    logits: u64
+    /// `(patches, segments)` of the vision scratch.
+    vision: Option<(u64, u64)>
+}
+
+priv fn size_scratch(limits: ScratchLimits, config: ModelConfig) -> ScratchSizes {
+    let c = config.text
+    let rows = align16(std.num.max<u64>(limits.tokens, 16))
+    let (h, vd) = (c.hidden_size, c.gdn_value_dim())
+    let act_w = std.num.max(
+        std.num.max(h, c.intermediate_size), std.num.max(vd, c.num_attention_heads * c.head_dim),
+    )
+    let plan = plan_arena(rows, c, limits.quant)
+    let quantized = !(limits.quant is .Bf16)
+    let vision: Option<(u64, u64)> = .None
+    if limits.has_vision && config.vision is .Some(v) {
+        let merge_unit = v.spatial_merge_size * v.spatial_merge_size
+        let patches = std.num.min(max_vision_chunk_patches(v, plan.elems), rows * merge_unit)
+        vision = .Some((patches, std.num.min(rows, MAX_VISION_SEGMENTS)))
+    }
+    let tables = 2 * c.num_full_attention_layers() + 2 * c.num_linear_attention_layers()
+    ScratchSizes {
+        rows,
+        branches: limits.branches,
+        plan,
+        hidden: rows * h * BF16_BYTES,
+        normed: rows * std.num.max(h, vd) * BF16_BYTES,
+        act_q: if quantized { rows * act_w } else { 0 },
+        act_scales: if quantized { rows * F32_BYTES } else { 0 },
+        token_ids: if limits.cpu_embed { 0 } else { rows * I32_BYTES },
+        pinned_embeds: if limits.cpu_embed { rows * h * BF16_BYTES } else { 0 },
+        per_row: rows * I32_BYTES,
+        per_branch: limits.branches * I32_BYTES,
+        ptr_table: tables * limits.branches * 8,
+        readout: limits.branches * h * F32_BYTES,
+        logits: limits.branches * limits.n_slots * F32_BYTES,
+        vision,
+    }
+}
+
+/// Device bytes that `ScratchBuffers.alloc` takes.
+priv fn scratch_vram_bytes(s: ScratchSizes) -> u64 {
+    let vision = if s.vision is .Some((patches, segs)) {
+        VisionScratch.estimate_bytes(patches, segs, s.rows)
+    } else {
+        0
+    }
+    // hidden and mixer_out; d_pos_t, d_pos_h, d_pos_w, d_tok2br and d_pos; d_prefix_lens and d_ends;
+    // then d_cu_prefix (2 entries) and d_cu (one more than there are branches).
+    2 * s.hidden + s.normed + s.act_q + s.act_scales + s.plan.elems * BF16_BYTES + s.token_ids
+        + 5 * s.per_row + 2 * s.per_branch + 2 * I32_BYTES + (s.per_branch + I32_BYTES)
+        + s.ptr_table + s.readout + s.logits + vision
+}
+
+/// Every buffer a forward pass writes, allocated once at load. Rows are padded to a multiple of 16
+/// up front, which spares cuBLASLt its padding copies.
+priv struct ScratchBuffers {
+    /// Token rows; a multiple of 16.
+    cap_tokens: u64
+    max_branches: u64
+    plan: ArenaPlan
+    /// The residual stream, `[rows, hidden]` BF16.
+    hidden: tusk_gpu.DeviceBuf
+    /// Normalized activations. Holds the merged vision embeddings before layer 0.
+    normed: tusk_gpu.DeviceBuf
+    act_q: tusk_gpu.DeviceBuf
+    act_scales: tusk_gpu.DeviceBuf
+    /// What a mixer or MLP adds to the residual stream. The next norm kernel does the addition.
+    mixer_out: tusk_gpu.DeviceBuf
+    work_arena: tusk_gpu.DeviceBuf
+    token_ids: tusk_gpu.DeviceBuf
+    pinned_embeds: tusk_gpu.PinnedBuf
+    /// 3D positions of prefix tokens.
+    d_pos_t: tusk_gpu.DeviceBuf
+    d_pos_h: tusk_gpu.DeviceBuf
+    d_pos_w: tusk_gpu.DeviceBuf
+    d_cu_prefix: tusk_gpu.DeviceBuf
+    d_cu: tusk_gpu.DeviceBuf
+    d_tok2br: tusk_gpu.DeviceBuf
+    d_prefix_lens: tusk_gpu.DeviceBuf
+    /// Positions of suffix tokens.
+    d_pos: tusk_gpu.DeviceBuf
+    /// The last row of each branch.
+    d_ends: tusk_gpu.DeviceBuf
+    d_ptr_table: tusk_gpu.DeviceBuf
+    d_h_readout: tusk_gpu.DeviceBuf
+    d_logits: tusk_gpu.DeviceBuf
+    vision: Option<VisionScratch>
+}
+
+priv fn ScratchBuffers.alloc(
+    rt: tusk_gpu.GpuRuntime, stream: tusk_gpu.Stream, sizes: ScratchSizes,
+) -> ScratchBuffers needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let sc = ScratchBuffers {
+        cap_tokens: sizes.rows,
+        max_branches: sizes.branches,
+        plan: sizes.plan.clone(),
+        hidden: tusk_gpu.alloc_empty(),
+        normed: tusk_gpu.alloc_empty(),
+        act_q: tusk_gpu.alloc_empty(),
+        act_scales: tusk_gpu.alloc_empty(),
+        mixer_out: tusk_gpu.alloc_empty(),
+        work_arena: tusk_gpu.alloc_empty(),
+        token_ids: tusk_gpu.alloc_empty(),
+        pinned_embeds: tusk_gpu.PinnedBuf.empty(),
+        d_pos_t: tusk_gpu.alloc_empty(),
+        d_pos_h: tusk_gpu.alloc_empty(),
+        d_pos_w: tusk_gpu.alloc_empty(),
+        d_cu_prefix: tusk_gpu.alloc_empty(),
+        d_cu: tusk_gpu.alloc_empty(),
+        d_tok2br: tusk_gpu.alloc_empty(),
+        d_prefix_lens: tusk_gpu.alloc_empty(),
+        d_pos: tusk_gpu.alloc_empty(),
+        d_ends: tusk_gpu.alloc_empty(),
+        d_ptr_table: tusk_gpu.alloc_empty(),
+        d_h_readout: tusk_gpu.alloc_empty(),
+        d_logits: tusk_gpu.alloc_empty(),
+        vision: .None,
+    }
+    match move (try sc.fill(rt, stream, sizes)) {
+        .Ok(_) => sc,
+        .Err(e) => {
+            sc.close(rt)
+            fail e
+        }
+    }
+}
+
+priv fn ScratchBuffers.fill(
+    mut sc: ScratchBuffers, rt: tusk_gpu.GpuRuntime, stream: tusk_gpu.Stream, s: ScratchSizes,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    sc.hidden = tusk_gpu.alloc_zeros(rt, stream, s.hidden)?
+    sc.normed = tusk_gpu.alloc_zeros(rt, stream, s.normed)?
+    sc.act_q = tusk_gpu.alloc_zeros(rt, stream, s.act_q)?
+    sc.act_scales = tusk_gpu.alloc_zeros(rt, stream, s.act_scales)?
+    sc.mixer_out = tusk_gpu.alloc_zeros(rt, stream, s.hidden)?
+    sc.work_arena = tusk_gpu.alloc_zeros(rt, stream, s.plan.elems * BF16_BYTES)?
+    sc.token_ids = tusk_gpu.alloc_zeros(rt, stream, s.token_ids)?
+    sc.pinned_embeds = tusk_gpu.alloc_pinned(rt, s.pinned_embeds)?
+    sc.d_pos_t = tusk_gpu.alloc_zeros(rt, stream, s.per_row)?
+    sc.d_pos_h = tusk_gpu.alloc_zeros(rt, stream, s.per_row)?
+    sc.d_pos_w = tusk_gpu.alloc_zeros(rt, stream, s.per_row)?
+    sc.d_cu_prefix = tusk_gpu.alloc_zeros(rt, stream, 2 * I32_BYTES)?
+    sc.d_cu = tusk_gpu.alloc_zeros(rt, stream, s.per_branch + I32_BYTES)?
+    sc.d_tok2br = tusk_gpu.alloc_zeros(rt, stream, s.per_row)?
+    sc.d_prefix_lens = tusk_gpu.alloc_zeros(rt, stream, s.per_branch)?
+    sc.d_pos = tusk_gpu.alloc_zeros(rt, stream, s.per_row)?
+    sc.d_ends = tusk_gpu.alloc_zeros(rt, stream, s.per_branch)?
+    sc.d_ptr_table = tusk_gpu.alloc_zeros(rt, stream, s.ptr_table)?
+    sc.d_h_readout = tusk_gpu.alloc_zeros(rt, stream, s.readout)?
+    sc.d_logits = tusk_gpu.alloc_zeros(rt, stream, s.logits)?
+    if s.vision is .Some((patches, segs)) {
+        sc.vision = .Some(VisionScratch.alloc(rt, stream, patches, segs, s.rows)?)
+    }
+}
+
+priv fn ScratchBuffers.close(move sc: ScratchBuffers, rt: tusk_gpu.GpuRuntime) needs { tusk_gpu.CudaSys } {
+    let ScratchBuffers {
+        cap_tokens: _, max_branches: _, plan: _, hidden, normed, act_q, act_scales, mixer_out, work_arena,
+        token_ids, pinned_embeds, d_pos_t, d_pos_h, d_pos_w, d_cu_prefix, d_cu, d_tok2br, d_prefix_lens, d_pos,
+        d_ends, d_ptr_table, d_h_readout, d_logits, vision,
+    } = move sc
+    free_all(rt, [
+        move hidden, move normed, move act_q, move act_scales, move mixer_out, move work_arena, move token_ids,
+        move d_pos_t, move d_pos_h, move d_pos_w, move d_cu_prefix, move d_cu, move d_tok2br, move d_prefix_lens,
+        move d_pos, move d_ends, move d_ptr_table, move d_h_readout, move d_logits,
+    ])
+    tusk_gpu.free_pinned(rt, move pinned_embeds)
+    if move vision is .Some(v) { v.close(rt) }
+}
+
+/// Region `r` of the work arena.
+priv fn ScratchBuffers.at(sc: ScratchBuffers, r: Region) -> tusk_gpu.DeviceView {
+    let end = (r.off + r.len) * BF16_BYTES
+    assert end <= sc.work_arena.bytes
+    tusk_gpu.DeviceView { ptr: sc.work_arena.ptr + r.off * BF16_BYTES, bytes: r.len * BF16_BYTES }
+}
+
+/// The most tokens, in multiples of 64 up to `max_tokens`, whose scratch memory and one prefix fit in
+/// `avail` bytes; 0 when 64 do not.
+priv fn max_fitting_branch_tokens(
+    avail: u64, max_tokens: u64, limits: ScratchLimits, config: ModelConfig, layout: PrefixLayout,
+) -> u64 {
+    let lo: u64 = 0
+    let hi = std.num.max<u64>(max_tokens, 64) / 64
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let tokens = mid * 64
+        let need = scratch_vram_bytes(size_scratch(ScratchLimits { tokens, ..limits }, config)) + layout.bytes_for(tokens)
+        if need <= avail { lo = mid } else { hi = mid - 1 }
+    }
+    lo * 64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------------------------
+
+/// Runs a 16-row GEMM for every distinct shape of the decoder and the vision tower, so cuBLASLt has
+/// made its plans and loaded its kernels before the prefix slab takes the rest of the VRAM.
+priv fn warm_gemm_shapes(
+    rt: tusk_gpu.GpuRuntime,
+    stream: tusk_gpu.Stream,
+    mut blas: tusk_gpu.BlasContext,
+    selector: GemmSelector,
+    kernels: Kernels,
+    weights: ModelWeights,
+    sc: ScratchBuffers,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let seen: Set<(u64, u64)> = Set.new()
+    for layer in weights.layers {
+        let (a, b) = match layer.mixer {
+            .Gdn(g) => (g.qkvz_proj, g.out_proj),
+            .FullAttn(f) => (f.qkv_proj, f.o_proj),
+        }
+        for w in [a, b, layer.gate_up_proj, layer.down_proj] {
+            // Every decoder linear has the same precision, so the shape alone identifies a plan.
+            if !seen.insert((w.out_features, w.in_features)) { continue }
+            warm_linear(rt, stream, mut blas, selector, kernels, w, sc)?
+        }
+    }
+    let .Some(v) = weights.vision else { return }
+    let seen_vision: Set<(u64, u64)> = Set.new()
+    let h = v.patch_embed_b.bytes / BF16_BYTES
+    let shapes: Vec<(tusk_gpu.DeviceView, u64)> = [(v.patch_embed_w.view_all(), h)]
+    if v.blocks.len() > 0 {
+        let blk = v.blocks[0]
+        shapes.push((blk.qkv_w.view_all(), 3 * h))
+        shapes.push((blk.proj_w.view_all(), h))
+        shapes.push((blk.fc1_w.view_all(), blk.fc1_b.bytes / BF16_BYTES))
+        shapes.push((blk.fc2_w.view_all(), h))
+    }
+    shapes.push((v.merger_fc1_w.view_all(), v.merger_fc1_b.bytes / BF16_BYTES))
+    shapes.push((v.merger_fc2_w.view_all(), v.merger_fc2_b.bytes / BF16_BYTES))
+    for (w, n) in shapes {
+        let k = w.len_of(BF16_BYTES) / n
+        if seen_vision.insert((n, k)) { warm_bf16(stream, mut blas, w, n, k, sc)? }
+    }
+}
+
+priv const WARM_ROWS: u64 = 16
+
+priv fn warm_bf16(
+    stream: tusk_gpu.Stream, mut blas: tusk_gpu.BlasContext, w: tusk_gpu.DeviceView, n: u64, k: u64, sc: ScratchBuffers,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let x = sc.work_arena.slice_elems(BF16_BYTES, 0, WARM_ROWS * k)?
+    let y = sc.work_arena.slice_elems(BF16_BYTES, align128_elems(WARM_ROWS * k), WARM_ROWS * n)?
+    blas.gemm_bf16(x, w, y, WARM_ROWS, n, k, stream)?
+}
+
+priv fn warm_linear(
+    rt: tusk_gpu.GpuRuntime,
+    stream: tusk_gpu.Stream,
+    mut blas: tusk_gpu.BlasContext,
+    selector: GemmSelector,
+    kernels: Kernels,
+    w: LinearWeight,
+    sc: ScratchBuffers,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let (n, k, m) = (w.out_features, w.in_features, WARM_ROWS)
+    match w.data {
+        .Bf16(d) => warm_bf16(stream, mut blas, d.view_all(), n, k, sc)?,
+        .Quant { q, scales } => {
+            let (x, sx, y) = (sc.act_q.view_all(), sc.act_scales.view_all(), sc.work_arena.view_all())
+            let (wq, sw) = (q.view_all(), scales.view_all())
+            gemm_w8a8_dispatch(rt, mut blas, selector, kernels, w.quant, x, sx, wq, sw, y, m, m, n, k, stream)?
+            if w.quant is .Int8 {
+                // Some row counts go to cuBLASLt instead, so warm that path too.
+                let before = blas.force_blas
+                blas.force_blas = true
+                let forced = try gemm_w8a8_dispatch(
+                    rt, mut blas, selector, kernels, w.quant, x, sx, wq, sw, y, m, m, n, k, stream,
+                )
+                blas.force_blas = before
+                if move forced is .Err(e) { fail e }
+            }
+        }
+    }
+}
+
+/// What to try when the budget is too small; `max_fit` is from `max_fitting_branch_tokens`.
+priv fn budget_advice(max_fit: u64) -> str {
+    if max_fit > 0 {
+        "Pass --max-branch-tokens $max_fit (or lower) or raise --gpu-memory-utilization."
+    } else {
+        "Try --no-vision, --cpu-embed, or a higher --gpu-memory-utilization."
+    }
+}
+
+priv fn close_embed_fd(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move fd {
+        .Some(f) => std.sys.Fs.close_quiet(move f),
+        .None => {}
+    }
+}
+
+/// VRAM of the process that no buffer accounts for, read off the device's free memory. Other
+/// processes' memory looks the same, so it is capped at what a CUDA context plausibly takes.
+priv fn driver_overhead(info: tusk_gpu.GpuInfo, free: u64, tracked: u64) -> u64 {
+    let cap = 384 * ENGINE_MIB + info.sm_count.to_u64() * 2 * ENGINE_MIB
+    std.num.min(info.total_bytes.saturating_sub(free).saturating_sub(tracked), cap)
+}
+
+/// Loads the model and allocates everything it will ever use on the GPU: afterwards the runtime is
+/// sealed, so requests cannot allocate.
+pub fn ElephantEngine.load(ecfg: EngineConfig) -> ElephantEngine
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Dns, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let engine = load_sealed(ecfg)?
+    match move (try resolve_fork_mode(mut engine, ecfg.fork_mode)) {
+        .Ok(_) => engine,
+        .Err(e) => {
+            engine.close()
+            fail e
+        }
+    }
+}
+
+priv fn load_engine_config(ecfg: EngineConfig) -> ModelConfig
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+    try {
+        let config = ModelConfig.load(ecfg.model_spec)?
+        if ecfg.calibration_path is .Some(path) { config.calibration = CalibrationConfig.load(path)? }
+        config
+    } catch {
+        ConfigError { why } => fail EngineError { msg: why }
+    }
+}
+
+/// `load`, up to and including the seal.
+priv fn load_sealed(ecfg: EngineConfig) -> ElephantEngine
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, tusk_gpu.CudaSys } fails { EngineError } {
+    let t0 = std.sys.Clock.now()
+    let util = ecfg.gpu_memory_utilization
+    if !(util > 0.0 && util <= 1.0) {
+        fail EngineError { msg: "--gpu-memory-utilization must be in (0.0, 1.0], got $util" }
+    }
+    if ecfg.max_branch_tokens == 0 { fail EngineError { msg: "--max-branch-tokens must be > 0" } }
+    let config = load_engine_config(ecfg)?
+
+    let rt = engine_gpu(try tusk_gpu.init_device(ecfg.device_id), "opening CUDA device ${ecfg.device_id}")?
+    errdefer rt.close()
+    let target = (rt.info.total_bytes.to_f64() * util).to_u64()
+    if target > rt.info.free_bytes {
+        let max_util = (rt.info.free_bytes.to_f64() / rt.info.total_bytes.to_f64() * 100.0).floor() / 100.0
+        fail EngineError {
+            msg: "requested --gpu-memory-utilization ${std.text.fmt_f64_fixed(util, 2)} (${fmt_gib(target, 2)} GiB of ${fmt_gib(rt.info.total_bytes, 2)} GiB) exceeds free VRAM on device ${rt.info.device_id} (${fmt_gib(rt.info.free_bytes, 2)} GiB free); pass --gpu-memory-utilization <= ${std.text.fmt_f64_fixed(max_util.max(0.05), 2)}"
+        }
+    }
+
+    let stream = engine_gpu(try rt.new_stream(), "creating the CUDA stream")?
+    errdefer stream.close()
+    let bundle = engine_gpu(try KernelBundle.load(rt), "loading the GPU kernels")?
+    errdefer bundle.close(rt)
+    engine_gpu(try precompute_rope_freqs(mut bundle, rt, stream, config), "uploading the RoPE tables")?
+    let blas = engine_gpu(try tusk_gpu.BlasContext.new(rt), "creating the cuBLASLt context")?
+    errdefer blas.destroy(rt)
+    if std.sys.Env.var("TUSK_GEMM_DEBUG") is .Some(v) { blas.debug = !v.is_empty() && !v.starts_with("0") }
+    engine_gpu(try blas.preallocate_scratch(rt, ecfg.quant.to_gpu_quant(), stream), "allocating cuBLASLt scratch")?
+    let selector = load_selector(rt, ecfg.quant)
+
+    let tokenizer = engine_prompt(try ElephantTokenizer.from_dir(
+        config.model_dir, config.n_slots, config.image_token_id, config.video_token_id, config.vision_start_token_id,
+        config.vision_end_token_id,
+    ))?
+    let options = LoadOptions {
+        quant: ecfg.quant,
+        cpu_embed_override: ecfg.cpu_embed_override,
+        load_vision: ecfg.load_vision,
+        vram_budget_bytes: target,
+    }
+    let weights = engine_weights(try ModelWeights.load(config, rt, bundle.kernels, tokenizer.slot_ids, options, stream))?
+    errdefer weights.close(rt)
+    let cpu_embed = weights.embed_tokens is .Cpu { .. }
+    let has_vision = weights.vision.is_some()
+
+    let layout = PrefixLayout.from_dims(
+        config.text.num_linear_attention_layers(), config.text.num_full_attention_layers(),
+        config.text.linear_num_value_heads, config.text.gdn_conv_dim(), config.text.num_key_value_heads,
+        config.text.head_dim,
+    )
+    let min_prefix = layout.bytes_for(ecfg.max_branch_tokens)
+    let limits = ScratchLimits {
+        tokens: std.num.max(ecfg.max_branch_tokens, ecfg.max_batch_suffix_tokens),
+        branches: MAX_MICROBATCH_BRANCHES,
+        quant: ecfg.quant,
+        cpu_embed,
+        has_vision,
+        n_slots: tokenizer.slot_ids.len(),
+    }
+    let sizes = size_scratch(limits, config)
+
+    // Checked before allocating, so a budget that is too small fails with its breakdown instead of
+    // running out of memory.
+    let fixed = weights.resident_vram_bytes + blas.vram_bytes() + bundle.vram_bytes()
+    let (free_after_weights, _) = engine_gpu(try rt.mem_info(), "reading free VRAM")?
+    let est_driver = driver_overhead(rt.info, free_after_weights, fixed)
+    let avail = std.num.min(
+        target.saturating_sub(fixed + est_driver), free_after_weights.saturating_sub(FREE_VRAM_RESERVE),
+    )
+    let need = scratch_vram_bytes(sizes) + min_prefix
+    if need > avail {
+        let max_fit = max_fitting_branch_tokens(avail, ecfg.max_branch_tokens, limits, config, layout)
+        fail EngineError {
+            msg: "VRAM budget (${fmt_gib(target, 2)} GiB at --gpu-memory-utilization ${std.text.fmt_f64_fixed(util, 2)}, ${fmt_gib(free_after_weights, 2)} GiB free after weights) cannot fit --max-branch-tokens ${ecfg.max_branch_tokens} (weights=${fmt_gib(weights.resident_vram_bytes, 2)} GiB, cuBLAS=${fmt_mib(blas.vram_bytes(), 0)} MiB, driver~${fmt_gib(est_driver, 2)} GiB, scratch=${fmt_gib(scratch_vram_bytes(sizes), 2)} GiB, 1 max prefix=${fmt_gib(min_prefix, 2)} GiB; need ${fmt_gib(need, 2)} GiB for scratch+prefix, have ${fmt_gib(avail, 2)} GiB). ${budget_advice(max_fit)}"
+        }
+    }
+    let scratch = engine_gpu(try ScratchBuffers.alloc(rt, stream, sizes), "allocating scratch buffers")?
+    errdefer scratch.close(rt)
+
+    engine_gpu(
+        try warm_gemm_shapes(rt, stream, mut blas, selector, bundle.kernels, weights, scratch), "warming the GEMMs",
+    )?
+    engine_gpu(try stream.synchronize(), "warming the GEMMs")?
+    print_blas_log(mut blas)
+
+    // The prefix slab takes what is left of the budget.
+    let scratch_vram = scratch_vram_bytes(sizes) + blas.vram_bytes()
+    let tracked = weights.resident_vram_bytes + scratch_vram + bundle.vram_bytes()
+    let (free_now, _) = engine_gpu(try rt.mem_info(), "reading free VRAM")?
+    let driver = driver_overhead(rt.info, free_now, tracked)
+    let pool_bytes = std.num.min(
+        target.saturating_sub(tracked + driver), free_now.saturating_sub(FREE_VRAM_RESERVE),
+    )
+    if pool_bytes < min_prefix {
+        let max_fit = max_fitting_branch_tokens(
+            pool_bytes + scratch_vram_bytes(sizes), ecfg.max_branch_tokens, limits, config, layout,
+        )
+        fail EngineError {
+            msg: "prefix slab (${fmt_gib(pool_bytes, 2)} GiB remaining after warmup; free=${fmt_gib(free_now, 2)} GiB) cannot hold one ${ecfg.max_branch_tokens}-token prefix (${fmt_gib(min_prefix, 2)} GiB). ${budget_advice(max_fit)}"
+        }
+    }
+    let retain: Option<u64> = if ecfg.prefix_cache_mb is .Some(mb) { .Some(mb.saturating_mul(ENGINE_MIB)) } else { .None }
+    let prefix_cache = engine_cache(try PrefixPool.new(rt, stream, config.text, pool_bytes, retain))?
+    errdefer prefix_cache.close(rt)
+    engine_gpu(try stream.synchronize(), "allocating the prefix pool")?
+
+    let info = EngineInfo {
+        model_path: config.model_dir.clone(),
+        model_type: config.model_type.clone(),
+        gpu_arch: rt.info.arch.clone(),
+        quant_mode: weights.quant_mode.name(),
+        fp8_outer_vec: blas.fp8_outer_vec_supported,
+        cpu_embed,
+        multimodal: has_vision,
+        attention: match config.full_attention_mode {
+            .BlockBidirectional => "block_bidirectional",
+            .Causal => "causal",
+        },
+        readout: "slot_lm",
+        calibration: config.calibration.source.clone(),
+        resident_vram_bytes: weights.resident_vram_bytes,
+        scratch_vram_bytes: scratch_vram,
+        prefix_pool_bytes: prefix_cache.pool_bytes(),
+        vram_budget_bytes: tracked + prefix_cache.pool_bytes() + driver,
+        gpu_memory_utilization: util,
+        num_quantized_layers: weights.num_quantized_layers,
+        fork_mode: "batched",
+        fork_max_abs_diff: .None,
+    }
+    let prefill_cap = std.num.min(prefill_batch_token_cap(selector, rt.info.arch_code, ecfg.quant), scratch.cap_tokens)
+    // Opened once here, so that looking up embeddings does not reopen the shard for every token.
+    let embed_fd: Option<std.os.Fd> = if weights.embed_tokens is .Cpu { table, .. } {
+        .Some(try { table.open()? } catch { WeightsError { msg } => fail EngineError { msg } })
+    } else {
+        .None
+    }
+    std.sys.Stdio.eprintln(
+        "engine ready in ${std.text.fmt_f64_fixed(engine_elapsed(t0), 2)}s | ${info.gpu_arch} | quant=${info.quant_mode} | fp8_outer_vec=${info.fp8_outer_vec} | attn=${info.attention} | vram=${fmt_gib(info.vram_budget_bytes, 2)} GiB (weights=${fmt_gib(info.resident_vram_bytes, 2)}, scratch=${fmt_gib(info.scratch_vram_bytes, 2)}, prefix_pool=${fmt_gib(info.prefix_pool_bytes, 2)}, util=${std.text.fmt_f64_fixed(util, 2)}) | max_branch_tokens=${ecfg.max_branch_tokens} | prefill_batch_cap=$prefill_cap"
+    )
+
+    // Sealed before the fork self-check, which thereby also proves that requests do not allocate.
+    rt.seal()
+    ElephantEngine {
+        rt, stream, blas, bundle, selector, config, tokenizer, weights, prefix_cache, info, scratch, embed_fd,
+        media_policy: MediaPolicy {
+            media_root: ecfg.media_root.clone(),
+            allow_local_paths: ecfg.allow_local_paths,
+            allow_remote: ecfg.allow_remote_media,
+            max_image_bytes: ecfg.max_image_bytes,
+            allow_private_addrs: false,
+        },
+        max_branch_tokens: ecfg.max_branch_tokens,
+        max_batch_suffix_tokens: ecfg.max_batch_suffix_tokens,
+        max_request_tokens: ecfg.max_request_tokens,
+        fork_sequential_flag: false,
+        dump_dir: std.sys.Env.var("TUSK_DUMP_DIR"),
+        dump_seq: 0,
+    }
+}
+
+/// The GEMM table for this GPU. A tuning file that cannot be read is reported and ignored.
+priv fn load_selector(rt: tusk_gpu.GpuRuntime, quant: QuantMode) -> GemmSelector
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } {
+    let selector = GemmSelector.from_env()
+    if quant is .Bf16 { return selector }
+    match move (try load_and_apply_tuning(mut selector, rt)) {
+        .Ok(.Some(path)) => std.sys.Stdio.eprintln("W8A8 GEMM: tuned table $path"),
+        .Ok(.None) => std.sys.Stdio.eprintln(
+            "W8A8 GEMM: built-in table (run `tusk tune-gemm` to tune it for this GPU)"
+        ),
+        .Err(e) => std.sys.Stdio.eprintln("warning: W8A8 GEMM: ignoring tuning table: ${e.msg}"),
+    }
+    selector
+}
+
+priv fn fmt_mib(bytes: u64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed(bytes.to_f64() / ENGINE_MIB.to_f64(), decimals)
+}
+
+/// Prints what cuBLASLt had to say, such as a shape that lost batch invariance.
+priv fn print_blas_log(mut blas: tusk_gpu.BlasContext) needs { std.sys.Stdio } {
+    for line in blas.take_log() { std.sys.Stdio.eprintln(line) }
+}
+
+/// Frees everything the engine owns.
+pub fn ElephantEngine.close(move engine: ElephantEngine) needs { std.sys.Fs, tusk_gpu.CudaSys } {
+    let ElephantEngine {
+        rt, stream, blas, bundle, weights, prefix_cache, scratch, embed_fd,
+        selector: _, config: _, tokenizer: _, media_policy: _, max_branch_tokens: _, max_batch_suffix_tokens: _,
+        max_request_tokens: _, info: _, fork_sequential_flag: _, dump_dir: _, dump_seq: _,
+    } = move engine
+    rt.unseal()
+    close_embed_fd(move embed_fd)
+    prefix_cache.close(rt)
+    scratch.close(rt)
+    weights.close(rt)
+    blas.destroy(rt)
+    bundle.close(rt)
+    stream.close()
+    rt.close()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fork mode
+// ---------------------------------------------------------------------------------------------
+
+/// The three-question support ticket used by the startup self-check and by `verify`.
+pub fn sample_text_request() -> SystemOneRequest fails { SchemaError } {
+    let body = r#"{"model":"elephant-1","state":{"channel":"support_chat","customer_message":"Hi, my card was charged twice for invoice #4821 this morning ($199 x 2). Please refund the duplicate charge right away!"},"questions":{"refund_needed":{"type":"noul","instructions":"Does the customer explicitly ask for a refund?","criteria":{"true":"The customer asks for their money back or a refund.","false":"The customer is not asking for a refund."}},"route":{"type":"choice","instructions":"Which support team should handle this ticket?","criteria":{"billing":"Charges, invoices, refunds, or payment methods","technical":"Bugs, crashes, login failures, or API errors","shipping":"Delivery delays, tracking, or damaged packages","other":"General inquiry not covered above"}},"urgency":{"type":"score","instructions":"How urgent is the customer's issue?","criteria":["Low urgency, casual question","Moderate urgency, normal support timeline","High urgency, customer blocked or frustrated about money"]}}}"#
+    SystemOneRequest.from_json(std.bytes.of_str(body))?
+}
+
+/// Settles whether branches run batched. `Auto` runs a sample request both ways and keeps `batched`
+/// only when the logits agree within `FORK_TOLERANCE`, like qev.
+priv fn resolve_fork_mode(mut engine: ElephantEngine, requested: ForkMode)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let measured = "not measured"
+    match requested {
+        .Batched => {}
+        .Sequential => engine.fork_sequential_flag = true,
+        .Auto => {
+            let diff = fork_self_check(mut engine)?
+            measured = std.text.fmt_f64_sci(diff, 3)
+            engine.info.fork_max_abs_diff = .Some(diff)
+            // Written so that a NaN counts as a difference.
+            engine.fork_sequential_flag = !(diff <= FORK_TOLERANCE)
+            if engine.fork_sequential_flag {
+                std.sys.Stdio.eprintln(
+                    "warning: batched branches differ from sequential by $measured (> $FORK_TOLERANCE); using fork_mode=sequential"
+                )
+            }
+        }
+    }
+    engine.info.fork_mode = if engine.fork_sequential_flag { "sequential" } else { "batched" }
+    std.sys.Stdio.eprintln(
+        "fork_mode=${engine.info.fork_mode} (batched vs sequential max |logit difference| = $measured)"
+    )
+}
+
+/// The largest logit difference between running the sample's branches together and one at a time.
+/// Leaves the prefix cache empty and its counters at 0.
+priv fn fork_self_check(mut engine: ElephantEngine) -> f64
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let sample = try { sample_text_request()? } catch { e => fail EngineError { msg: e.message() } }
+    let prep = engine.prepare_request(sample, 1, false)?
+    let (prefix, _) = engine.get_or_prefill_prefix(prep)?
+    let diff = try max_fork_diff(mut engine, prep.branches(prefix))
+    engine.unpin_prefix(prefix)
+    engine.prefix_cache.reset()
+    match move diff {
+        .Ok(d) => d,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn max_fork_diff(mut engine: ElephantEngine, branches: [SuffixBranch]) -> f64
+    needs { std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } fails { EngineError } {
+    let packed = engine.run_suffixes_batch(branches, false)?
+    let worst: f64 = 0.0
+    for i in 0..branches.len() {
+        let solo = engine.run_suffixes_batch(branches[i..i + 1], false)?
+        for j in 0..solo.logits[0].len() {
+            let d = (packed.logits[i][j] - solo.logits[0][j]).abs()
+            // `max` would drop a NaN.
+            if !(d <= worst) { worst = d }
+            if d.is_nan() { return d }
+        }
+    }
+    worst
+}
+
+// ---------------------------------------------------------------------------------------------
+// Preparing requests
+// ---------------------------------------------------------------------------------------------
+
+/// Media of a request, decoded and preprocessed. Each image is one entry, and each pair of video
+/// frames is another, since the vision tower treats it like an image.
+priv struct LoadedMedia {
+    items: Vec<PreprocessedImage>
+    num_images: u64 = 0
+    num_videos: u64 = 0
+    num_video_patches: u64 = 0
+}
+
+priv fn load_request_media(engine: ElephantEngine, media: [MediaItem]) -> LoadedMedia
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+    } fails { EngineError } {
+    let out = LoadedMedia { items: Vec.with_capacity(media.len()) }
+    let policy = engine.media_policy
+    for i in 0..media.len() {
+        match media[i] {
+            .Image { path, url, data } => {
+                let src = MediaSource { path: path.clone(), url: url.clone(), data: data.clone() }
+                let raw = engine_media(try load_image_bytes(src, policy), "")?
+                let p = engine.config.image_processor
+                let params = ImageProcParams {
+                    image_mean: p.image_mean,
+                    image_std: p.image_std,
+                    patch_size: p.patch_size,
+                    merge_size: p.merge_size,
+                    temporal_patch_size: p.temporal_patch_size,
+                    shortest_edge: p.size.shortest_edge,
+                    longest_edge: p.size.longest_edge,
+                }
+                out.items.push(engine_media(try preprocess_image_bytes(raw, params), "")?)
+                out.num_images += 1
+            }
+            .Video { frames, .. } => {
+                let context = "media[$i] (video)"
+                let sources: Vec<MediaSource> = Vec.with_capacity(frames.len())
+                for f in 0..frames.len() {
+                    sources.push(engine_media(try MediaSource.from_frame_json(frames[f], f), context)?)
+                }
+                let raws = engine_media(try load_video_frames(sources, policy), context)?
+                let p = engine.config.video_processor
+                let params = VideoProcParams {
+                    image_mean: p.image_mean,
+                    image_std: p.image_std,
+                    patch_size: p.patch_size,
+                    merge_size: p.merge_size,
+                    shortest_edge: p.size.shortest_edge,
+                    longest_edge: p.size.longest_edge,
+                    max_video_tokens: p.max_video_tokens,
+                }
+                let patches = engine_media(try preprocess_video_frames(raws, params), context)?
+                out.num_videos += 1
+                out.num_video_patches += patches.len()
+                out.items.append_move(patches)
+            }
+        }
+    }
+    out
+}
+
+/// Whether `q` has more options than there are slots, so that it is asked in chunks.
+priv fn is_chunked(q: Question, n_slots: u64) -> bool {
+    match q {
+        .Choice { criteria, .. } => criteria.len() > n_slots,
+        _ => false,
+    }
+}
+
+/// Appends the branches that ask `q`. See `PreparedRequest.question_spans`.
+priv fn render_branches(
+    qid: str, q: Question, debias: u64, n_slots: u64, mut rendered: Vec<RenderedQuestion>,
+) fails { EngineError } {
+    if q is .Choice { instructions, criteria } && criteria.len() > n_slots {
+        let n = criteria.len()
+        for option in criteria {
+            if option.0 == NONE_OPTION {
+                fail EngineError {
+                    msg: "question '$qid': option '$NONE_OPTION' is reserved when there are more than $n_slots options"
+                }
+            }
+        }
+        // Each chunk also offers "none of these", which takes one slot.
+        let chunk = ceil_div(n, ceil_div(n, n_slots - 1))
+        let from: u64 = 0
+        while from < n {
+            let to = std.num.min(from + chunk, n)
+            let some: Vec<(str, std.json.Value)> = [criteria[i].clone() for i in from..to]
+            some.push((NONE_OPTION.clone(), .Str(NONE_DESCRIPTION.clone())))
+            let part: Question = .Choice { instructions: instructions.clone(), criteria: some }
+            rendered.push(engine_prompt(try render_question(qid, part))?)
+            from = to
+        }
+        return
+    }
+    let base = engine_prompt(try render_question(qid, q))?
+    let k = base.n_slots
+    let shifts = std.num.min(std.num.max<u64>(debias, 1), std.num.max<u64>(k, 1))
+    rendered.push(base)
+    for s in 1..shifts {
+        let order: Vec<u64> = [(i + s) % k for i in 0..k]
+        rendered.push(engine_prompt(try render_question(qid, q, .Some(order)))?)
+    }
+}
+
+/// Validates, renders and tokenizes `req` and loads its media. Uses no GPU. `debias` is how many
+/// rotations of its options each question is asked with; 0 means 1.
+pub fn ElephantEngine.prepare_request(
+    engine: ElephantEngine, move req: SystemOneRequest, debias: u64, debug: bool,
+) -> PreparedRequest
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+    } fails { EngineError } {
+    let t0 = std.sys.Clock.now()
+    if (try req.validate()) is .Err(e) { fail EngineError { msg: e.message() } }
+    if !req.media.is_empty() && engine.weights.vision.is_none() {
+        fail EngineError { msg: "request contains media, but engine was started with --no-vision" }
+    }
+    let t_media = std.sys.Clock.now()
+    let media = load_request_media(engine, req.media)?
+    let media_load_s = engine_elapsed(t_media)
+
+    let n_slots = engine.tokenizer.slot_ids.len()
+    let rendered: Vec<RenderedQuestion> = []
+    let question_spans: Vec<(u64, u64)> = Vec.with_capacity(req.questions.len())
+    for entry in req.questions {
+        let first = rendered.len()
+        render_branches(entry.0, entry.1, debias, n_slots, mut rendered)?
+        question_spans.push((first, rendered.len() - first))
+    }
+
+    let token_counts: Vec<u64> = [m.num_llm_tokens for m in media.items]
+    let TokenizedRequest { prefix_ids, mm_token_type_ids, suffixes, first_prompt } =
+        engine_prompt(try engine.tokenizer.split_prefix_and_suffixes(
+            req.state, rendered, req.media, token_counts, engine.config.full_attention_mode is .BlockBidirectional,
+        ))?
+
+    let longest: u64 = 0
+    let input_tokens = prefix_ids.len()
+    for s in suffixes {
+        longest = std.num.max(longest, s.len())
+        input_tokens += s.len()
+    }
+    longest += prefix_ids.len()
+    if longest > engine.max_branch_tokens {
+        fail EngineError {
+            msg: "state plus longest question is $longest tokens, limit is ${engine.max_branch_tokens}"
+        }
+    }
+    if input_tokens > engine.max_request_tokens {
+        fail EngineError { msg: "request is $input_tokens tokens, limit is ${engine.max_request_tokens}" }
+    }
+
+    let hashes: Vec<[u8; 32]> = [m.content_hash for m in media.items]
+    let cache_key = PrefixPool.compute_key(prefix_ids, hashes)
+    let vision_meta: Option<VisionBatchMeta> = .None
+    if !media.items.is_empty() && engine.config.vision is .Some(v) {
+        vision_meta = .Some(build_vision_batch_meta(media.items, v.spatial_merge_size, v.num_grid_per_side()))
+    }
+    PreparedRequest {
+        req,
+        debias,
+        debug,
+        rendered,
+        question_spans,
+        prefix_ids,
+        mm_token_type_ids,
+        suffixes,
+        vision_meta,
+        cache_key,
+        first_prompt,
+        input_tokens,
+        num_images: media.num_images,
+        num_videos: media.num_videos,
+        num_video_patches: media.num_video_patches,
+        render_s: engine_elapsed(t0) - media_load_s,
+        media_load_s,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The prefix cache
+// ---------------------------------------------------------------------------------------------
+
+pub fn ElephantEngine.cache_stats(engine: ElephantEngine) -> CacheStats { engine.prefix_cache.stats() }
+
+/// Drops every prefix that is not pinned and zeroes the counters.
+pub fn ElephantEngine.reset_cache(mut engine: ElephantEngine) { engine.prefix_cache.reset() }
+
+/// Looks a prefix up, counting a hit or a miss. The result holds one pin for the caller.
+pub fn ElephantEngine.try_get_cached_prefix(mut engine: ElephantEngine, key: [u8; 32]) -> Option<PrefixState> {
+    let state = engine.prefix_cache.get(key)?
+    let pinned = engine.prefix_cache.pin(state.unit_off)
+    assert pinned
+    .Some(state)
+}
+
+/// Gives back one pin. Traps when `state` is not pinned: a pin given back twice would be another
+/// reader's, whose prefix could then be overwritten while in use.
+pub fn ElephantEngine.unpin_prefix(mut engine: ElephantEngine, state: PrefixState) {
+    let was_pinned = engine.prefix_cache.unpin(state.unit_off)
+    assert was_pinned
+}
+
+/// Whether the prefix `key` is cached, or `p_len` tokens could be prefilled next to the prefixes
+/// pinned now.
+pub fn ElephantEngine.prefix_fits(mut engine: ElephantEngine, key: [u8; 32], p_len: u64) -> bool {
+    engine.prefix_cache.can_fit(key, p_len)
+}
+
+/// Turns a filled reservation into a prefix with one pin. Pins at once, because the next commit may
+/// evict anything unpinned.
+priv fn commit_pinned(
+    mut pool: PrefixPool, key: [u8; 32], unit_off: u64, p_len: u64, rope_delta: i32,
+) -> PrefixState fails { EngineError } {
+    let state = engine_cache(try pool.commit(key, unit_off, p_len, rope_delta))?
+    let pinned = pool.pin(state.unit_off)
+    assert pinned
+    state
+}
+
+/// Computes the prefix of `prep` and caches it, whether or not it is cached already. The result holds
+/// one pin for the caller. Fails when the pinned prefixes leave no room.
+pub fn ElephantEngine.prefill_cold_prefix(mut engine: ElephantEngine, prep: PreparedRequest) -> PrefixState
+    needs { std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } fails { EngineError } {
+    if prefill_solo(mut engine, prep)? is .Some(state) { return state }
+    let p_len = prep.prefix_ids.len()
+    let mib = fmt_mib(engine.prefix_cache.layout().bytes_for(p_len), 1)
+    fail EngineError { msg: "prefix slab cannot reserve $p_len tokens ($mib MiB) while active group holds pins" }
+}
+
+/// `.None` when the slab has no room.
+priv fn prefill_solo(mut engine: ElephantEngine, prep: PreparedRequest) -> Option<PrefixState>
+    needs { std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } fails { EngineError } {
+    let p_len = prep.prefix_ids.len()
+    let .Some((unit_off, _)) = engine.prefix_cache.reserve(p_len) else { return .None }
+    match move (try prefill_solo_into(mut engine, prep, unit_off)) {
+        .Ok(state) => .Some(state),
+        .Err(e) => {
+            engine.prefix_cache.cancel_reservation(unit_off)
+            fail e
+        }
+    }
+}
+
+/// The cached prefix of `prep`, or a fresh one, and whether it was cached. The prefix holds one pin
+/// for the caller.
+pub fn ElephantEngine.get_or_prefill_prefix(mut engine: ElephantEngine, prep: PreparedRequest) -> (PrefixState, bool)
+    needs { std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } fails { EngineError } {
+    if engine.try_get_cached_prefix(prep.cache_key) is .Some(state) { return (state, true) }
+    (engine.prefill_cold_prefix(prep)?, false)
+}
+
+/// Computes several prefixes in one forward pass. Each result in `.Ready` holds one pin for the caller.
+pub fn ElephantEngine.prefill_cold_prefixes(
+    mut engine: ElephantEngine, preps: [PreparedRequest],
+) -> PrefillBatchOutcome needs { std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } fails { EngineError } {
+    if preps.is_empty() { return .Ready { prefixes: [] } }
+    if preps.len() == 1 {
+        return match prefill_solo(mut engine, preps[0])? {
+            .Some(state) => .Ready { prefixes: [state] },
+            .None => .NeedSpace,
+        }
+    }
+    let total: u64 = 0
+    for p in preps {
+        if p.prefix_ids.is_empty() { fail EngineError { msg: "ragged prefix batch requires non-empty prefixes" } }
+        total += p.prefix_ids.len()
+    }
+    check_batch_size("ragged prefix batch", engine.scratch, total, preps.len())?
+
+    let spans: Vec<(u64, u64, u64)> = Vec.with_capacity(preps.len())
+    for p in preps {
+        let p_len = p.prefix_ids.len()
+        let .Some((unit_off, units)) = engine.prefix_cache.reserve(p_len) else {
+            cancel_spans(mut engine.prefix_cache, spans)
+            return .NeedSpace
+        }
+        spans.push((unit_off, units, p_len))
+    }
+    let rope_deltas = match move (try prefill_ragged_into(mut engine, preps, spans)) {
+        .Ok(d) => d,
+        .Err(e) => {
+            cancel_spans(mut engine.prefix_cache, spans)
+            fail e
+        }
+    }
+    let prefixes: Vec<PrefixState> = Vec.with_capacity(preps.len())
+    for i in 0..preps.len() {
+        let (unit_off, _, p_len) = spans[i]
+        match move (try commit_pinned(mut engine.prefix_cache, preps[i].cache_key, unit_off, p_len, rope_deltas[i])) {
+            .Ok(state) => prefixes.push(state),
+            .Err(e) => {
+                for done in prefixes { let _ = engine.prefix_cache.unpin(done.unit_off) }
+                cancel_spans(mut engine.prefix_cache, spans[i..])
+                fail e
+            }
+        }
+    }
+    .Ready { prefixes }
+}
+
+priv fn cancel_spans(mut pool: PrefixPool, spans: [(u64, u64, u64)]) {
+    for s in spans { pool.cancel_reservation(s.0) }
+}
+
+/// Fails unless a pass of `tokens` rows and `branches` sequences fits the scratch buffers.
+priv fn check_batch_size(what: str, sc: ScratchBuffers, tokens: u64, branches: u64) fails { EngineError } {
+    let padded = align16(tokens)
+    if padded > sc.cap_tokens {
+        fail EngineError {
+            msg: "$what tokens $tokens (padded $padded) exceeds pre-allocated scratch capacity ${sc.cap_tokens}"
+        }
+    }
+    if branches > sc.max_branches {
+        fail EngineError { msg: "$what branch count $branches exceeds pre-allocated cap ${sc.max_branches}" }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prefill
+// ---------------------------------------------------------------------------------------------
+
+/// The host-side arrays of one prefill pass: prefixes back to back.
+priv struct PrefixRows {
+    ids: Vec<u32>
+    /// Where each prefix starts, then the total.
+    cu: Vec<i32>
+    tok2br: Vec<i32>
+    lens: Vec<i32>
+    pos_t: Vec<i32>
+    pos_h: Vec<i32>
+    pos_w: Vec<i32>
+    rope_deltas: Vec<i32>
+}
+
+priv fn PrefixRows.with_capacity(tokens: u64, prefixes: u64) -> PrefixRows {
+    let cu: Vec<i32> = Vec.with_capacity(prefixes + 1)
+    cu.push(0)
+    PrefixRows {
+        ids: Vec.with_capacity(tokens),
+        cu,
+        tok2br: Vec.with_capacity(tokens),
+        lens: Vec.with_capacity(prefixes),
+        pos_t: Vec.with_capacity(tokens),
+        pos_h: Vec.with_capacity(tokens),
+        pos_w: Vec.with_capacity(tokens),
+        rope_deltas: Vec.with_capacity(prefixes),
+    }
+}
+
+/// Appends the prefix of `prep`, with its own positions from 0.
+priv fn PrefixRows.push(mut rows: PrefixRows, prep: PreparedRequest, merge: u64) fails { EngineError } {
+    let n = prep.prefix_ids.len()
+    let grids: Vec<[u64; 3]> = if prep.vision_meta is .Some(m) { m.grids.clone() } else { [] }
+    let pos = engine_media(try compute_prefix_mrope_positions(prep.mm_token_type_ids, grids, merge), "")?
+    let branch = rows.lens.len().to_i32()
+    let start = rows.cu[rows.cu.len() - 1]
+    rows.ids.append_copy(prep.prefix_ids)
+    for _ in 0..n { rows.tok2br.push(branch) }
+    rows.lens.push(n.to_i32())
+    rows.cu.push(start + n.to_i32())
+    rows.pos_t.append_copy(pos.pos_t)
+    rows.pos_h.append_copy(pos.pos_h)
+    rows.pos_w.append_copy(pos.pos_w)
+    rows.rope_deltas.push(pos.rope_delta)
+}
+
+priv fn vision_merge(config: ModelConfig) -> u64 {
+    if config.vision is .Some(v) { v.spatial_merge_size } else { 2 }
+}
+
+/// Writes the positions of `rows` for the attention layers.
+priv fn upload_prefix_positions(engine: ElephantEngine, rows: PrefixRows)
+    needs { tusk_gpu.CudaSys } fails { EngineError } {
+    let sc = engine.scratch
+    engine_gpu(try tusk_gpu.write_i32(engine.stream, rows.pos_t, sc.d_pos_t.view_all()), "prefix positions")?
+    engine_gpu(try tusk_gpu.write_i32(engine.stream, rows.pos_h, sc.d_pos_h.view_all()), "prefix positions")?
+    engine_gpu(try tusk_gpu.write_i32(engine.stream, rows.pos_w, sc.d_pos_w.view_all()), "prefix positions")?
+}
+
+/// Runs the prefix of `prep` alone, writing its layer states into the reserved span at `unit_off`,
+/// then commits the span.
+priv fn prefill_solo_into(mut engine: ElephantEngine, prep: PreparedRequest, unit_off: u64) -> PrefixState
+    needs { std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } fails { EngineError } {
+    let p_len = prep.prefix_ids.len()
+    check_batch_size("prefix", engine.scratch, p_len, 1)?
+    let rows = PrefixRows.with_capacity(p_len, 1)
+    rows.push(prep, vision_merge(engine.config))?
+    dump_prefix_inputs(engine, prep, rows)?
+    engine.dump_seq = 0
+
+    embed_tokens(mut engine, rows.ids)?
+    if prep.vision_meta is .Some(meta) { embed_vision(mut engine, meta, prep.prefix_ids, 0, p_len)? }
+    upload_prefix_positions(engine, rows)?
+    let cu = engine_gpu(
+        try tusk_gpu.SeqLens.write_into(engine.stream, engine.scratch.d_cu_prefix, rows.cu), "prefix offsets",
+    )?
+    let pass = ForwardPass {
+        name: "prefix", m: p_len, m_pad: align16(p_len), cu, states: .Solo { unit_off, p_len },
+    }
+    run_layers(mut engine, pass)?
+    print_blas_log(mut engine.blas)
+    commit_pinned(mut engine.prefix_cache, prep.cache_key, unit_off, p_len, rows.rope_deltas[0])?
+}
+
+/// Runs the prefixes of `preps` in one pass, writing their layer states into the reserved `spans`
+/// (`(unit_off, units, p_len)`), and returns their rope deltas.
+priv fn prefill_ragged_into(
+    mut engine: ElephantEngine, preps: [PreparedRequest], spans: [(u64, u64, u64)],
+) -> Vec<i32> needs { std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } fails { EngineError } {
+    let total: u64 = 0
+    for s in spans { total += s.2 }
+    let rows = PrefixRows.with_capacity(total, preps.len())
+    let merge = vision_merge(engine.config)
+    for p in preps { rows.push(p, merge)? }
+
+    embed_tokens(mut engine, rows.ids)?
+    // One request after another, each reusing the arena; stream order keeps them apart.
+    for i in 0..preps.len() {
+        if preps[i].vision_meta is .Some(meta) {
+            embed_vision(mut engine, meta, preps[i].prefix_ids, rows.cu[i].to_u64(), total)?
+        }
+    }
+    upload_prefix_positions(engine, rows)?
+    let st = engine.stream
+    let sc = engine.scratch
+    let cu = engine_gpu(try tusk_gpu.SeqLens.write_into(st, sc.d_cu, rows.cu), "ragged prefix offsets")?
+    let tok2br = engine_gpu(
+        try tusk_gpu.TokToBranch.write_into(st, sc.d_tok2br, rows.cu, rows.tok2br), "ragged prefix branches",
+    )?
+    let lens = try { tusk_gpu.PrefixLens.write_into(st, sc.d_prefix_lens, rows.lens)? } catch {
+        tusk_gpu.GpuError { msg } => fail EngineError { msg: "ragged prefix lengths: $msg" }
+    }
+    let (ptrs, slots) = engine_cache(try engine.prefix_cache.pack_reserved_ptrs(spans, lens, st, sc.d_ptr_table))?
+    let pass = ForwardPass {
+        name: "ragged_prefix", m: total, m_pad: align16(total), cu, states: .Ragged { tok2br, ptrs, slots },
+    }
+    run_layers(mut engine, pass)?
+    print_blas_log(mut engine.blas)
+    rows.rope_deltas
+}
+
+/// Writes the embeddings of `ids` to the first rows of `scratch.hidden`.
+priv fn embed_tokens(mut engine: ElephantEngine, ids: [u32])
+    needs { std.sys.Fs, tusk_gpu.CudaSys } fails { EngineError } {
+    let st = engine.stream
+    let hidden = engine.scratch.hidden.view_all()
+    match engine.weights.embed_tokens {
+        .Gpu(table) => {
+            let d_ids = engine.scratch.token_ids.view_all()
+            engine_gpu(try tusk_gpu.write_u32(st, ids, d_ids), "token ids")?
+            let text = engine.config.text
+            engine_gpu(
+                try embed_gather_bf16(
+                    engine.bundle.kernels, table.view_all(), d_ids, hidden, ids.len(), text.hidden_size,
+                    text.vocab_size, st,
+                ),
+                "embed_gather_bf16",
+            )?
+        }
+        .Cpu { table, vocab_size, hidden_size } => {
+            let .Some(fd) = engine.embed_fd else {
+                fail EngineError { msg: "the embedding table on disk is not open" }
+            }
+            // The previous pass may still be copying out of this staging buffer.
+            engine_gpu(try st.synchronize(), "embedding staging")?
+            let row_bytes = hidden_size * BF16_BYTES
+            let row = std.bytes.Bytes.with_capacity(row_bytes)
+            for i in 0..ids.len() {
+                let id = ids[i].to_u64()
+                if id >= vocab_size {
+                    fail EngineError { msg: "token id $id out of vocab range $vocab_size" }
+                }
+                engine_weights(try table.read_bytes(fd, id * hidden_size, hidden_size, mut row))?
+                engine_gpu(
+                    try engine.scratch.pinned_embeds.write_from_u8(i * row_bytes, row.view_of()), "embedding staging",
+                )?
+            }
+            engine_gpu(
+                try engine.scratch.pinned_embeds.copy_to_device_async(st, hidden, ids.len() * row_bytes),
+                "embedding upload",
+            )?
+        }
+    }
+}
+
+/// Encodes the media of one prefix and puts the results over its placeholder tokens. The prefix has
+/// tokens `prefix_ids` and starts at row `first_row` of the `total_rows` in this pass. Uses the work
+/// arena and `normed`, which are idle before layer 0.
+priv fn embed_vision(
+    mut engine: ElephantEngine, meta: VisionBatchMeta, prefix_ids: [u32], first_row: u64, total_rows: u64,
+) needs { tusk_gpu.CudaSys } fails { EngineError } {
+    let positions: Vec<i32> = []
+    for i in 0..prefix_ids.len() {
+        let id = prefix_ids[i]
+        if id == engine.config.image_token_id || id == engine.config.video_token_id {
+            positions.push((first_row + i).to_i32())
+        }
+    }
+    let n = meta.total_llm_tokens
+    if positions.len() != n {
+        fail EngineError {
+            msg: "vision scatter mismatch: ${positions.len()} placeholder tokens vs $n merged vision tokens"
+        }
+    }
+    let .Some(vcfg) = engine.config.vision else { fail EngineError { msg: "the model has no vision tower" } }
+    let .Some(vw) = engine.weights.vision else { fail EngineError { msg: "the vision tower is not loaded" } }
+    let .Some(vsc) = engine.scratch.vision else {
+        fail EngineError { msg: "vision scratch not pre-allocated" }
+    }
+    let st = engine.stream
+    let sc = engine.scratch
+    let h = engine.config.text.hidden_size
+    let merged = engine_gpu(try sc.normed.slice_elems(BF16_BYTES, 0, n * h), "vision embeddings")?
+    engine_gpu(
+        try encode_vision_batch(
+            vcfg, vw, meta, sc.work_arena.view_all(), vsc, merged, mut engine.blas, engine.bundle, st,
+        ),
+        "vision encoder",
+    )?
+    let rows = engine_gpu(
+        try tusk_gpu.RowIndices.write_into(st, vsc.d_scatter_pos, positions, total_rows), "vision positions",
+    )?
+    engine_gpu(
+        try scatter_vision_embeds(engine.bundle.kernels, sc.hidden.view_all(), merged, rows, n, h, st),
+        "scatter_vision_embeds",
+    )?
+}
+
+// ---------------------------------------------------------------------------------------------
+// The decoder
+// ---------------------------------------------------------------------------------------------
+
+/// One run of all decoder layers over the first `m` rows of `scratch.hidden`.
+priv struct ForwardPass {
+    /// For error messages and dump files.
+    name: str
+    m: u64
+    /// `m` rounded up to a multiple of 16; the kernels zero the rows in between.
+    m_pad: u64
+    cu: tusk_gpu.SeqLens
+    states: PassStates
+}
+
+/// Where a pass keeps the layer states of its sequences.
+priv enum PassStates {
+    /// One prefix, written straight into its slab span.
+    Solo { unit_off: u64, p_len: u64 }
+    /// Several prefixes, written through pointer tables.
+    Ragged { tok2br: tusk_gpu.TokToBranch, ptrs: tusk_gpu.PackedPtrs, slots: PrefillPtrSlots }
+    /// Branches that read the states of their prefixes through pointer tables, and keep none.
+    Suffix {
+        tok2br: tusk_gpu.TokToBranch
+        prefix_lens: tusk_gpu.PrefixLens
+        ptrs: tusk_gpu.PackedPtrs
+        slots: PrefillPtrSlots
+    }
+}
+
+/// `y[m, out] = x[m, in] . w`. `x` is BF16; in FP8 mode the kernel before has already put the
+/// quantized activations in `scratch.act_q`, and `x` is not read.
+priv fn run_linear(
+    mut engine: ElephantEngine, w: LinearWeight, x: tusk_gpu.DeviceView, y: tusk_gpu.DeviceView, pass: ForwardPass, label: str,
+) needs { std.sys.Fs, tusk_gpu.CudaSys } fails { EngineError } {
+    let (m, n, k) = (pass.m, w.out_features, w.in_features)
+    let st = engine.stream
+    let ran = match w.data {
+        .Bf16(d) => try engine.blas.gemm_bf16(x, d.view_all(), y, m, n, k, st),
+        .Quant { q, scales } => {
+            let (act_q, act_scales) = (engine.scratch.act_q.view_all(), engine.scratch.act_scales.view_all())
+            if w.quant is .Int8 {
+                // The weights are Hadamard-rotated, so the activations must be too.
+                pass_step(
+                    try hadamard_quantize_rows_int8(engine.bundle.kernels, x, act_q, act_scales, m, pass.m_pad, k, st),
+                    pass.name, label,
+                )?
+            }
+            try gemm_w8a8_dispatch(
+                engine.rt, mut engine.blas, engine.selector, engine.bundle.kernels, w.quant, act_q, act_scales, q.view_all(),
+                scales.view_all(), y, m, pass.m_pad, n, k, st,
+            )
+        }
+    }
+    if move ran is .Err(e) {
+        fail EngineError {
+            msg: "GEMM in ${pass.name}.$label (quant=${w.quant.name()}, M=$m, N=$n, K=$k): ${e.msg}"
+        }
+    }
+    if engine.dump_dir.is_some() && pass.states is .Solo { .. } && !(w.quant is .Bf16) {
+        dump_linear(mut engine, y, m, n, k, label)?
+    }
+}
+
+/// Runs every decoder layer. The last MLP output stays in `scratch.mixer_out`, not yet added to
+/// `scratch.hidden`.
+priv fn run_layers(mut engine: ElephantEngine, pass: ForwardPass)
+    needs { std.sys.Fs, tusk_gpu.CudaSys } fails { EngineError } {
+    let c = engine.config.text
+    let (m, m_pad, h, inter, eps) = (pass.m, pass.m_pad, c.hidden_size, c.intermediate_size, c.rms_norm_eps)
+    let st = engine.stream
+    let hidden = engine.scratch.hidden.view_all()
+    let normed = engine.scratch.normed.view_all()
+    let mixer_out = engine.scratch.mixer_out.view_all()
+    let gate_up = engine.scratch.at(engine.scratch.plan.mlp_gate_up)
+    let mid = engine.scratch.at(engine.scratch.plan.mlp_mid)
+    // In FP8 mode the norm and SwiGLU kernels also quantize what they write. The other modes take
+    // BF16: INT8 has to rotate it first, in `run_linear`.
+    let fp8 = engine.weights.quant_mode is .Fp8
+    let quant = fused_quant(engine)
+
+    let gdn_idx: u64 = 0
+    let full_idx: u64 = 0
+    for li in 0..engine.weights.layers.len() {
+        let layer = engine.weights.layers[li]
+        // Adds the previous layer's MLP output to the residual stream on the way.
+        let delta: Option<tusk_gpu.DeviceView> = if li > 0 { .Some(mixer_out) } else { .None }
+        let needs_bf16 = !fp8 || layer.mixer is .Gdn(_)
+        pass_step(
+            try rmsnorm_zc_fused(
+                engine.bundle.kernels, hidden, delta, layer.input_layernorm_w.view_all(), if needs_bf16 { .Some(normed) } else { .None },
+                quant, m, m_pad, h, eps, st,
+            ),
+            pass.name, "input_layernorm",
+        )?
+        dump_layer_input(engine, pass, li)?
+
+        match layer.mixer {
+            .Gdn(g) => {
+                run_gdn(mut engine, g, pass, gdn_idx)?
+                gdn_idx += 1
+            }
+            .FullAttn(f) => {
+                run_attention(mut engine, f, pass, full_idx)?
+                full_idx += 1
+            }
+        }
+
+        let mlp_in: Option<tusk_gpu.DeviceView> = if fp8 { .None } else { .Some(normed) }
+        pass_step(
+            try rmsnorm_zc_fused(
+                engine.bundle.kernels, hidden, .Some(mixer_out), layer.post_attention_layernorm_w.view_all(), mlp_in, quant, m, m_pad,
+                h, eps, st,
+            ),
+            pass.name, "post_attention_layernorm",
+        )?
+        run_linear(mut engine, layer.gate_up_proj, normed, gate_up, pass, "mlp.gate_up")?
+        let mlp_mid: Option<tusk_gpu.DeviceView> = if fp8 { .None } else { .Some(mid) }
+        pass_step(
+            try swiglu_quant(engine.bundle.kernels, gate_up, mlp_mid, quant, m, m_pad, inter, st), pass.name, "mlp.swiglu",
+        )?
+        run_linear(mut engine, layer.down_proj, mid, mixer_out, pass, "mlp.down")?
+    }
+}
+
+/// Where fused kernels write quantized activations: the act buffers in FP8 mode, else nowhere.
+priv fn fused_quant(engine: ElephantEngine) -> Option<QuantOut> {
+    if !(engine.weights.quant_mode is .Fp8) { return .None }
+    .Some(QuantOut {
+        mode: .Fp8, q: engine.scratch.act_q.view_all(), scales: engine.scratch.act_scales.view_all(),
+    })
+}
+
+/// Gated delta net number `idx`, from `scratch.normed` to `scratch.mixer_out`.
+priv fn run_gdn(mut engine: ElephantEngine, g: GdnLayerWeights, pass: ForwardPass, idx: u64)
+    needs { std.sys.Fs, tusk_gpu.CudaSys } fails { EngineError } {
+    let c = engine.config.text
+    let m = pass.m
+    let name = pass.name
+    let st = engine.stream
+    let (kd, vd, vh) = (c.gdn_key_dim(), c.gdn_value_dim(), c.linear_num_value_heads)
+    let sc = engine.scratch
+    let p = sc.plan
+    let normed = sc.normed.view_all()
+    let (qkvz, core) = (sc.at(p.gdn_qkvz), sc.at(p.gdn_core))
+    let conv = ConvOut { q: sc.at(p.gdn_q), k: sc.at(p.gdn_k), v: sc.at(p.gdn_v), z: sc.at(p.gdn_z) }
+    let (a, b) = (sc.at(p.gdn_a), sc.at(p.gdn_b))
+
+    run_linear(mut engine, g.qkvz_proj, normed, qkvz, pass, "gdn.qkvz_proj")?
+    pass_step(
+        try gdn_ab_proj(
+            engine.bundle.kernels, normed, g.in_proj_a.view_all(), g.in_proj_b.view_all(), a, b, m, vh, c.hidden_size, st,
+        ),
+        name, "gdn.ab_proj",
+    )?
+
+    let conv_w = g.conv1d_w.view_all()
+    let init: Option<tusk_gpu.PtrTable> = .None
+    let final_state: RecurrenceFinalState = .None
+    match pass.states {
+        .Solo { unit_off, .. } => {
+            let state = engine_cache(try engine.prefix_cache.gdn_conv_view_at(unit_off, idx))?
+            pass_step(
+                try gdn_conv1d_prefix(engine.bundle.kernels, qkvz, conv_w, .Some(state), conv, m, kd, vd, st), name, "gdn_conv1d",
+            )?
+            final_state = .Contiguous(engine_cache(try engine.prefix_cache.gdn_recurrent_view_at(unit_off, idx))?)
+        }
+        .Ragged { tok2br, ptrs, slots } => {
+            let state = engine_gpu(try ptrs.get(slots.conv_slots[idx]), "conv state table")?
+            pass_step(
+                try gdn_conv1d_prefix_ragged(engine.bundle.kernels, qkvz, conv_w, pass.cu, tok2br, state, conv, kd, vd, st),
+                name, "gdn_conv1d",
+            )?
+            final_state = .Scattered(engine_gpu(try ptrs.get(slots.rec_slots[idx]), "recurrent state table")?)
+        }
+        .Suffix { tok2br, ptrs, slots, .. } => {
+            let state = engine_gpu(try ptrs.get(slots.conv_slots[idx]), "conv state table")?
+            pass_step(
+                try gdn_conv1d_suffix_ragged(engine.bundle.kernels, qkvz, conv_w, pass.cu, tok2br, state, conv, kd, vd, st),
+                name, "gdn_conv1d",
+            )?
+            init = .Some(engine_gpu(try ptrs.get(slots.rec_slots[idx]), "recurrent state table")?)
+        }
+    }
+    let input = RecurrenceIn {
+        q: conv.q, k: conv.k, v: conv.v, a_proj: a, b_proj: b, a_log: g.a_log.view_all(), dt_bias: g.dt_bias.view_all(),
+    }
+    pass_step(
+        try gdn_recurrence(engine.bundle.kernels, input, pass.cu, init, final_state, core, c.linear_num_key_heads, vh, st),
+        name, "gdn_recurrence",
+    )?
+
+    // The kernel quantizes wide rows from a BF16 copy, so it needs one even in FP8 mode.
+    let quant = fused_quant(engine)
+    let out: Option<tusk_gpu.DeviceView> =
+        if quant.is_none() || vd > GATED_NORM_STAGED_COLS { .Some(normed) } else { .None }
+    pass_step(
+        try rmsnorm_gated_quant(
+            engine.bundle.kernels, core, conv.z, g.norm_w.view_all(), out, quant, m, pass.m_pad, vh, c.linear_value_head_dim,
+            c.rms_norm_eps, st,
+        ),
+        name, "gdn_rmsnorm_gated",
+    )?
+    run_linear(mut engine, g.out_proj, normed, engine.scratch.mixer_out.view_all(), pass, "gdn.out_proj")?
+}
+
+/// Full-attention layer number `idx`, from `scratch.normed` to `scratch.mixer_out`.
+priv fn run_attention(mut engine: ElephantEngine, f: FullAttnLayerWeights, pass: ForwardPass, idx: u64)
+    needs { std.sys.Fs, tusk_gpu.CudaSys } fails { EngineError } {
+    let c = engine.config.text
+    let m = pass.m
+    let name = pass.name
+    let st = engine.stream
+    let (qh, kvh) = (c.num_attention_heads, c.num_key_value_heads)
+    let causal = engine.config.full_attention_mode is .Causal
+    let sc = engine.scratch
+    let p = sc.plan
+    let (raw, out, q, gate) = (sc.at(p.attn_qkv_raw), sc.at(p.attn_out), sc.at(p.attn_q), sc.at(p.attn_gate))
+    let mixer_out = sc.mixer_out.view_all()
+
+    run_linear(mut engine, f.qkv_proj, sc.normed.view_all(), raw, pass, "attn.qkv_proj")?
+    let shape = QkvPrepShape {
+        t: m,
+        num_q_heads: qh,
+        num_kv_heads: kvh,
+        head_dim: c.head_dim,
+        rotary_dim: c.rotary_dim(),
+        sec1: c.rope_parameters.mrope_section[1].to_i32(),
+        sec2: c.rope_parameters.mrope_section[2].to_i32(),
+        rope_theta: c.rope_parameters.rope_theta,
+        eps: c.rms_norm_eps,
+        // The cached prefix is head-major; ragged suffixes stay token-major.
+        kv_head_major: !(pass.states is .Suffix { .. }),
+    }
+    let (q_norm, k_norm) = (f.q_norm_w.view_all(), f.k_norm_w.view_all())
+    let (pos_t, pos_h, pos_w) = (sc.d_pos_t.view_all(), sc.d_pos_h.view_all(), sc.d_pos_w.view_all())
+    match pass.states {
+        .Solo { unit_off, p_len } => {
+            let k = engine_cache(try engine.prefix_cache.full_k_view_at(unit_off, p_len, idx))?
+            let v = engine_cache(try engine.prefix_cache.full_v_view_at(unit_off, p_len, idx))?
+            pass_step(
+                try attn_qkv_prep(
+                    engine.bundle, shape, raw, q_norm, k_norm, pos_t, pos_h, pos_w, q, gate, k, v, st,
+                ),
+                name, "attn_qkv_prep",
+            )?
+            pass_step(try attn_prefill(engine.bundle.kernels, q, gate, k, v, out, m, qh, kvh, causal, st), name, "attn_prefill")?
+        }
+        .Ragged { tok2br, ptrs, slots } => {
+            let k = engine_gpu(try ptrs.get(slots.k_slots[idx]), "key table")?
+            let v = engine_gpu(try ptrs.get(slots.v_slots[idx]), "value table")?
+            pass_step(
+                try attn_qkv_prep_ragged(
+                    engine.bundle, shape, raw, q_norm, k_norm, pos_t, pos_h, pos_w, pass.cu, tok2br, q, gate, k, v, st,
+                ),
+                name, "attn_qkv_prep",
+            )?
+            pass_step(
+                try attn_prefill_ragged(engine.bundle.kernels, q, gate, pass.cu, k, v, out, qh, kvh, causal, st), name, "attn_prefill",
+            )?
+        }
+        .Suffix { prefix_lens, ptrs, slots, .. } => {
+            let (k, v) = (sc.at(p.attn_k_suf), sc.at(p.attn_v_suf))
+            // Text after the prefix has the same position on all three axes.
+            let pos = sc.d_pos.view_all()
+            pass_step(
+                try attn_qkv_prep(engine.bundle, shape, raw, q_norm, k_norm, pos, pos, pos, q, gate, k, v, st),
+                name, "attn_qkv_prep",
+            )?
+            let prefix_k = engine_gpu(try ptrs.get(slots.k_slots[idx]), "key table")?
+            let prefix_v = engine_gpu(try ptrs.get(slots.v_slots[idx]), "value table")?
+            pass_step(
+                try attn_suffix_splitkv(
+                    engine.bundle.kernels, SuffixIn { q, gate, k, v }, pass.cu, prefix_lens, prefix_k, prefix_v, out, qh, kvh, causal,
+                    st,
+                ),
+                name, "attn_splitkv",
+            )?
+        }
+    }
+    // No fused kernel quantizes the attention output, so FP8 mode does it here.
+    if fused_quant(engine) is .Some(act) {
+        pass_step(
+            try quantize_tokens_fp8(engine.bundle.kernels, out, act.q, act.scales, m, pass.m_pad, qh * c.head_dim, st),
+            name, "quantize_tokens_fp8",
+        )?
+    }
+    run_linear(mut engine, f.o_proj, out, mixer_out, pass, "attn.o_proj")?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Suffix branches
+// ---------------------------------------------------------------------------------------------
+
+/// Whether branches run one at a time.
+pub fn ElephantEngine.fork_sequential(engine: ElephantEngine) -> bool { engine.fork_sequential_flag }
+
+/// Most tokens worth packing into one `prefill_cold_prefixes` call on this GPU.
+pub fn ElephantEngine.prefill_batch_token_cap(engine: ElephantEngine) -> u64 {
+    std.num.min(
+        tusk.prefill_batch_token_cap(engine.selector, engine.rt.info.arch_code, engine.weights.quant_mode),
+        engine.scratch.cap_tokens,
+    )
+}
+
+/// Most prefixes that `prefill_cold_prefixes` takes in one call.
+pub fn ElephantEngine.max_prefill_batch_size(engine: ElephantEngine) -> u64 { engine.scratch.max_branches }
+
+/// Sends quantized GEMMs through cuBLASLt instead of tusk's own kernel, for benchmarks.
+pub fn ElephantEngine.set_force_blas(mut engine: ElephantEngine, force: bool) { engine.blas.force_blas = force }
+
+/// `(free, total)` device bytes as the driver reports them, with 0 free when it does not answer.
+pub fn ElephantEngine.gpu_mem_info_raw(engine: ElephantEngine) -> (u64, u64) needs { tusk_gpu.CudaSys } {
+    match move (try engine.rt.mem_info_raw()) {
+        .Ok(m) => m,
+        .Err(_) => (0, engine.rt.info.total_bytes),
+    }
+}
+
+/// Scores `branches` in as few passes as the fork mode, `max_batch_suffix_tokens` and
+/// `MAX_MICROBATCH_BRANCHES` allow. Their prefixes must be pinned.
+pub fn ElephantEngine.run_branches(
+    mut engine: ElephantEngine, branches: [SuffixBranch], return_hidden: bool,
+) -> SuffixBatchOut needs { std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } fails { EngineError } {
+    let logits: Vec<Vec<f64>> = Vec.with_capacity(branches.len())
+    let hidden: Vec<Vec<f32>> = []
+    let from: u64 = 0
+    while from < branches.len() {
+        let to = from + 1
+        let tokens = branches[from].suffix_ids.len()
+        while !engine.fork_sequential_flag && to < branches.len() && to - from < engine.scratch.max_branches {
+            tokens += branches[to].suffix_ids.len()
+            if tokens > engine.max_batch_suffix_tokens { break }
+            to += 1
+        }
+        let out = engine.run_suffixes_batch(branches[from..to], return_hidden)?
+        let SuffixBatchOut { logits: batch_logits, hidden: batch_hidden } = move out
+        logits.append_move(batch_logits)
+        if move batch_hidden is .Some(rows) { hidden.append_move(rows) }
+        from = to
+    }
+    SuffixBatchOut { logits, hidden: if return_hidden && !branches.is_empty() { .Some(hidden) } else { .None } }
+}
+
+/// The device addresses of every branch's prefix states, layer by layer.
+priv fn pack_prefix_tables(
+    engine: ElephantEngine, branches: [SuffixBranch], lens: tusk_gpu.PrefixLens,
+) -> (tusk_gpu.PackedPtrs, PrefillPtrSlots) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError, CacheError } {
+    let pool = engine.prefix_cache
+    let l = pool.layout()
+    let packer = tusk_gpu.PtrPacker.with_capacity(2 * (l.n_full + l.n_gdn) * branches.len())
+    let slots = PrefillPtrSlots { k_slots: [], v_slots: [], rec_slots: [], conv_slots: [] }
+    let views: Vec<tusk_gpu.DeviceView> = Vec.with_capacity(branches.len())
+    for i in 0..l.n_full {
+        views.clear()
+        for b in branches { views.push(pool.full_k_view(b.prefix, i)?) }
+        slots.k_slots.push(packer.push_scaled(views, BF16_BYTES, lens, l.kv_elems_per_tok)?)
+        views.clear()
+        for b in branches { views.push(pool.full_v_view(b.prefix, i)?) }
+        slots.v_slots.push(packer.push_scaled(views, BF16_BYTES, lens, l.kv_elems_per_tok)?)
+    }
+    for i in 0..l.n_gdn {
+        views.clear()
+        for b in branches { views.push(pool.gdn_recurrent_view(b.prefix, i)?) }
+        slots.rec_slots.push(packer.push_fixed(views, F32_BYTES, l.rec_elems)?)
+        views.clear()
+        for b in branches { views.push(pool.gdn_conv_view(b.prefix, i)?) }
+        slots.conv_slots.push(packer.push_fixed(views, BF16_BYTES, l.conv_elems)?)
+    }
+    (packer.write_into(engine.stream, engine.scratch.d_ptr_table)?, slots)
+}
+
+/// Scores all `branches` in one pass, whichever prefixes they continue. The prefixes are read in
+/// place and must be pinned.
+pub fn ElephantEngine.run_suffixes_batch(
+    mut engine: ElephantEngine, branches: [SuffixBranch], return_hidden: bool,
+) -> SuffixBatchOut needs { std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } fails { EngineError } {
+    if branches.is_empty() { return SuffixBatchOut { logits: [], hidden: .None } }
+    let count = branches.len()
+    let n_slots = engine.tokenizer.slot_ids.len()
+    let total: u64 = 0
+    for b in branches {
+        if b.suffix_ids.is_empty() { fail EngineError { msg: "a suffix branch has no tokens" } }
+        if b.n_slots > n_slots { fail EngineError { msg: "a branch shows ${b.n_slots} slots of $n_slots" } }
+        total += b.suffix_ids.len()
+    }
+    check_batch_size("suffix batch", engine.scratch, total, count)?
+
+    let ids: Vec<u32> = Vec.with_capacity(total)
+    let cu: Vec<i32> = Vec.with_capacity(count + 1)
+    let tok2br: Vec<i32> = Vec.with_capacity(total)
+    let lens: Vec<i32> = Vec.with_capacity(count)
+    let ends: Vec<i32> = Vec.with_capacity(count)
+    let pos: Vec<i32> = Vec.with_capacity(total)
+    cu.push(0)
+    for i in 0..count {
+        let b = branches[i]
+        let p_len = b.prefix.prefix_len.to_i32()
+        lens.push(p_len)
+        for j in 0..b.suffix_ids.len() {
+            tok2br.push(i.to_i32())
+            pos.push(p_len + j.to_i32() + b.prefix.rope_delta)
+        }
+        ids.append_copy(b.suffix_ids)
+        cu.push(ids.len().to_i32())
+        ends.push(ids.len().to_i32() - 1)
+    }
+
+    embed_tokens(mut engine, ids)?
+    let st = engine.stream
+    let sc = engine.scratch
+    let d_cu = engine_gpu(try tusk_gpu.SeqLens.write_into(st, sc.d_cu, cu), "suffix offsets")?
+    let d_tok2br = engine_gpu(try tusk_gpu.TokToBranch.write_into(st, sc.d_tok2br, cu, tok2br), "suffix branches")?
+    let d_lens = try { tusk_gpu.PrefixLens.write_into(st, sc.d_prefix_lens, lens)? } catch {
+        tusk_gpu.GpuError { msg } => fail EngineError { msg: "prefix lengths: $msg" }
+    }
+    engine_gpu(try tusk_gpu.write_i32(st, pos, sc.d_pos.view_all()), "suffix positions")?
+    let d_ends = engine_gpu(try tusk_gpu.RowIndices.write_into(st, sc.d_ends, ends, total), "suffix ends")?
+    let (ptrs, slots) = try { pack_prefix_tables(engine, branches, d_lens)? } catch {
+        tusk_gpu.GpuError { msg } => fail EngineError { msg: "prefix tables: $msg" },
+        CacheError { msg } => fail EngineError { msg: "prefix tables: $msg" },
+    }
+    let pass = ForwardPass {
+        name: "suffix",
+        m: total,
+        m_pad: align16(total),
+        cu: d_cu,
+        states: .Suffix { tok2br: d_tok2br, prefix_lens: d_lens, ptrs, slots },
+    }
+    run_layers(mut engine, pass)?
+    print_blas_log(mut engine.blas)
+
+    // Only the last row of each branch is read out, in f32 so the result does not depend on the batch.
+    let h = engine.config.text.hidden_size
+    let (d_h, d_logits) = (sc.d_h_readout.view_all(), sc.d_logits.view_all())
+    pass_step(
+        try gather_final_norm_f32(
+            engine.bundle.kernels, sc.hidden.view_all(), .Some(sc.mixer_out.view_all()),
+            engine.weights.final_norm_w.view_all(), d_ends, d_h, count, h, engine.config.text.rms_norm_eps, st,
+        ),
+        "suffix", "gather_final_norm",
+    )?
+    pass_step(
+        try slot_readout_f32(
+            engine.bundle.kernels, d_h, engine.weights.slot_w_f32.view_all(), d_logits, count, n_slots, h, st,
+        ),
+        "suffix", "slot_readout_f32",
+    )?
+    let flat = engine_gpu(try tusk_gpu.download_f32(st, d_logits, count * n_slots), "reading logits")?
+    dump_suffix_inputs(engine, ids, cu, lens, flat)?
+    let logits: Vec<Vec<f64>> = Vec.with_capacity(count)
+    for i in 0..count {
+        logits.push([x.to_f64() for x in flat[i * n_slots..i * n_slots + branches[i].n_slots]])
+    }
+    if !return_hidden { return SuffixBatchOut { logits, hidden: .None } }
+    let states = engine_gpu(try tusk_gpu.download_f32(st, d_h, count * h), "reading hidden states")?
+    SuffixBatchOut { logits, hidden: .Some([states[i * h..(i + 1) * h].to_vec() for i in 0..count]) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------------------------
+
+/// Answers `req` from start to end.
+pub fn ElephantEngine.decide(
+    mut engine: ElephantEngine, move req: SystemOneRequest, debias: u64, debug: bool,
+) -> DecisionReply
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError } {
+    let prep = engine.prepare_request(move req, debias, debug)?
+    let t0 = std.sys.Clock.now()
+    let (prefix, cache_hit) = engine.get_or_prefill_prefix(prep)?
+    defer engine.unpin_prefix(prefix)
+    let out = engine.run_branches(prep.branches(prefix), debug)?
+    let forward_s = engine_elapsed(t0)
+    match out.hidden {
+        .Some(rows) => engine.assemble_response(prep, out.logits, .Some(rows.view_of()), cache_hit, forward_s)?,
+        .None => engine.assemble_response(prep, out.logits, .None, cache_hit, forward_s)?,
+    }
+}
+
+/// The response to `prep` and its metadata, from the logits (and, for debug output, hidden states) of
+/// its branches in order.
+pub fn ElephantEngine.assemble_response(
+    engine: ElephantEngine,
+    prep: PreparedRequest,
+    all_logits: [Vec<f64>],
+    all_hidden: Option<[Vec<f32>]>,
+    cache_hit: bool,
+    forward_s: f64,
+) -> DecisionReply needs { std.sys.Fs, std.tasks.Tasks } fails { EngineError } {
+    let count = prep.rendered.len()
+    if all_logits.len() != count {
+        fail EngineError { msg: "got logits for ${all_logits.len()} branches, expected $count" }
+    }
+    for i in 0..count {
+        if all_logits[i].len() != prep.rendered[i].n_slots {
+            fail EngineError {
+                msg: "branch $i has ${all_logits[i].len()} logits, expected ${prep.rendered[i].n_slots}"
+            }
+        }
+    }
+    // The probability that the model gives to the slots, out of its whole vocabulary.
+    let masses: Vec<f64> = Vec.filled(count, std.f64.NAN)
+    if prep.debug && all_hidden is .Some(rows) {
+        if rows.len() != count {
+            fail EngineError { msg: "got hidden states for ${rows.len()} branches, expected $count" }
+        }
+        for i in 0..count {
+            masses[i] = engine_weights(try engine.weights.cpu_lm_head.compute_allowed_mass(rows[i], all_logits[i]))?
+        }
+    }
+
+    let answers: Map<str, Answer> = Map.with_capacity(prep.req.questions.len())
+    let diagnostics = std.json.object()
+    for qi in 0..prep.req.questions.len() {
+        let qid = prep.req.questions[qi].0
+        let (first, n) = prep.question_spans[qi]
+        let rendered = prep.rendered[first..first + n]
+        let logits = all_logits[first..first + n]
+        let chunked = is_chunked(prep.req.questions[qi].1, engine.tokenizer.slot_ids.len())
+        answers.insert(
+            qid.clone(),
+            if chunked {
+                merge_chunks(engine.config.calibration, rendered, logits)
+            } else {
+                merge_rotations(engine.config.calibration, rendered, logits)
+            },
+        )
+        if prep.debug {
+            // A chunked question's temperature is the one for a full set of slots.
+            let k = if chunked { engine.tokenizer.slot_ids.len() } else { rendered[0].n_slots }
+            let mass: f64 = 0.0
+            for m in masses[first..first + n] { mass += m }
+            let d = std.json.object()
+            d.push("allowed_token_mass", std.json.Value.from_f64(mass / n.to_f64()))
+            d.push("slot_logits", json_rows(logits))
+            if chunked { d.push("chunks", std.json.Value.from_u64(n)) }
+            d.push(
+                "temperature", std.json.Value.from_f64(engine.config.calibration.temperature(rendered[0].kind, k)),
+            )
+            diagnostics.push(qid, d.finish())
+        }
+    }
+
+    let response = SystemOneResponse {
+        model: "",
+        answers,
+        usage: Usage { input_tokens: prep.input_tokens, output_tokens: prep.req.questions.len() },
+    }
+    let meta = engine_meta(engine.info, prep, cache_hit, forward_s)
+    if prep.debug { meta.push("diagnostics", diagnostics.finish()) }
+    DecisionReply { response, meta: meta.finish() }
+}
+
+/// Averages the rotations of one question, each option's probability moved back to its own index.
+priv fn merge_rotations(calibration: CalibrationConfig, rendered: [RenderedQuestion], logits: [Vec<f64>]) -> Answer {
+    // Rotation 0 shows the options in their own order.
+    let base = rendered[0]
+    let k = base.n_slots
+    let probs: Vec<f64> = Vec.filled(k, 0.0)
+    for s in 0..rendered.len() {
+        let shown = softmax(logits[s], calibration.temperature(rendered[s].kind, k))
+        for i in 0..k { probs[(i + s) % k] += shown[i] }
+    }
+    for i in 0..k { probs[i] /= rendered.len().to_f64() }
+    match base.kind {
+        "noul" => make_noul(probs[0]),
+        "choice" => make_choice(base.labels, probs),
+        _ => make_score(base.descriptions, probs),
+    }
+}
+
+/// Merges the chunks of one choice. Each chunk ends with a "none of these" option; the probability it
+/// leaves for the others weighs the chunk against the rest.
+priv fn merge_chunks(calibration: CalibrationConfig, rendered: [RenderedQuestion], logits: [Vec<f64>]) -> Answer {
+    let names: Vec<str> = []
+    // Probability within the chunk, and the chunk's weight.
+    let scores: Vec<(f64, f64)> = []
+    let total: f64 = 0.0
+    for c in 0..rendered.len() {
+        let r = rendered[c]
+        let probs = softmax(logits[c], calibration.temperature(r.kind, r.n_slots))
+        let none = r.n_slots - 1
+        let keep = (1.0 - probs[none]).max(0.000000001)
+        total += keep
+        for i in 0..none {
+            names.push(r.labels[i].clone())
+            scores.push((probs[i] / keep, keep))
+        }
+    }
+    let probs: Vec<f64> = [p * (keep / total) for (p, keep) in scores]
+    make_choice(names, probs)
+}
+
+priv fn json_rows(rows: [Vec<f64>]) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for row in rows {
+        let cells: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for x in row { cells.push(std.json.Value.from_f64(x)) }
+        out.push(.List(cells))
+    }
+    .List(out)
+}
+
+/// The `qev` object of a response, without its diagnostics.
+priv fn engine_meta(info: EngineInfo, prep: PreparedRequest, cache_hit: bool, forward_s: f64) -> std.json.ObjectBuilder {
+    let media = std.json.object()
+    media.push("images", std.json.Value.from_u64(prep.num_images))
+    media.push("videos", std.json.Value.from_u64(prep.num_videos))
+    media.push("video_patches", std.json.Value.from_u64(prep.num_video_patches))
+    media.push("load_s", std.json.Value.from_f64(prep.media_load_s))
+    let timing = std.json.object()
+    timing.push("render_s", std.json.Value.from_f64(prep.render_s))
+    timing.push("forward_s", std.json.Value.from_f64(forward_s))
+    timing.push("total_s", std.json.Value.from_f64(prep.render_s + prep.media_load_s + forward_s))
+
+    let digest = std.crypto.sha256(std.bytes.of_str(prep.first_prompt))
+    let meta = std.json.object()
+    meta.push("engine", .Str("tusk"))
+    meta.push("prompt_version", .Str(PROMPT_VERSION.clone()))
+    meta.push("prompt_sha256", .Str(std.enc.hex_32(digest)))
+    meta.push("attention", .Str(info.attention.clone()))
+    meta.push("quant_mode", .Str(info.quant_mode.clone()))
+    meta.push("fork_mode", .Str(info.fork_mode.clone()))
+    meta.push("prefix_tokens", std.json.Value.from_u64(prep.prefix_ids.len()))
+    meta.push("prefix_cache_hit", .Bool(cache_hit))
+    meta.push("branches", std.json.Value.from_u64(prep.rendered.len()))
+    meta.push("media", media.finish())
+    meta.push("timing", timing.finish())
+    meta
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dumps for comparison with a reference model. Each does nothing unless `TUSK_DUMP_DIR` was set.
+// ---------------------------------------------------------------------------------------------
+
+/// `n` with zeros in front, at least `width` digits long.
+priv fn zero_pad(n: u64, width: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for _ in digits.len()..std.num.max(width, digits.len()) { out.push("0") }
+    out.push(digits)
+    out
+}
+
+priv fn write_dump(dir: str, name: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { EngineError } {
+    let path = std.path.join(dir, name)
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail EngineError { msg: "failed to write $path: $kind" }
+    }
+}
+
+/// The residual stream after layer `li`'s first norm, `[m, hidden]` BF16.
+priv fn dump_layer_input(engine: ElephantEngine, pass: ForwardPass, li: u64)
+    needs { std.sys.Fs, tusk_gpu.CudaSys } fails { EngineError } {
+    let .Some(dir) = engine.dump_dir else { return }
+    if pass.states is .Ragged { .. } { return }
+    let bytes = pass.m * engine.config.text.hidden_size * BF16_BYTES
+    let data = engine_gpu(
+        try tusk_gpu.download_bytes(engine.stream, engine.scratch.hidden.view_all(), bytes), "dumping a layer",
+    )?
+    write_dump(dir, "${pass.name}_L${zero_pad(li, 2)}.bin", data)?
+}
+
+/// The quantized activations `[m, k]`, their `m` scales and the BF16 output `[m, n]` of one GEMM.
+priv fn dump_linear(mut engine: ElephantEngine, y: tusk_gpu.DeviceView, m: u64, n: u64, k: u64, label: str)
+    needs { std.sys.Fs, tusk_gpu.CudaSys } fails { EngineError } {
+    let .Some(dir) = engine.dump_dir else { return }
+    let sc = engine.scratch
+    let data: Vec<u8> = []
+    for (view, len) in [
+        (sc.act_q.view_all(), m * k), (sc.act_scales.view_all(), m * F32_BYTES), (y, m * n * BF16_BYTES),
+    ] {
+        data.append_move(engine_gpu(try tusk_gpu.download_bytes(engine.stream, view, len), "dumping a GEMM")?)
+    }
+    let seq = zero_pad(engine.dump_seq, 3)
+    write_dump(dir, "lin_${seq}_prefix.${label}_m${m}_n${n}_k$k.bin", data)?
+    engine.dump_seq += 1
+}
+
+priv fn dump_prefix_inputs(engine: ElephantEngine, prep: PreparedRequest, rows: PrefixRows)
+    needs { std.sys.Fs } fails { EngineError } {
+    let .Some(dir) = engine.dump_dir else { return }
+    let ids = "{\"prefix_ids\":${std.json.encode(prep.prefix_ids)}}"
+    write_dump(dir, "prefix_meta.json", std.bytes.of_str(ids))?
+    let grids: Vec<Vec<u64>> = []
+    if prep.vision_meta is .Some(meta) {
+        for g in meta.grids { grids.push([g[0], g[1], g[2]]) }
+        let pixels = std.bytes.Bytes.with_capacity(meta.pixel_values.len() * F32_BYTES)
+        for x in meta.pixel_values { pixels.push_u32_le(x.to_bits()) }
+        write_dump(dir, "pixel_values.bin", pixels.view_of().to_vec())?
+    }
+    let positions = "{\"mm_token_type_ids\":${std.json.encode(prep.mm_token_type_ids)},\"pos\":[${std.json.encode(rows.pos_t)},${std.json.encode(rows.pos_h)},${std.json.encode(rows.pos_w)}],\"rope_delta\":${rows.rope_deltas[0]},\"grids\":${std.json.encode(grids)}}"
+    write_dump(dir, "prefix_positions.json", std.bytes.of_str(positions))?
+}
+
+priv fn dump_suffix_inputs(engine: ElephantEngine, ids: Vec<u32>, cu: Vec<i32>, lens: Vec<i32>, logits: Vec<f32>)
+    needs { std.sys.Fs } fails { EngineError } {
+    let .Some(dir) = engine.dump_dir else { return }
+    let text = "{\"suffix_ids\":${std.json.encode(ids)},\"cu_seqlens\":${std.json.encode(cu)},\"prefix_lens\":${std.json.encode(lens)},\"slot_ids\":${std.json.encode(engine.tokenizer.slot_ids)},\"logits\":${std.json.encode(logits)}}"
+    write_dump(dir, "suffix_meta.json", std.bytes.of_str(text))?
+}

@@ -1,0 +1,262 @@
+namespace tusk
+
+// These run on CUDA device 0.
+
+/// Two linear- and two full-attention layers, small enough that spans are a few hundred KiB:
+/// 2 value heads, a 64-channel convolution and 2 key/value heads of 16.
+priv fn cpt_config() -> TextConfig {
+    TextConfig {
+        hidden_size: 64,
+        intermediate_size: 128,
+        num_hidden_layers: 4,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 16,
+        vocab_size: 256,
+        rms_norm_eps: 0.000001,
+        layer_types: [.LinearAttention, .FullAttention, .LinearAttention, .FullAttention],
+        linear_conv_kernel_dim: 4,
+        linear_key_head_dim: 8,
+        linear_num_key_heads: 2,
+        linear_value_head_dim: 16,
+        linear_num_value_heads: 2,
+        attn_output_gate: true,
+        attention_bias: false,
+        partial_rotary_factor: 0.25,
+        rope_parameters: RopeParameters {
+            mrope_interleaved: true,
+            mrope_section: [11, 11, 10],
+            partial_rotary_factor: 0.25,
+            rope_theta: 10000.0,
+            rope_type: "default",
+        },
+        eos_token_id: 0,
+        max_position_embeddings: 1024,
+    }
+}
+
+/// The slab unit of `cpt_config`: 2 slices * 2 layers * 32 elements * 2 bytes.
+priv const CPT_UNIT: u64 = 256
+
+priv fn cpt_key(id: u8) -> [u8; 32] { [id; 32] }
+
+/// The message `r` failed with, or `""` when it did not fail.
+priv fn cpt_failure<T>(move r: Result<T, CacheError>) -> str {
+    match move r {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+}
+
+priv fn cpt_same(a: tusk_gpu.DeviceView, b: tusk_gpu.DeviceView) -> bool { a.ptr == b.ptr && a.bytes == b.bytes }
+
+/// `count` distinct-looking 16-bit patterns.
+priv fn cpt_pattern(seed: u64, count: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count { out.push(((seed * 7919 + i * 31 + 1) % 65_521).to_u16()) }
+    out
+}
+
+test "a new pool rounds down to whole units" {
+    provide { tusk_gpu.CudaSys } {
+        let rt = tusk_gpu.init_device(0)?
+        defer rt.close()
+        let stream = rt.new_stream()?
+        defer stream.close()
+        let cfg = cpt_config()
+        let pool = PrefixPool.new(rt, stream, cfg, 1024 * 1024 + 100, .Some(512 * 1024))?
+        defer pool.close(rt)
+        let l = pool.layout()
+        assert l.unit_bytes == CPT_UNIT
+        assert l.n_gdn == 2 && l.n_full == 2
+        assert l.rec_elems == 2 * 128 * 128
+        assert l.conv_elems == 64 * 3
+        assert pool.pool_bytes() == 1024 * 1024
+        let st = pool.stats()
+        assert st == CacheStats { pool_bytes: 1024 * 1024, max_bytes: 512 * 1024 }
+        assert pool.slab_view_f32().bytes == pool.pool_bytes()
+        assert pool.slab_view_bf16().ptr == pool.slab_view_f32().ptr
+
+        assert cpt_failure(try PrefixPool.new(rt, stream, cfg, CPT_UNIT - 1, .None))
+            .contains("smaller than one 256 B slab unit")
+        rt.seal()
+        assert cpt_failure(try PrefixPool.new(rt, stream, cfg, CPT_UNIT, .None)).contains("VRAM seal")
+        rt.unseal()
+    }
+}
+
+test "reserve, commit, pin and evict" {
+    provide { tusk_gpu.CudaSys } {
+        let rt = tusk_gpu.init_device(0)?
+        defer rt.close()
+        let stream = rt.new_stream()?
+        defer stream.close()
+        let cfg = cpt_config()
+        let units = PrefixLayout.from_dims(2, 2, 2, 64, 2, 16).units_for(10)
+        // Room for exactly two 10-token prefixes.
+        let pool = PrefixPool.new(rt, stream, cfg, 2 * units * CPT_UNIT, .None)?
+        defer pool.close(rt)
+
+        let a = pool.reserve(10) ?? (99, 99)
+        assert a == (0, units)
+        // A length whose state would not fit the reservation exactly is refused.
+        assert cpt_failure(try pool.commit(cpt_key(1), a.0, 13, 0)).contains("not an active reservation")
+        let one = pool.commit(cpt_key(1), a.0, 10, -3)?
+        assert one.prefix_len == 10 && one.rope_delta == -3 && one.units == units
+        assert cpt_failure(try pool.commit(cpt_key(1), a.0, 10, 0)).contains("not an active reservation")
+        let b = pool.reserve(10) ?? (99, 99)
+        assert b == (units, units)
+        let two = pool.commit(cpt_key(2), b.0, 10, 0)?
+
+        // k1 is the oldest, but it is pinned, so k2 is evicted.
+        assert pool.pin(one.unit_off)
+        assert pool.can_fit(cpt_key(3), 10)
+        assert !pool.can_fit(cpt_key(3), 100)
+        assert pool.can_fit(cpt_key(1), 100)
+        let c = pool.reserve(10) ?? (99, 99)
+        assert c.0 == two.unit_off
+        assert pool.get(cpt_key(2)) is .None
+        assert pool.get(cpt_key(1)) == .Some(one)
+        assert pool.reserve(10) is .None
+        assert pool.unpin(one.unit_off)
+        assert !pool.unpin(one.unit_off)
+
+        pool.cancel_reservation(c.0)
+        let st = pool.stats()
+        assert st.hits == 1 && st.misses == 1 && st.evictions == 1 && st.entries == 1
+        assert st.used_bytes == units * CPT_UNIT
+        pool.reset()
+        assert pool.stats() == CacheStats { max_bytes: pool.pool_bytes(), pool_bytes: pool.pool_bytes() }
+    }
+}
+
+test "state written through one view reads back and touches no other" {
+    provide { tusk_gpu.CudaSys } {
+        let rt = tusk_gpu.init_device(0)?
+        defer rt.close()
+        let stream = rt.new_stream()?
+        defer stream.close()
+        let pool = PrefixPool.new(rt, stream, cpt_config(), 4 * 1024 * 1024, .None)?
+        defer pool.close(rt)
+        let l = pool.layout()
+        // Skip some units, so an offset that ignores `unit_off` shows up.
+        let _ = pool.reserve(5) ?? fail NotFound {}
+        let (off, _) = pool.reserve(37) ?? fail NotFound {}
+        let s = pool.commit(cpt_key(1), off, 37, 0)?
+        assert s.unit_off > 0
+
+        // Fill every view with its own pattern first, then check them all.
+        let kv_elems = l.kv_elems_per_tok * 37
+        for layer in 0u64..2 {
+            let k = pool.full_k_view(s, layer)?
+            let v = pool.full_v_view(s, layer)?
+            assert k.len_of(2) == kv_elems && v.len_of(2) == kv_elems
+            tusk_gpu.write_u16(stream, cpt_pattern(10 + layer, kv_elems), k)?
+            tusk_gpu.write_u16(stream, cpt_pattern(20 + layer, kv_elems), v)?
+            tusk_gpu.write_u16(stream, cpt_pattern(30 + layer, l.conv_elems), pool.gdn_conv_view(s, layer)?)?
+            let rec: Vec<f32> = Vec.filled(l.rec_elems, 0.5 + layer.to_f32())
+            rec[l.rec_elems - 1] = -7.0
+            tusk_gpu.write_f32(stream, rec, pool.gdn_recurrent_view(s, layer)?)?
+        }
+        for layer in 0u64..2 {
+            let k = tusk_gpu.download_u16(stream, pool.full_k_view(s, layer)?, kv_elems)?
+            assert k == cpt_pattern(10 + layer, kv_elems)
+            let v = tusk_gpu.download_u16(stream, pool.full_v_view(s, layer)?, kv_elems)?
+            assert v == cpt_pattern(20 + layer, kv_elems)
+            let conv = tusk_gpu.download_u16(stream, pool.gdn_conv_view(s, layer)?, l.conv_elems)?
+            assert conv == cpt_pattern(30 + layer, l.conv_elems)
+            let rec = tusk_gpu.download_f32(stream, pool.gdn_recurrent_view(s, layer)?, l.rec_elems)?
+            assert rec[0] == 0.5 + layer.to_f32() && rec[l.rec_elems - 2] == rec[0]
+            assert rec[l.rec_elems - 1] == -7.0
+
+            // The byte ranges name the same memory.
+            let (kr, vr) = pool.full_kv_byte_ranges(off, 37, layer)
+            let all = pool.slab_view_bf16()
+            assert cpt_same(all.slice_bytes(kr.0, kr.1 - kr.0)?, pool.full_k_view_at(off, 37, layer)?)
+            assert cpt_same(all.slice_bytes(vr.0, vr.1 - vr.0)?, pool.full_v_view_at(off, 37, layer)?)
+            let cr = pool.gdn_conv_byte_range(off, layer)
+            assert cpt_same(all.slice_bytes(cr.0, cr.1 - cr.0)?, pool.gdn_conv_view_at(off, layer)?)
+            let rr = pool.gdn_rec_byte_range(off, layer)
+            assert cpt_same(pool.slab_view_f32().slice_bytes(rr.0, rr.1 - rr.0)?, pool.gdn_recurrent_view_at(off, layer)?)
+        }
+        // The rest of the slab is still zero from allocation.
+        let before = tusk_gpu.download_bytes(stream, pool.slab_view_bf16(), off * l.unit_bytes)?
+        assert before.all { b => b == 0 }
+
+        assert cpt_failure(try pool.full_k_view(s, 2)).contains("layer 2 out of range 0..2")
+        assert cpt_failure(try pool.gdn_conv_view(s, 2)).contains("layer 2 out of range 0..2")
+        assert cpt_failure(try pool.gdn_recurrent_view_at(1 << 20, 0)).contains("exceeds slab size")
+    }
+}
+
+test "packed prefill pointers are the exact device addresses" {
+    provide { tusk_gpu.CudaSys } {
+        let rt = tusk_gpu.init_device(0)?
+        defer rt.close()
+        let stream = rt.new_stream()?
+        defer stream.close()
+        let pool = PrefixPool.new(rt, stream, cpt_config(), 4 * 1024 * 1024, .None)?
+        defer pool.close(rt)
+        let p_lens: Vec<u64> = [3, 40, 9]
+        let lens: Vec<i32> = [3, 40, 9]
+        let res: Vec<(u64, u64, u64)> = []
+        for p in p_lens {
+            let (off, units) = pool.reserve(p) ?? fail NotFound {}
+            res.push((off, units, p))
+        }
+        let lens_buf = tusk_gpu.alloc_zeros(rt, stream, 64)?
+        defer tusk_gpu.free_buf(rt, move lens_buf)
+        // 2 * (2 full + 2 linear) tables of 3 entries.
+        let table = tusk_gpu.alloc_zeros(rt, stream, 8 * 3 * 8)?
+        defer tusk_gpu.free_buf(rt, move table)
+        let prefix_lens = tusk_gpu.PrefixLens.write_into(stream, lens_buf, lens)?
+
+        let (packed, slots) = pool.pack_reserved_ptrs(res, prefix_lens, stream, table)?
+        assert slots.k_slots.len() == 2 && slots.v_slots.len() == 2
+        assert slots.rec_slots.len() == 2 && slots.conv_slots.len() == 2
+        let raw = tusk_gpu.download_bytes(stream, table.view_all(), table.bytes)?
+        for layer in 0u64..2 {
+            let kinds = [slots.k_slots[layer], slots.v_slots[layer], slots.rec_slots[layer], slots.conv_slots[layer]]
+            for kind in 0u64..4 {
+                let t = packed.get(kinds[kind])?
+                assert t.len() == 3
+                let at = t.dev_ptr().raw - table.ptr
+                for i in 0u64..3 {
+                    let (off, _, p) = res[i]
+                    let want = match kind {
+                        0 => pool.full_k_view_at(off, p, layer)?,
+                        1 => pool.full_v_view_at(off, p, layer)?,
+                        2 => pool.gdn_recurrent_view_at(off, layer)?,
+                        _ => pool.gdn_conv_view_at(off, layer)?,
+                    }
+                    assert std.bytes.load_u64_le(raw, at + 8 * i) == want.ptr
+                }
+            }
+        }
+
+        // Everything a kernel could be misled by is refused.
+        let twice: Vec<(u64, u64, u64)> = [res[0], res[1], res[0]]
+        assert cpt_failure(try pool.pack_reserved_ptrs(twice, prefix_lens, stream, table))
+            .contains("duplicate reserved span")
+        let wrong_len: Vec<(u64, u64, u64)> = [res[0], res[1], (res[2].0, res[2].1, 13)]
+        assert cpt_failure(try pool.pack_reserved_ptrs(wrong_len, prefix_lens, stream, table))
+            .contains("!= layout units")
+        // The uploaded lengths claim 40 tokens for a branch that reserved 9.
+        let swapped: Vec<(u64, u64, u64)> = [res[0], res[2], res[1]]
+        assert cpt_failure(try pool.pack_reserved_ptrs(swapped, prefix_lens, stream, table))
+            .contains("pointer table entry 1")
+        let small = table.slice_bytes(0, 8)?
+        let short = tusk_gpu.DeviceBuf { ptr: small.ptr, bytes: small.bytes }
+        assert cpt_failure(try pool.pack_reserved_ptrs(res, prefix_lens, stream, short))
+            .contains("device view holds 1")
+        let _ = pool.commit(cpt_key(1), res[0].0, res[0].2, 0)?
+        assert cpt_failure(try pool.pack_reserved_ptrs(res, prefix_lens, stream, table))
+            .contains("is not an active reservation")
+    }
+}
+
+test "the pool key is the prefix key" {
+    let ids: Vec<u32> = [1, 2, 3]
+    let hashes: Vec<[u8; 32]> = [cpt_key(4)]
+    assert PrefixPool.compute_key(ids, hashes) == compute_prefix_key(ids, hashes)
+}

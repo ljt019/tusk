@@ -1,0 +1,528 @@
+/// Device primitives shared by every tusk kernel, for CUDA (`sm_86`, `sm_89`, `sm_120`) and ROCm
+/// (`gfx1151`) alike.
+///
+/// `GpuDev` is never linked on the host. `pkg/tusk_gpu_cc` compiles the LLVM IR Blood emits for
+/// this package and gives each `__tusk_gpu_*` symbol its device definition (`nvptx_rt.blood`,
+/// `amdgpu_rt.blood`). What that compiler expects of kernel code:
+///
+///   - An entry point is a function named `*_kernel` or `gemm_w8a8_*`, called from `main` so Blood
+///     keeps it. A `cuda_` or `rocm_` prefix restricts it to that target and is dropped from the
+///     entry's name, so both targets can implement one entry. `gemm_w8a8_f8_*` needs `sm_89`.
+///   - Entry parameters are `u64` for a device pointer, `i64`, `i32`, `u32` or `f32`.
+///   - An address is a `u64`. One derived from `smem_alloc` or `smem_dynamic` is shared memory and
+///     any other is global memory. An address that could be either is a build error, because every
+///     access is compiled for the address space it uses.
+///   - `launch_bounds` and `smem_alloc` take compile-time constants. Everything is inlined first,
+///     so a constant passed down through helpers works.
+///   - `unroll()` at the top of a loop body unrolls that loop completely.
+namespace tusk_kernels
+
+@repr(C)
+@derive(Copy)
+pub struct U32x2 {
+    pub a: u32
+    pub b: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct U32x4 {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct F32x4 {
+    pub a: f32
+    pub b: f32
+    pub c: f32
+    pub d: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct I32x4 {
+    pub a: i32
+    pub b: i32
+    pub c: i32
+    pub d: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct F32x8 {
+    pub v: [f32; 8]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct I32x8 {
+    pub v: [i32; 8]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct U16x16 {
+    pub v: [u16; 16]
+}
+
+pub const U32X2_ZERO: U32x2 = U32x2 { a: 0, b: 0 }
+pub const U32X4_ZERO: U32x4 = U32x4 { a: 0, b: 0, c: 0, d: 0 }
+pub const F32X4_ZERO: F32x4 = F32x4 { a: 0.0, b: 0.0, c: 0.0, d: 0.0 }
+pub const I32X4_ZERO: I32x4 = I32x4 { a: 0, b: 0, c: 0, d: 0 }
+pub const F32X8_ZERO: F32x8 = F32x8 { v: [0.0; 8] }
+pub const I32X8_ZERO: I32x8 = I32x8 { v: [0; 8] }
+pub const U16X16_ZERO: U16x16 = U16x16 { v: [0; 16] }
+
+/// The raw device operations. Kernel code normally uses the wrappers below, which have the same
+/// names; the in-place forms (`GpuDev.mma_*(mut acc[i], a, b)`) are here for direct use too.
+pub extern service GpuDev {
+    // Thread and grid indices.
+    fn tid() -> i32 = "__tusk_gpu_tid";
+    fn ntid() -> i32 = "__tusk_gpu_ntid";
+    fn bid_x() -> i32 = "__tusk_gpu_bid_x";
+    fn bid_y() -> i32 = "__tusk_gpu_bid_y";
+    fn bid_z() -> i32 = "__tusk_gpu_bid_z";
+    fn nbid_x() -> i32 = "__tusk_gpu_nbid_x";
+    fn nbid_y() -> i32 = "__tusk_gpu_nbid_y";
+    fn sync() = "__tusk_gpu_sync";
+
+    // Compiler directives, consumed by tusk_gpu_cc.
+    fn unroll() = "__tusk_gpu_unroll";
+    fn launch_bounds(max_threads: i32, min_blocks: i32) = "__tusk_gpu_launch_bounds";
+    fn trap() = "__tusk_gpu_trap";
+
+    // Shared memory.
+    fn smem_alloc(slot: i32, bytes: i32) -> u64 = "__tusk_gpu_smem_alloc";
+    fn smem_dynamic() -> u64 = "__tusk_gpu_smem_dynamic";
+    fn smem_to_u32(addr: u64) -> u32 = "__tusk_gpu_smem_to_u32";
+
+    // Scalar loads and stores, indexed in elements of their own type.
+    fn ld_u8(base: u64, idx: u64) -> u8 = "__tusk_gpu_ld_u8";
+    fn st_u8(base: u64, idx: u64, val: u8) = "__tusk_gpu_st_u8";
+    fn ld_i8(base: u64, idx: u64) -> i8 = "__tusk_gpu_ld_i8";
+    fn st_i8(base: u64, idx: u64, val: i8) = "__tusk_gpu_st_i8";
+    fn ld_u16(base: u64, idx: u64) -> u16 = "__tusk_gpu_ld_u16";
+    fn st_u16(base: u64, idx: u64, val: u16) = "__tusk_gpu_st_u16";
+    fn ld_u32(base: u64, idx: u64) -> u32 = "__tusk_gpu_ld_u32";
+    fn st_u32(base: u64, idx: u64, val: u32) = "__tusk_gpu_st_u32";
+    fn ld_i32(base: u64, idx: u64) -> i32 = "__tusk_gpu_ld_i32";
+    fn st_i32(base: u64, idx: u64, val: i32) = "__tusk_gpu_st_i32";
+    fn ld_u64(base: u64, idx: u64) -> u64 = "__tusk_gpu_ld_u64";
+    fn st_u64(base: u64, idx: u64, val: u64) = "__tusk_gpu_st_u64";
+    fn ld_f32(base: u64, idx: u64) -> f32 = "__tusk_gpu_ld_f32";
+    fn st_f32(base: u64, idx: u64, val: f32) = "__tusk_gpu_st_f32";
+
+    // Wider accesses. The suffix names the index unit; the address must have the access's size as
+    // its alignment (4, 8 or 16 bytes).
+    fn ld_u32_at_u16(base: u64, u16_idx: u64) -> u32 = "__tusk_gpu_ld_u32_at_u16";
+    fn st_u32_at_u16(base: u64, u16_idx: u64, val: u32) = "__tusk_gpu_st_u32_at_u16";
+    fn ld4_u16(base: u64, u16_idx: u64, mut out: U32x4) = "__tusk_gpu_ld4_u16";
+    fn st4_u16(base: u64, u16_idx: u64, v: U32x4) = "__tusk_gpu_st4_u16";
+    fn st2_u8(base: u64, byte_idx: u64, lo: u32, hi: u32) = "__tusk_gpu_st2_u8";
+    fn ld4_u8(base: u64, byte_idx: u64, mut out: U32x4) = "__tusk_gpu_ld4_u8";
+    fn st4_u8(base: u64, byte_idx: u64, v: U32x4) = "__tusk_gpu_st4_u8";
+    fn ld4_f32(base: u64, f32_idx: u64, mut out: F32x4) = "__tusk_gpu_ld4_f32";
+    fn st4_f32(base: u64, f32_idx: u64, v: F32x4) = "__tusk_gpu_st4_f32";
+
+    // Bit casts and conversions.
+    fn f32_from_bits(x: u32) -> f32 = "__tusk_gpu_f32_from_bits";
+    fn f32_to_bits(x: f32) -> u32 = "__tusk_gpu_f32_to_bits";
+    fn f32_abs(x: f32) -> f32 = "__tusk_gpu_f32_abs";
+    fn fmaxf(a: f32, b: f32) -> f32 = "__tusk_gpu_fmaxf";
+    fn fminf(a: f32, b: f32) -> f32 = "__tusk_gpu_fminf";
+    fn to_bf(x: f32) -> u16 = "__tusk_gpu_to_bf";
+    fn pack_bf2(lo: f32, hi: f32) -> u32 = "__tusk_gpu_pack_bf2";
+    fn f2i_rn(x: f32) -> i32 = "__tusk_gpu_f2i_rn";
+    fn to_e4m3x2(lo: f32, hi: f32) -> u16 = "__tusk_gpu_to_e4m3x2";
+
+    // Math.
+    fn rsqrtf(x: f32) -> f32 = "__tusk_gpu_rsqrtf";
+    fn sqrtf(x: f32) -> f32 = "__tusk_gpu_sqrtf";
+    fn sin_approx(x: f32) -> f32 = "__tusk_gpu_sin_approx";
+    fn cos_approx(x: f32) -> f32 = "__tusk_gpu_cos_approx";
+    fn expf(x: f32) -> f32 = "__tusk_gpu_expf";
+    fn ln_1pf(x: f32) -> f32 = "__tusk_gpu_ln_1pf";
+    fn erff(x: f32) -> f32 = "__tusk_gpu_erff";
+    fn tanhf(x: f32) -> f32 = "__tusk_gpu_tanhf";
+
+    // Warp (wave32) XOR shuffles.
+    fn shuffle_xor_f32(v: f32, mask: u32) -> f32 = "__tusk_gpu_shuffle_xor_f32";
+    fn shuffle_xor_u32(v: u32, mask: u32) -> u32 = "__tusk_gpu_shuffle_xor_u32";
+
+    // CUDA tensor cores and asynchronous copies.
+    fn ldmatrix_x2(addr: u64, mut out: U32x2) = "__tusk_gpu_ldmatrix_x2";
+    fn ldmatrix_x2_trans(addr: u64, mut out: U32x2) = "__tusk_gpu_ldmatrix_x2_trans";
+    fn ldmatrix_x4_shared_u32(smem_u32: u32, mut out: U32x4) = "__tusk_gpu_ldmatrix_x4_shared_u32";
+    fn mma_m16n8k16_f32_bf16(mut c: F32x4, a: U32x4, b: U32x2) = "__tusk_gpu_mma_m16n8k16_f32_bf16";
+    fn mma_m16n8k32_s32_s8(mut c: I32x4, a: U32x4, b: U32x2) = "__tusk_gpu_mma_m16n8k32_s32_s8";
+    fn mma_m16n8k32_f32_e4m3(mut c: F32x4, a: U32x4, b: U32x2) = "__tusk_gpu_mma_m16n8k32_f32_e4m3";
+    fn cp_async16(smem_u32: u32, gmem_addr: u64, src_bytes: u32) = "__tusk_gpu_cp_async16";
+    fn cp_async_commit_group() = "__tusk_gpu_cp_async_commit_group";
+    fn cp_async_wait_group(n: i32) = "__tusk_gpu_cp_async_wait_group";
+
+    // ROCm WMMA.
+    fn wmma_f32_bf16(a: U16x16, b: U16x16, c: F32x8, mut out: F32x8) = "__tusk_gpu_wmma_f32_bf16";
+    fn wmma_i32_i8(a: U32x4, b: U32x4, c: I32x8, mut out: I32x8) = "__tusk_gpu_wmma_i32_i8";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Thread and grid
+// ---------------------------------------------------------------------------------------------
+
+/// This thread's index in its block (`threadIdx.x`).
+pub fn tid() -> i32 needs { GpuDev } {
+    GpuDev.tid()
+}
+
+/// Threads per block (`blockDim.x`).
+pub fn ntid() -> i32 needs { GpuDev } {
+    GpuDev.ntid()
+}
+
+pub fn bid_x() -> i32 needs { GpuDev } {
+    GpuDev.bid_x()
+}
+
+pub fn bid_y() -> i32 needs { GpuDev } {
+    GpuDev.bid_y()
+}
+
+pub fn bid_z() -> i32 needs { GpuDev } {
+    GpuDev.bid_z()
+}
+
+/// Blocks in the grid along x (`gridDim.x`).
+pub fn nbid_x() -> i32 needs { GpuDev } {
+    GpuDev.nbid_x()
+}
+
+pub fn nbid_y() -> i32 needs { GpuDev } {
+    GpuDev.nbid_y()
+}
+
+/// Block barrier (`__syncthreads`). Shared memory written before it is visible after it.
+pub fn sync() needs { GpuDev } {
+    GpuDev.sync()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compiler directives
+// ---------------------------------------------------------------------------------------------
+
+/// Fully unrolls the loop whose body calls this. The trip count must be a constant once the kernel
+/// is inlined.
+pub fn unroll() needs { GpuDev } {
+    GpuDev.unroll()
+}
+
+/// The largest block this kernel is launched with, and the blocks that should fit on one SM.
+pub fn launch_bounds(max_threads: i32, min_blocks: i32) needs { GpuDev } {
+    GpuDev.launch_bounds(max_threads, min_blocks)
+}
+
+/// Aborts the launch.
+pub fn trap() needs { GpuDev } {
+    GpuDev.trap()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared memory
+// ---------------------------------------------------------------------------------------------
+
+/// The address of the kernel's static shared array number `slot`: `bytes` long, 16-byte aligned
+/// and uninitialized. The same slot always names the same array.
+pub fn smem_alloc(slot: i32, bytes: i32) -> u64 needs { GpuDev } {
+    GpuDev.smem_alloc(slot, bytes)
+}
+
+/// The shared memory sized by the launch's `smem` argument, 16-byte aligned.
+pub fn smem_dynamic() -> u64 needs { GpuDev } {
+    GpuDev.smem_dynamic()
+}
+
+/// The 32-bit shared address `cp_async16` and `ldmatrix_x4_shared_u32` take.
+pub fn smem_to_u32(addr: u64) -> u32 needs { GpuDev } {
+    GpuDev.smem_to_u32(addr)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loads and stores
+// ---------------------------------------------------------------------------------------------
+
+pub fn ld_u8(base: u64, idx: u64) -> u8 needs { GpuDev } {
+    GpuDev.ld_u8(base, idx)
+}
+
+pub fn st_u8(base: u64, idx: u64, val: u8) needs { GpuDev } {
+    GpuDev.st_u8(base, idx, val)
+}
+
+pub fn ld_i8(base: u64, idx: u64) -> i8 needs { GpuDev } {
+    GpuDev.ld_i8(base, idx)
+}
+
+pub fn st_i8(base: u64, idx: u64, val: i8) needs { GpuDev } {
+    GpuDev.st_i8(base, idx, val)
+}
+
+pub fn ld_u16(base: u64, idx: u64) -> u16 needs { GpuDev } {
+    GpuDev.ld_u16(base, idx)
+}
+
+pub fn st_u16(base: u64, idx: u64, val: u16) needs { GpuDev } {
+    GpuDev.st_u16(base, idx, val)
+}
+
+pub fn ld_u32(base: u64, idx: u64) -> u32 needs { GpuDev } {
+    GpuDev.ld_u32(base, idx)
+}
+
+pub fn st_u32(base: u64, idx: u64, val: u32) needs { GpuDev } {
+    GpuDev.st_u32(base, idx, val)
+}
+
+pub fn ld_i32(base: u64, idx: u64) -> i32 needs { GpuDev } {
+    GpuDev.ld_i32(base, idx)
+}
+
+pub fn st_i32(base: u64, idx: u64, val: i32) needs { GpuDev } {
+    GpuDev.st_i32(base, idx, val)
+}
+
+/// Loads a `u64`, or a pointer to global memory from a table of them.
+pub fn ld_u64(base: u64, idx: u64) -> u64 needs { GpuDev } {
+    GpuDev.ld_u64(base, idx)
+}
+
+pub fn st_u64(base: u64, idx: u64, val: u64) needs { GpuDev } {
+    GpuDev.st_u64(base, idx, val)
+}
+
+pub fn ld_f32(base: u64, idx: u64) -> f32 needs { GpuDev } {
+    GpuDev.ld_f32(base, idx)
+}
+
+pub fn st_f32(base: u64, idx: u64, val: f32) needs { GpuDev } {
+    GpuDev.st_f32(base, idx, val)
+}
+
+/// Two adjacent bf16 values at `u16_idx`, which must be even.
+pub fn ld_u32_at_u16(base: u64, u16_idx: u64) -> u32 needs { GpuDev } {
+    GpuDev.ld_u32_at_u16(base, u16_idx)
+}
+
+pub fn st_u32_at_u16(base: u64, u16_idx: u64, val: u32) needs { GpuDev } {
+    GpuDev.st_u32_at_u16(base, u16_idx, val)
+}
+
+/// Eight bf16 values at `u16_idx`, which must be 16-byte aligned.
+pub fn ld4_u16(base: u64, u16_idx: u64) -> U32x4 needs { GpuDev } {
+    let out = U32X4_ZERO
+    GpuDev.ld4_u16(base, u16_idx, mut out)
+    out
+}
+
+pub fn st4_u16(base: u64, u16_idx: u64, v: U32x4) needs { GpuDev } {
+    GpuDev.st4_u16(base, u16_idx, v)
+}
+
+/// Stores 8 bytes at `byte_idx`, which must be 8-byte aligned.
+pub fn st2_u8(base: u64, byte_idx: u64, lo: u32, hi: u32) needs { GpuDev } {
+    GpuDev.st2_u8(base, byte_idx, lo, hi)
+}
+
+/// Loads 16 bytes at `byte_idx`, which must be 16-byte aligned.
+pub fn ld4_u8(base: u64, byte_idx: u64) -> U32x4 needs { GpuDev } {
+    let out = U32X4_ZERO
+    GpuDev.ld4_u8(base, byte_idx, mut out)
+    out
+}
+
+/// Stores 16 bytes at `byte_idx`, which must be 16-byte aligned.
+pub fn st4_u8(base: u64, byte_idx: u64, v: U32x4) needs { GpuDev } {
+    GpuDev.st4_u8(base, byte_idx, v)
+}
+
+/// Four floats at `f32_idx`, which must be 16-byte aligned.
+pub fn ld4_f32(base: u64, f32_idx: u64) -> F32x4 needs { GpuDev } {
+    let out = F32X4_ZERO
+    GpuDev.ld4_f32(base, f32_idx, mut out)
+    out
+}
+
+pub fn st4_f32(base: u64, f32_idx: u64, v: F32x4) needs { GpuDev } {
+    GpuDev.st4_f32(base, f32_idx, v)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bit casts, conversions and math
+// ---------------------------------------------------------------------------------------------
+
+pub fn f32_from_bits(x: u32) -> f32 {
+    std.f32.from_bits(x)
+}
+
+pub fn f32_to_bits(x: f32) -> u32 {
+    x.to_bits()
+}
+
+pub fn f32_abs(x: f32) -> f32 {
+    x.abs()
+}
+
+/// `fmaxf`: a NaN operand is ignored, as in C.
+pub fn fmaxf(a: f32, b: f32) -> f32 needs { GpuDev } {
+    GpuDev.fmaxf(a, b)
+}
+
+/// `fminf`: a NaN operand is ignored, as in C.
+pub fn fminf(a: f32, b: f32) -> f32 needs { GpuDev } {
+    GpuDev.fminf(a, b)
+}
+
+/// f32 to bf16 bits, rounding to nearest even.
+pub fn to_bf(x: f32) -> u16 needs { GpuDev } {
+    GpuDev.to_bf(x)
+}
+
+/// Two f32 to a packed bf16 pair, `lo` in the low half.
+pub fn pack_bf2(lo: f32, hi: f32) -> u32 needs { GpuDev } {
+    GpuDev.pack_bf2(lo, hi)
+}
+
+/// f32 to i32, rounding to nearest even.
+pub fn f2i_rn(x: f32) -> i32 needs { GpuDev } {
+    GpuDev.f2i_rn(x)
+}
+
+/// Two f32 to two FP8 e4m3 bytes, rounding to nearest even and saturating to +-448; `lo` in the
+/// low byte. Traps on `sm_86`, which has no FP8.
+pub fn to_e4m3x2(lo: f32, hi: f32) -> u16 needs { GpuDev } {
+    GpuDev.to_e4m3x2(lo, hi)
+}
+
+/// Approximate reciprocal square root.
+pub fn rsqrtf(x: f32) -> f32 needs { GpuDev } {
+    GpuDev.rsqrtf(x)
+}
+
+pub fn sqrtf(x: f32) -> f32 needs { GpuDev } {
+    GpuDev.sqrtf(x)
+}
+
+pub fn sin_approx(x: f32) -> f32 needs { GpuDev } {
+    GpuDev.sin_approx(x)
+}
+
+pub fn cos_approx(x: f32) -> f32 needs { GpuDev } {
+    GpuDev.cos_approx(x)
+}
+
+pub fn expf(x: f32) -> f32 needs { GpuDev } {
+    GpuDev.expf(x)
+}
+
+pub fn ln_1pf(x: f32) -> f32 needs { GpuDev } {
+    GpuDev.ln_1pf(x)
+}
+
+pub fn erff(x: f32) -> f32 needs { GpuDev } {
+    GpuDev.erff(x)
+}
+
+pub fn tanhf(x: f32) -> f32 needs { GpuDev } {
+    GpuDev.tanhf(x)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Warp shuffles
+// ---------------------------------------------------------------------------------------------
+
+/// `v` of the lane whose index is this lane's XOR `mask`.
+pub fn shuffle_xor_f32(v: f32, mask: u32) -> f32 needs { GpuDev } {
+    GpuDev.shuffle_xor_f32(v, mask)
+}
+
+pub fn shuffle_xor_u32(v: u32, mask: u32) -> u32 needs { GpuDev } {
+    GpuDev.shuffle_xor_u32(v, mask)
+}
+
+// ---------------------------------------------------------------------------------------------
+// CUDA tensor cores (only in `cuda_*` kernels)
+// ---------------------------------------------------------------------------------------------
+
+/// `ldmatrix.x2` from the shared address `addr`.
+pub fn ldmatrix_x2(addr: u64) -> U32x2 needs { GpuDev } {
+    let out = U32X2_ZERO
+    GpuDev.ldmatrix_x2(addr, mut out)
+    out
+}
+
+/// `ldmatrix.x2.trans` from the shared address `addr`.
+pub fn ldmatrix_x2_trans(addr: u64) -> U32x2 needs { GpuDev } {
+    let out = U32X2_ZERO
+    GpuDev.ldmatrix_x2_trans(addr, mut out)
+    out
+}
+
+/// `ldmatrix.x4` from the 32-bit shared address `smem_u32` (see `smem_to_u32`).
+pub fn ldmatrix_x4_shared_u32(smem_u32: u32) -> U32x4 needs { GpuDev } {
+    let out = U32X4_ZERO
+    GpuDev.ldmatrix_x4_shared_u32(smem_u32, mut out)
+    out
+}
+
+/// `c += a @ b`: 16x8 fp32 accumulators, 16 bf16 elements of K.
+pub fn mma_m16n8k16_f32_bf16(mut c: F32x4, a: U32x4, b: U32x2) needs { GpuDev } {
+    GpuDev.mma_m16n8k16_f32_bf16(mut c, a, b)
+}
+
+/// `c += a @ b`: 16x8 int32 accumulators, 32 signed int8 elements of K.
+pub fn mma_m16n8k32_s32_s8(mut c: I32x4, a: U32x4, b: U32x2) needs { GpuDev } {
+    GpuDev.mma_m16n8k32_s32_s8(mut c, a, b)
+}
+
+/// `c += a @ b`: 16x8 fp32 accumulators, 32 FP8 e4m3 elements of K. Traps on `sm_86`.
+pub fn mma_m16n8k32_f32_e4m3(mut c: F32x4, a: U32x4, b: U32x2) needs { GpuDev } {
+    GpuDev.mma_m16n8k32_f32_e4m3(mut c, a, b)
+}
+
+/// `cp.async.cg` of 16 bytes to `smem_u32`; writes zeros and reads nothing when `!valid`.
+pub fn cp_async16(smem_u32: u32, gmem_addr: u64, valid: bool) needs { GpuDev } {
+    let src_bytes: u32 = if valid { 16 } else { 0 }
+    GpuDev.cp_async16(smem_u32, gmem_addr, src_bytes)
+}
+
+pub fn cp_async_commit_group() needs { GpuDev } {
+    GpuDev.cp_async_commit_group()
+}
+
+/// Waits until at most the `n` newest committed groups are pending (`n` from 0 to 7).
+pub fn cp_async_wait_group(n: i32) needs { GpuDev } {
+    GpuDev.cp_async_wait_group(n)
+}
+
+// ---------------------------------------------------------------------------------------------
+// ROCm WMMA (only in `rocm_*` kernels)
+// ---------------------------------------------------------------------------------------------
+
+/// `v_wmma_f32_16x16x16_bf16`, wave32. With `l` the lane: `a` holds row `m = l & 15` and `b` row
+/// `n = l & 15`, 16 bf16 elements of K each; `c` and the result hold column `n = l & 15`, rows
+/// `m = (l >> 4) + 2 * i`.
+pub fn wmma_f32_bf16(a: U16x16, b: U16x16, c: F32x8) -> F32x8 needs { GpuDev } {
+    let out = F32X8_ZERO
+    GpuDev.wmma_f32_bf16(a, b, c, mut out)
+    out
+}
+
+/// `v_wmma_i32_16x16x16_iu8`, both operands signed, exact int32. Layout as in `wmma_f32_bf16`,
+/// with the 16 int8 elements of K packed into four words.
+pub fn wmma_i32_i8(a: U32x4, b: U32x4, c: I32x8) -> I32x8 needs { GpuDev } {
+    let out = I32X8_ZERO
+    GpuDev.wmma_i32_i8(a, b, c, mut out)
+    out
+}

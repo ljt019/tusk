@@ -1,0 +1,315 @@
+/// Software versions of the device operations RDNA has no instruction or device library for. On ROCm
+/// `tusk_gpu_cc` binds an operation without a native definition to the function here of the same
+/// name; CUDA never uses them. They are plain functions, so the host tests run the device's code.
+///
+/// The math ports FreeBSD msun by way of Rust's `libm` 0.2.16, which the Rust kernels used on ROCm.
+/// `sin_approx` and `cos_approx` take one reduction path where `libm` has special cases near zero.
+namespace tusk_kernels.softmath
+
+/// Reaches every function here from `main`, so Blood emits all of them.
+pub fn keep_all(x: f32) -> f32 {
+    let words = to_bf(x).to_u32() ^ pack_bf2(x, x) ^ to_e4m3x2(x, x).to_u32()
+    std.f32.from_bits(words) + sin_approx(x) + cos_approx(x) + ln_1pf(x) + erff(x) + tanhf(x)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Conversions
+// ---------------------------------------------------------------------------------------------
+
+/// f32 to bf16 bits, rounding to nearest even. Bit-identical to `cvt.rn.bf16.f32` except that a NaN
+/// keeps its top payload bits.
+@overflow(wrap)
+pub fn to_bf(x: f32) -> u16 {
+    let bits = x.to_bits()
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        return ((bits >> 16) | 0x0040).to_u16()
+    }
+    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16).to_u16()
+}
+
+pub fn pack_bf2(lo: f32, hi: f32) -> u32 {
+    to_bf(lo).to_u32() | (to_bf(hi).to_u32() << 16)
+}
+
+/// `mag` (non-negative, below 2^23) rounded to the nearest integer, ties to even.
+priv fn round_small(mag: f32) -> u32 {
+    let magic: f32 = 8388608.0
+    ((mag + magic) - magic).to_u32()
+}
+
+/// One f32 to FP8 E4M3FN: round to nearest even, saturating to +-448, NaN included.
+@overflow(wrap)
+priv fn e4m3_byte(x: f32) -> u32 {
+    let bits = x.to_bits()
+    let sign = (bits >> 24) & 0x80
+    let mag = bits & 0x7fff_ffff
+    if mag >= 0x43e0_0000 {
+        return sign | 0x7e
+    }
+    // Below 2^-6 e4m3 is subnormal, in steps of 2^-9. Eight steps carry into the smallest normal.
+    if mag < 0x3c80_0000 {
+        return sign | round_small(std.f32.from_bits(mag) * 512.0)
+    }
+    // Rebias the exponent from 127 to 7 and round the 20 dropped mantissa bits; a mantissa carry
+    // moves into the exponent, which is the correct result.
+    let rebased = mag - (120 << 23)
+    let rounded = (rebased + 0x0007_ffff + ((rebased >> 20) & 1)) >> 20
+    sign | (if rounded > 0x7e { 0x7e } else { rounded })
+}
+
+/// Two f32 to two e4m3 bytes, `lo` in the low byte.
+pub fn to_e4m3x2(lo: f32, hi: f32) -> u16 {
+    (e4m3_byte(lo) | (e4m3_byte(hi) << 8)).to_u16()
+}
+
+// ---------------------------------------------------------------------------------------------
+// sin and cos
+// ---------------------------------------------------------------------------------------------
+
+/// sin on [-pi/4, pi/4].
+priv fn k_sin(x: f64) -> f32 {
+    let z = x * x
+    let w = z * z
+    let r = -0.000198393348360966317347 + z * 0.0000027183114939898219064
+    let s = z * x
+    ((x + s * (-0.166666666416265235595 + z * 0.0083333293858894631756)) + s * w * r).to_f32()
+}
+
+/// cos on [-pi/4, pi/4].
+priv fn k_cos(x: f64) -> f32 {
+    let z = x * x
+    let w = z * z
+    let r = -0.00138867637746099294692 + z * 0.0000243904487962774090654
+    (((1.0 + z * -0.499999997251031003120) + w * 0.0416666233237390631894) + (w * z) * r).to_f32()
+}
+
+@derive(Copy)
+priv struct Reduced {
+    quadrant: i32
+    y: f64
+}
+
+/// Splits `x` into a multiple of pi/2 and a remainder in about [-pi/4, pi/4].
+priv fn rem_pio2(x: f32) -> Reduced {
+    let to_int: f64 = 6755399441055744.0
+    let wide = x.to_f64()
+    let whole = (wide * 0.636619772367581382433 + to_int) - to_int
+    Reduced { quadrant: whole.to_i32() & 3, y: wide - whole * 1.57079631090164184570 - whole * 1.58932547735281966916e-08 }
+}
+
+/// sin, accurate for |x| < 2^28 pi/2 and NaN beyond it. RoPE angles stay below 2^21.
+pub fn sin_approx(x: f32) -> f32 {
+    let mag = x.to_bits() & 0x7fff_ffff
+    if mag >= 0x4dc9_0fdb {
+        return std.f32.NAN
+    }
+    if mag < 0x3980_0000 {
+        return x
+    }
+    let r = rem_pio2(x)
+    let v = if (r.quadrant & 1) == 0 { k_sin(r.y) } else { k_cos(r.y) }
+    if (r.quadrant & 2) == 0 { v } else { -v }
+}
+
+/// cos, with `sin_approx`'s range.
+pub fn cos_approx(x: f32) -> f32 {
+    let mag = x.to_bits() & 0x7fff_ffff
+    if mag >= 0x4dc9_0fdb {
+        return std.f32.NAN
+    }
+    let r = rem_pio2(x)
+    let v = if (r.quadrant & 1) == 0 { k_cos(r.y) } else { k_sin(r.y) }
+    if r.quadrant == 1 || r.quadrant == 2 { -v } else { v }
+}
+
+// ---------------------------------------------------------------------------------------------
+// exp, log1p, erf and tanh
+// ---------------------------------------------------------------------------------------------
+
+/// 2^k for k in [-126, 127].
+@overflow(wrap)
+priv fn pow2(k: i32) -> f32 {
+    std.f32.from_bits((127 + k).to_u32() << 23)
+}
+
+/// exp for x <= 0, which is all `erff` needs.
+priv fn exp_neg(arg: f32) -> f32 {
+    let mag = arg.to_bits() & 0x7fff_ffff
+    if mag >= 0x42cf_f1b5 {
+        return 0.0
+    }
+    let x = arg
+    let k: i32 = 0
+    let hi = arg
+    let lo: f32 = 0.0
+    if mag > 0x3eb1_7218 {
+        k = if mag > 0x3f85_1592 { (1.4426950216 * arg - 0.5).to_i32() } else { -1 }
+        let kf = k.to_f32()
+        hi = arg - kf * 0.69314575195
+        lo = kf * 0.0000014286067653
+        x = hi - lo
+    } else if mag <= 0x3900_0000 {
+        return 1.0 + arg
+    }
+    let xx = x * x
+    let c = x - xx * (0.16666625440 + xx * -0.0027667332906)
+    let y = 1.0 + (x * c / (2.0 - c) - lo + hi)
+    if k == 0 {
+        y
+    } else if k < -126 {
+        y * pow2(k + 100) * pow2(-100)
+    } else {
+        y * pow2(k)
+    }
+}
+
+/// log(1 + x).
+@overflow(wrap)
+pub fn ln_1pf(x: f32) -> f32 {
+    let ix = x.to_bits()
+    let k: i32 = 1
+    let f: f32 = 0.0
+    let c: f32 = 0.0
+    if ix < 0x3ed4_13d0 || (ix >> 31) > 0 {
+        if ix >= 0xbf80_0000 {
+            return if x == -1.0 { std.f32.NEG_INFINITY } else { std.f32.NAN }
+        }
+        if (ix << 1) < (0x3380_0000 << 1) {
+            return x
+        }
+        if ix <= 0xbe95_f619 {
+            k = 0
+            f = x
+        }
+    } else if ix >= 0x7f80_0000 {
+        return x
+    }
+    if k > 0 {
+        let u = 1.0 + x
+        let iu = u.to_bits() + (0x3f80_0000 - 0x3f35_04f3)
+        k = (iu >> 23).to_i32() - 127
+        if k < 25 {
+            c = (if k >= 2 { 1.0 - (u - x) } else { x - (u - 1.0) }) / u
+        }
+        f = std.f32.from_bits((iu & 0x007f_ffff) + 0x3f35_04f3) - 1.0
+    }
+    let s = f / (2.0 + f)
+    let z = s * s
+    let w = z * z
+    let t1 = w * (0.40000972152 + w * 0.24279078841)
+    let t2 = z * (0.66666662693 + w * 0.28498786688)
+    let r = t2 + t1
+    let hfsq = 0.5 * f * f
+    let dk = k.to_f32()
+    s * (hfsq + r) + (dk * 0.0000090580006145 + c) - hfsq + f + dk * 0.69313812256
+}
+
+/// exp(x) - 1 for |x| <= 20, the range `tanhf` uses.
+priv fn expm1_mid(arg: f32) -> f32 {
+    let mag = arg.to_bits() & 0x7fff_ffff
+    let negative = (arg.to_bits() >> 31) != 0
+    let x = arg
+    let k: i32 = 0
+    let c: f32 = 0.0
+    if mag > 0x3eb1_7218 {
+        let hi: f32 = 0.0
+        let lo: f32 = 0.0
+        if mag < 0x3f85_1592 {
+            k = if negative { -1 } else { 1 }
+            hi = if negative { arg + 0.69313812256 } else { arg - 0.69313812256 }
+            lo = if negative { -0.0000090580006145 } else { 0.0000090580006145 }
+        } else {
+            k = (1.4426950216 * arg + (if negative { -0.5 } else { 0.5 })).to_i32()
+            let t = k.to_f32()
+            hi = arg - t * 0.69313812256
+            lo = t * 0.0000090580006145
+        }
+        x = hi - lo
+        c = (hi - x) - lo
+    } else if mag < 0x3300_0000 {
+        return arg
+    }
+    let hfx = 0.5 * x
+    let hxs = x * hfx
+    let r1 = 1.0 + hxs * (-0.033333212137 + hxs * 0.0015807170421)
+    let t = 3.0 - r1 * hfx
+    let e = hxs * ((r1 - t) / (6.0 - x * t))
+    if k == 0 {
+        return x - (x * e - hxs)
+    }
+    e = x * (e - c) - c
+    e -= hxs
+    if k == -1 {
+        return 0.5 * (x - e) - 0.5
+    }
+    if k == 1 {
+        return if x < -0.25 { -2.0 * (e - (x + 0.5)) } else { 1.0 + 2.0 * (x - e) }
+    }
+    let two_k = pow2(k)
+    if k < 0 {
+        return (x - e + 1.0) * two_k - 1.0
+    }
+    let two_neg_k = pow2(-k)
+    if k < 23 { (x - e + (1.0 - two_neg_k)) * two_k } else { (x - (e + two_neg_k) + 1.0) * two_k }
+}
+
+pub fn tanhf(x: f32) -> f32 {
+    let mag = x.to_bits() & 0x7fff_ffff
+    let a = std.f32.from_bits(mag)
+    let t = if mag > 0x4120_0000 {
+        1.0 + 0.0 / a
+    } else if mag > 0x3f0c_9f54 {
+        1.0 - 2.0 / (expm1_mid(2.0 * a) + 2.0)
+    } else if mag > 0x3e82_c578 {
+        let e = expm1_mid(2.0 * a)
+        e / (e + 2.0)
+    } else if mag >= 0x0080_0000 {
+        let e = expm1_mid(-2.0 * a)
+        -e / (e + 2.0)
+    } else {
+        a
+    }
+    if (x.to_bits() >> 31) != 0 { -t } else { t }
+}
+
+/// erfc(a) for a in [0.84375, 6).
+priv fn erfc_tail(a: f32) -> f32 {
+    let mag = a.to_bits()
+    if mag < 0x3fa0_0000 {
+        let s = a - 1.0
+        let p = -0.0023621185683 + s * (0.41485610604 + s * (-0.37220788002 + s * (0.31834661961 + s * (-0.11089469492 + s * (0.035478305072 + s * -0.0021663755178)))))
+        let q = 1.0 + s * (0.10642088205 + s * (0.54039794207 + s * (0.071828655899 + s * (0.12617121637 + s * (0.013637083583 + s * 0.011984500103)))))
+        return 1.0 - 0.84506291151 - p / q
+    }
+    let s = 1.0 / (a * a)
+    let r: f32 = 0.0
+    let q: f32 = 0.0
+    if mag < 0x4036_db6d {
+        r = -0.0098649440333 + s * (-0.69385856390 + s * (-10.558626175 + s * (-62.375331879 + s * (-162.39666748 + s * (-184.60508728 + s * (-81.287437439 + s * -9.8143291473))))))
+        q = 1.0 + s * (19.651271820 + s * (137.65776062 + s * (434.56588745 + s * (645.38726807 + s * (429.00814819 + s * (108.63500214 + s * (6.5702495575 + s * -0.060424413532)))))))
+    } else {
+        r = -0.0098649431020 + s * (-0.79928326607 + s * (-17.757955551 + s * (-160.63638306 + s * (-637.56646729 + s * (-1025.0950928 + s * -483.51919556)))))
+        q = 1.0 + s * (30.338060379 + s * (325.79251099 + s * (1536.7296143 + s * (3199.8581543 + s * (2553.0502930 + s * (474.52853394 + s * -22.440952301))))))
+    }
+    let z = std.f32.from_bits(mag & 0xffff_e000)
+    exp_neg(-z * z - 0.5625) * exp_neg((z - a) * (z + a) + r / q) / a
+}
+
+pub fn erff(x: f32) -> f32 {
+    let mag = x.to_bits() & 0x7fff_ffff
+    let negative = (x.to_bits() >> 31) != 0
+    if mag >= 0x7f80_0000 {
+        return (if negative { -1.0 } else { 1.0 }) + 1.0 / x
+    }
+    if mag < 0x3f58_0000 {
+        if mag < 0x3180_0000 {
+            return 0.125 * (8.0 * x + 1.0270333290 * x)
+        }
+        let z = x * x
+        let r = 0.12837916613 + z * (-0.32504209876 + z * (-0.028481749818 + z * (-0.0057702702470 + z * -0.000023763017452)))
+        let s = 1.0 + z * (0.39791721106 + z * (0.065022252500 + z * (0.0050813062117 + z * (0.00013249473704 + z * -0.0000039602282413))))
+        return x + x * (r / s)
+    }
+    let y = if mag < 0x40c0_0000 { 1.0 - erfc_tail(std.f32.from_bits(mag)) } else { 1.0 }
+    if negative { -y } else { y }
+}
