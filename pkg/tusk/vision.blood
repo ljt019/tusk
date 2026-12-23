@@ -1,0 +1,351 @@
+/// The vision encoder: ViT blocks, then a patch merger that turns each square of patches into one
+/// decoder embedding. Everything runs in BF16, in memory that the engine already holds: activations go
+/// in its work arena and positions in a `VisionScratch`, so encoding allocates nothing on the GPU.
+namespace tusk
+
+priv const VISION_EPS: f32 = 0.000001
+
+/// Rounds up to the 128 elements (256 bytes) that arena regions are aligned to.
+priv fn align128(n: u64) -> u64 { (n + 127) / 128 * 128 }
+
+/// Device buffers for the positions and segments of one chunk of patches, made once at startup.
+pub struct VisionScratch {
+    pub max_patches: u64
+    pub max_segs: u64
+    /// I32, `max_segs + 1`.
+    pub d_cu: tusk_gpu.DeviceBuf
+    /// I32 `(row, col)`, `[max_patches, 2]`.
+    pub d_pos_hw: tusk_gpu.DeviceBuf
+    /// I32, `[max_patches, 4]`.
+    pub d_interp_idx: tusk_gpu.DeviceBuf
+    /// F32, `[max_patches, 4]`.
+    pub d_interp_w: tusk_gpu.DeviceBuf
+    /// I32, one per decoder token: where `scatter_vision_embeds` puts each embedding.
+    pub d_scatter_pos: tusk_gpu.DeviceBuf
+}
+
+pub fn VisionScratch.alloc(
+    rt: tusk_gpu.GpuRuntime, stream: tusk_gpu.Stream, max_patches: u64, max_segs: u64, max_llm_tokens: u64,
+) -> VisionScratch needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let d_cu = tusk_gpu.alloc_zeros(rt, stream, (max_segs + 1) * I32_BYTES)?
+    errdefer tusk_gpu.free_buf(rt, move d_cu)
+    let d_pos_hw = tusk_gpu.alloc_zeros(rt, stream, max_patches * 2 * I32_BYTES)?
+    errdefer tusk_gpu.free_buf(rt, move d_pos_hw)
+    let d_interp_idx = tusk_gpu.alloc_zeros(rt, stream, max_patches * 4 * I32_BYTES)?
+    errdefer tusk_gpu.free_buf(rt, move d_interp_idx)
+    let d_interp_w = tusk_gpu.alloc_zeros(rt, stream, max_patches * 4 * F32_BYTES)?
+    errdefer tusk_gpu.free_buf(rt, move d_interp_w)
+    let d_scatter_pos = tusk_gpu.alloc_zeros(rt, stream, max_llm_tokens * I32_BYTES)?
+    VisionScratch { max_patches, max_segs, d_cu, d_pos_hw, d_interp_idx, d_interp_w, d_scatter_pos }
+}
+
+/// The `vram_bytes` of a scratch made with these limits.
+pub fn VisionScratch.estimate_bytes(max_patches: u64, max_segs: u64, max_llm_tokens: u64) -> u64 {
+    ((max_segs + 1) + max_patches * 2 + max_patches * 4 + max_llm_tokens) * I32_BYTES
+        + max_patches * 4 * F32_BYTES
+}
+
+pub fn VisionScratch.vram_bytes(s: VisionScratch) -> u64 {
+    s.d_cu.bytes + s.d_pos_hw.bytes + s.d_interp_idx.bytes + s.d_interp_w.bytes + s.d_scatter_pos.bytes
+}
+
+pub fn VisionScratch.close(move s: VisionScratch, rt: tusk_gpu.GpuRuntime) needs { tusk_gpu.CudaSys } {
+    let VisionScratch {
+        max_patches: _, max_segs: _, d_cu, d_pos_hw, d_interp_idx, d_interp_w, d_scatter_pos,
+    } = move s
+    free_all(rt, [move d_cu, move d_pos_hw, move d_interp_idx, move d_interp_w, move d_scatter_pos])
+}
+
+/// Peak BF16 elements of the work arena for a chunk of `n` patches.
+pub fn vision_arena_bf16_elems(vcfg: VisionConfig, n: u64) -> u64 {
+    let h = vcfg.hidden_size
+    let hidden = align128(n * h)
+    let pixels = hidden + align128(n * vcfg.patch_input_dim())
+    let attn = hidden + align128(n * 3 * h) + 3 * align128(n * h)
+    let mlp = hidden + align128(n * h) + align128(n * vcfg.intermediate_size)
+    std.num.max(std.num.max(pixels, attn), mlp)
+}
+
+/// The most patches, in whole merger squares, whose chunk fits in `arena_bf16_len` BF16 elements.
+pub fn max_vision_chunk_patches(vcfg: VisionConfig, arena_bf16_len: u64) -> u64 {
+    let merge_unit = vcfg.spatial_merge_size * vcfg.spatial_merge_size
+    let h = vcfg.hidden_size
+    let per_patch = std.num.max(
+        std.num.max(7 * h, 2 * h + vcfg.intermediate_size),
+        h + vcfg.patch_input_dim(),
+    )
+    // Up to five regions lose 127 elements each to alignment.
+    if per_patch == 0 || arena_bf16_len < 640 { return 0 }
+    let n = (arena_bf16_len - 640) / per_patch / merge_unit * merge_unit
+    while n > 0 && vision_arena_bf16_elems(vcfg, n) > arena_bf16_len { n -= merge_unit }
+    n
+}
+
+/// Runs the vision tower over the images and frames of `meta`, and writes one BF16 embedding per
+/// decoder token to `merged_out`, `[total_llm_tokens, out_hidden_size]`. Segments attend only within
+/// themselves, so they are packed into chunks that fit `work_arena`, whose contents are lost.
+/// `bundle` needs `precompute_rope_freqs` first.
+pub fn encode_vision_batch(
+    vcfg: VisionConfig,
+    vw: VisionWeights,
+    meta: VisionBatchMeta,
+    work_arena: tusk_gpu.DeviceView,
+    vsc: VisionScratch,
+    merged_out: tusk_gpu.DeviceView,
+    mut blas: tusk_gpu.BlasContext,
+    bundle: KernelBundle,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let total_n = meta.total_patches
+    let merge_unit = vcfg.spatial_merge_size * vcfg.spatial_merge_size
+    let out_h = vcfg.out_hidden_size
+    if total_n == 0 || total_n % merge_unit != 0 {
+        fail tusk_gpu.GpuError { msg: "invalid vision patch count $total_n (merge_unit=$merge_unit)" }
+    }
+    let out_len = merged_out.len_of(BF16_BYTES)
+    let out_need = total_n / merge_unit * out_h
+    if out_len < out_need {
+        fail tusk_gpu.GpuError { msg: "vision merged_out too small: $out_len < $out_need" }
+    }
+    check_vision_meta(vcfg, meta)?
+
+    let arena_chunk = max_vision_chunk_patches(vcfg, work_arena.len_of(BF16_BYTES))
+    let max_chunk = std.num.min(arena_chunk, vsc.max_patches)
+    if max_chunk < merge_unit {
+        fail tusk_gpu.GpuError { msg: "vision arena too small for even one merged patch" }
+    }
+
+    let num_segs = meta.cu_seqlens.len() - 1
+    let seg_lo: u64 = 0
+    while seg_lo < num_segs {
+        let p_start = meta.cu_seqlens[seg_lo].to_u64()
+        let seg_hi = seg_lo
+        while seg_hi < num_segs {
+            let patches = meta.cu_seqlens[seg_hi + 1].to_u64() - p_start
+            if patches > max_chunk || seg_hi + 1 - seg_lo > vsc.max_segs {
+                if seg_hi == seg_lo {
+                    fail tusk_gpu.GpuError {
+                        msg: "single vision image/frame ($patches patches) exceeds pre-allocated vision scratch ($max_chunk patches); increase --max-branch-tokens"
+                    }
+                }
+                break
+            }
+            seg_hi += 1
+        }
+        let p_end = meta.cu_seqlens[seg_hi].to_u64()
+        // The last chunk may still be reading the scratch that this one overwrites.
+        if seg_lo > 0 { stream.synchronize()? }
+        let merged = merged_out.slice_elems(
+            BF16_BYTES, p_start / merge_unit * out_h, (p_end - p_start) / merge_unit * out_h,
+        )?
+        encode_vision_chunk(vcfg, vw, meta, seg_lo, seg_hi, work_arena, vsc, merged, mut blas, bundle, stream)?
+        seg_lo = seg_hi
+    }
+}
+
+/// Fails unless every per-patch array of `meta` covers `total_patches`.
+priv fn check_vision_meta(vcfg: VisionConfig, meta: VisionBatchMeta) fails { tusk_gpu.GpuError } {
+    let n = meta.total_patches
+    let segs = meta.cu_seqlens.len()
+    let covered = segs >= 2 && meta.cu_seqlens[0] == 0 && meta.cu_seqlens[segs - 1].to_i64() == n.to_i64()
+    if !covered { fail tusk_gpu.GpuError { msg: "vision segments do not cover the $n patches" } }
+    for i in 1..segs {
+        if meta.cu_seqlens[i] < meta.cu_seqlens[i - 1] {
+            fail tusk_gpu.GpuError { msg: "vision segments are not in order at $i" }
+        }
+    }
+    let arrays = [
+        ("pixel_values", meta.pixel_values.len(), n * vcfg.patch_input_dim()),
+        ("vision_pos_ids", meta.vision_pos_ids.len(), n * 2),
+        ("interp_indices", meta.interp_indices.len(), n * 4),
+        ("interp_weights", meta.interp_weights.len(), n * 4),
+    ]
+    for (name, len, need) in arrays {
+        if len < need { fail tusk_gpu.GpuError { msg: "vision $name too short: $len < $need" } }
+    }
+}
+
+/// Names the step that failed.
+priv fn vision_step(move r: Result<(), tusk_gpu.GpuError>, step: str) fails { tusk_gpu.GpuError } {
+    if move r is .Err(e) { fail tusk_gpu.GpuError { msg: "$step: ${e.msg}" } }
+}
+
+/// `y[m, n] = x[m, k] . w[n, k]` in BF16.
+priv fn vision_gemm(
+    mut blas: tusk_gpu.BlasContext,
+    layer: str,
+    x: tusk_gpu.DeviceView,
+    w: tusk_gpu.DeviceView,
+    y: tusk_gpu.DeviceView,
+    m: u64,
+    n: u64,
+    k: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if (try blas.gemm_bf16(x, w, y, m, n, k, stream)) is .Err(e) {
+        fail tusk_gpu.GpuError { msg: "cuBLAS BF16 GEMM in $layer (M=$m, N=$n, K=$k): ${e.msg}" }
+    }
+}
+
+/// The regions of the work arena for one chunk of `n` patches, all BF16. Those that share memory are
+/// never live together.
+priv struct VisionRegions {
+    n: u64
+    /// `[n, V]`, the residual stream.
+    hidden: tusk_gpu.DeviceView
+    /// `[n, patch_input_dim]`, in the same place as `qkv`.
+    pixels: tusk_gpu.DeviceView
+    qkv: tusk_gpu.DeviceView
+    /// `[n, V]`, the start of `qkv`.
+    mid: tusk_gpu.DeviceView
+    q: tusk_gpu.DeviceView
+    k: tusk_gpu.DeviceView
+    v: tusk_gpu.DeviceView
+    /// `[n, intermediate_size]`, just past `mid`.
+    mlp: tusk_gpu.DeviceView
+    /// `[n / merge_unit, merger_in_dim]`, in the same place as `mlp`.
+    merger: tusk_gpu.DeviceView
+}
+
+priv fn VisionRegions.new(
+    vcfg: VisionConfig, arena: tusk_gpu.DeviceView, n: u64,
+) -> VisionRegions fails { tusk_gpu.GpuError } {
+    let nh = n * vcfg.hidden_size
+    let o1 = align128(nh)
+    let o2 = o1 + align128(3 * nh)
+    let o3 = o2 + align128(nh)
+    let o4 = o3 + align128(nh)
+    let o_mlp = o1 + align128(nh)
+    VisionRegions {
+        n,
+        hidden: arena.slice_elems(BF16_BYTES, 0, nh)?,
+        pixels: arena.slice_elems(BF16_BYTES, o1, n * vcfg.patch_input_dim())?,
+        qkv: arena.slice_elems(BF16_BYTES, o1, 3 * nh)?,
+        mid: arena.slice_elems(BF16_BYTES, o1, nh)?,
+        q: arena.slice_elems(BF16_BYTES, o2, nh)?,
+        k: arena.slice_elems(BF16_BYTES, o3, nh)?,
+        v: arena.slice_elems(BF16_BYTES, o4, nh)?,
+        mlp: arena.slice_elems(BF16_BYTES, o_mlp, n * vcfg.intermediate_size)?,
+        merger: arena.slice_elems(BF16_BYTES, o_mlp, nh)?,
+    }
+}
+
+/// Encodes segments `seg_lo..seg_hi` of `meta` into `merged_out`.
+priv fn encode_vision_chunk(
+    vcfg: VisionConfig,
+    vw: VisionWeights,
+    meta: VisionBatchMeta,
+    seg_lo: u64,
+    seg_hi: u64,
+    work_arena: tusk_gpu.DeviceView,
+    vsc: VisionScratch,
+    merged_out: tusk_gpu.DeviceView,
+    mut blas: tusk_gpu.BlasContext,
+    bundle: KernelBundle,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let first = meta.cu_seqlens[seg_lo]
+    let (p0, p1) = (first.to_u64(), meta.cu_seqlens[seg_hi].to_u64())
+    let n = p1 - p0
+    if n == 0 { return }
+    let h = vcfg.hidden_size
+    let patch_dim = vcfg.patch_input_dim()
+    let r = VisionRegions.new(vcfg, work_arena, n)?
+
+    let cu_local: Vec<i32> = [c - first for c in meta.cu_seqlens[seg_lo..seg_hi + 1]]
+    let d_cu = tusk_gpu.SeqLens.write_into(stream, vsc.d_cu, cu_local)?
+    tusk_gpu.write_i32(stream, meta.vision_pos_ids[p0 * 2..p1 * 2], vsc.d_pos_hw.view_all())?
+    let d_idx = tusk_gpu.RowIndices.write_into(
+        stream, vsc.d_interp_idx, meta.interp_indices[p0 * 4..p1 * 4], vw.pos_embed.bytes / BF16_BYTES / h,
+    )?
+    tusk_gpu.write_f32(stream, meta.interp_weights[p0 * 4..p1 * 4], vsc.d_interp_w.view_all())?
+    // Converting here rather than on the GPU halves the copy.
+    let pixels: Vec<u16> = [tusk_gpu.bf16_from_f32(v) for v in meta.pixel_values[p0 * patch_dim..p1 * patch_dim]]
+    tusk_gpu.write_u16(stream, pixels, r.pixels)?
+
+    // Patch embedding: a Conv3d whose stride is its kernel, so a GEMM over the flattened patches.
+    vision_gemm(
+        mut blas, "vision.patch_embed", r.pixels, vw.patch_embed_w.view_all(), r.hidden, n, h, patch_dim, stream,
+    )?
+    vision_step(
+        try add_bias_bf16(bundle.kernels, r.hidden, vw.patch_embed_b.view_all(), n, h, stream), "vision.patch_embed.bias",
+    )?
+    let taps = vsc.d_interp_w.slice_elems(F32_BYTES, 0, n * 4)?
+    vision_step(
+        try vision_pos_embed_add(bundle.kernels, r.hidden, vw.pos_embed.view_all(), d_idx, taps, n, h, stream),
+        "vision.pos_embed_add",
+    )?
+
+    let pos_hw = vsc.d_pos_hw.slice_elems(I32_BYTES, 0, n * 2)?
+    for blk in vw.blocks { vision_block(vcfg, blk, r, d_cu, pos_hw, mut blas, bundle, stream)? }
+    merge_patches(vcfg, vw, r, merged_out, mut blas, bundle.kernels, stream)?
+}
+
+/// One ViT block, in place on `r.hidden`: attention within each segment, then the MLP, each behind a
+/// LayerNorm.
+priv fn vision_block(
+    vcfg: VisionConfig,
+    blk: VisionBlockWeights,
+    r: VisionRegions,
+    d_cu: tusk_gpu.SeqLens,
+    pos_hw: tusk_gpu.DeviceView,
+    mut blas: tusk_gpu.BlasContext,
+    bundle: KernelBundle,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let (n, h, inter) = (r.n, vcfg.hidden_size, vcfg.intermediate_size)
+    let (heads, hd) = (vcfg.num_heads, vcfg.head_dim())
+
+    vision_step(
+        try layernorm_bf16(
+            bundle.kernels, r.hidden, blk.norm1_w.view_all(), blk.norm1_b.view_all(), r.q, n, h, VISION_EPS, stream,
+        ),
+        "vision.norm1",
+    )?
+    vision_gemm(mut blas, "vision.attn.qkv", r.q, blk.qkv_w.view_all(), r.qkv, n, 3 * h, h, stream)?
+    vision_step(try add_bias_bf16(bundle.kernels, r.qkv, blk.qkv_b.view_all(), n, 3 * h, stream), "vision.attn.qkv.bias")?
+    let theta = vcfg.rope_parameters.rope_theta
+    vision_step(try vision_qkv_rope(bundle, r.qkv, pos_hw, r.q, r.k, r.v, n, heads, hd, theta, stream), "vision.rope")?
+    vision_step(try vision_attn_varlen(bundle.kernels, r.q, r.k, r.v, d_cu, r.mid, heads, hd, stream), "vision.attn")?
+    vision_gemm(mut blas, "vision.attn.proj", r.mid, blk.proj_w.view_all(), r.q, n, h, h, stream)?
+    vision_step(try add_bias_bf16(bundle.kernels, r.q, blk.proj_b.view_all(), n, h, stream), "vision.attn.proj.bias")?
+    vision_step(try add_inplace_bf16(bundle.kernels, r.hidden, r.q, n * h, stream), "vision.attn.residual")?
+
+    vision_step(
+        try layernorm_bf16(
+            bundle.kernels, r.hidden, blk.norm2_w.view_all(), blk.norm2_b.view_all(), r.mid, n, h, VISION_EPS, stream,
+        ),
+        "vision.norm2",
+    )?
+    vision_gemm(mut blas, "vision.mlp.fc1", r.mid, blk.fc1_w.view_all(), r.mlp, n, inter, h, stream)?
+    vision_step(try gelu_bias(bundle.kernels, .Tanh, r.mlp, blk.fc1_b.view_all(), n, inter, stream), "vision.mlp.gelu_tanh")?
+    vision_gemm(mut blas, "vision.mlp.fc2", r.mlp, blk.fc2_w.view_all(), r.mid, n, h, inter, stream)?
+    vision_step(try add_bias_bf16(bundle.kernels, r.mid, blk.fc2_b.view_all(), n, h, stream), "vision.mlp.fc2.bias")?
+    vision_step(try add_inplace_bf16(bundle.kernels, r.hidden, r.mid, n * h, stream), "vision.mlp.residual")?
+}
+
+/// The patch merger: a LayerNorm of each patch, then an MLP over the patches of each square joined into
+/// one row.
+priv fn merge_patches(
+    vcfg: VisionConfig,
+    vw: VisionWeights,
+    r: VisionRegions,
+    merged_out: tusk_gpu.DeviceView,
+    mut blas: tusk_gpu.BlasContext,
+    kernels: Kernels,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let (h, d, out_h) = (vcfg.hidden_size, vcfg.merger_in_dim(), vcfg.out_hidden_size)
+    let rows = r.n / (vcfg.spatial_merge_size * vcfg.spatial_merge_size)
+    vision_step(
+        try layernorm_bf16(
+            kernels, r.hidden, vw.merger_norm_w.view_all(), vw.merger_norm_b.view_all(), r.mid, r.n, h, VISION_EPS,
+            stream,
+        ),
+        "vision.merger.norm",
+    )?
+    vision_gemm(mut blas, "vision.merger.fc1", r.mid, vw.merger_fc1_w.view_all(), r.merger, rows, d, d, stream)?
+    vision_step(try gelu_bias(kernels, .Exact, r.merger, vw.merger_fc1_b.view_all(), rows, d, stream), "vision.merger.gelu")?
+    vision_gemm(mut blas, "vision.merger.fc2", r.merger, vw.merger_fc2_w.view_all(), merged_out, rows, out_h, d, stream)?
+    vision_step(try add_bias_bf16(kernels, merged_out, vw.merger_fc2_b.view_all(), rows, out_h, stream), "vision.merger.fc2.bias")?
+}

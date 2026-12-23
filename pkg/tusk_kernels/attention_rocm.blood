@@ -1,0 +1,461 @@
+/// Attention on RDNA 3.5 with `v_wmma_f32_16x16x16_bf16`.
+///
+/// It computes `S^T = K @ Q^T` and `O^T = V^T @ P^T`, so a lane owns one query row, `l16 = lane &
+/// 15`, for the whole tile: its half of the wave (`half = lane >> 4`) holds the even or the odd K
+/// rows of S, and the even or the odd columns of O. The softmax then needs one swizzle between the
+/// halves, and packing P four.
+///
+/// The d = 256 kernels keep K and later V^T in one 20 KiB array, so three work-groups fit a compute
+/// unit, and read Q from the cache for every tile, which leaves the registers to O.
+namespace tusk_kernels
+
+/// The row stride of a transposed V tile. It keeps rows 16-byte aligned.
+const VT_STRIDE: u64 = 40
+
+/// A lane's query row and what it has accumulated: `acc[db][i]` is output column
+/// `16 * db + 2 * i + half`.
+priv struct WmmaRow {
+    softmax: OnlineSoftmax
+    acc: [F32x8; 16]
+}
+
+/// Where a lane's query row is.
+@derive(Copy)
+priv struct WmmaQuery {
+    /// Its token, counted within the sequence, and whether the sequence has it.
+    tok: i32
+    active: bool
+    /// Its first element in q, gate and out; 0 when it is not active.
+    at: u64
+}
+
+/// Token `tok` of `seq` and query head `qh`, with rows of `d` elements.
+@overflow(wrap)
+priv fn wmma_query(seq: RaggedSeq, tok: i32, qh: i32, num_q_heads: i32, d: u32) -> WmmaQuery {
+    let active = tok < seq.len
+    let row = (seq.start + tok).to_u64() * num_q_heads.to_u64() + qh.to_u64()
+    WmmaQuery { tok, active, at: if active { row * d.to_u64() } else { 0 } }
+}
+
+/// 4 query heads per K/V head: each wave takes 4 tokens. `seq.h` is the K/V head.
+@overflow(wrap)
+priv fn wmma_gqa4_query(seq: RaggedSeq, q_start: i32, num_q_heads: i32) -> WmmaQuery needs { GpuDev } {
+    let l16 = tid() & 15
+    wmma_query(seq, q_start + (tid() >> 5) * 4 + (l16 >> 2), seq.h * 4 + (l16 & 3), num_q_heads, ATTN_D)
+}
+
+/// 6 query heads per K/V head: 3 waves take 2 heads each of the same 8 tokens.
+@overflow(wrap)
+priv fn wmma_gqa6_query(seq: RaggedSeq, q_start: i32, num_q_heads: i32) -> WmmaQuery needs { GpuDev } {
+    let l16 = tid() & 15
+    wmma_query(seq, q_start + (l16 >> 1), seq.h * 6 + (tid() >> 5) * 2 + (l16 & 1), num_q_heads, ATTN_D)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tiles
+// ---------------------------------------------------------------------------------------------
+
+/// The same 32 bytes as words and as bf16 values. Going through memory's view of them keeps a WMMA
+/// operand one 8-register tuple; filling it value by value costs LLVM a copy for each.
+@repr(C, union)
+@derive(Copy)
+priv struct Bf16Bits {
+    words: [U32x4; 2]
+    values: [u16; 16]
+}
+
+/// The 16 bf16 values in `lo`, then `hi`.
+priv fn bf16x16(lo: U32x4, hi: U32x4) -> U16x16 {
+    let bits = Bf16Bits { words: [lo, hi] }
+    U16x16 { v: bits.values }
+}
+
+/// 16 consecutive bf16 values. `at` is 16-byte aligned.
+priv fn ld16_bf(base: u64, at: u64) -> U16x16 needs { GpuDev } {
+    bf16x16(ld4_u16(base, at), ld4_u16(base, at + 8))
+}
+
+/// Stores 8 consecutive V elements of tile row `row`, from column `col`, as a column of V^T.
+@overflow(wrap)
+priv fn st_transposed(s_vt: u64, row: u32, col: u32, v: U32x4) needs { GpuDev } {
+    let w: [u32; 4] = [v.a, v.b, v.c, v.d]
+    for i in 0u64..4 {
+        unroll()
+        let at = (col.to_u64() + 2 * i) * VT_STRIDE + row.to_u64()
+        st_u16(s_vt, at, (w[i] & 0xffff).to_u16())
+        st_u16(s_vt, at + VT_STRIDE, (w[i] >> 16).to_u16())
+    }
+}
+
+/// Copies `tile_len` K rows of `d` elements to `s_k`, `stride` elements apart, and zeros the rows
+/// from there to 32.
+@overflow(wrap)
+priv fn load_k_tile(s_k: u64, d: u32, stride: u32, kv: KvRows, tile_len: i32) needs { GpuDev } {
+    let vecs = d / 8
+    let idx = tid().to_u32()
+    while idx < tile_len.to_u32() * vecs {
+        let row = idx / vecs
+        let col = (idx - row * vecs) * 8
+        st4_u16(s_k, (row * stride + col).to_u64(), ld4_u16(kv.k, row.to_u64() * kv.row_stride + col.to_u64()))
+        idx += ntid().to_u32()
+    }
+    idx = tile_len.to_u32() * vecs + tid().to_u32()
+    while idx < 32 * vecs {
+        let row = idx / vecs
+        st4_u16(s_k, (row * stride + (idx - row * vecs) * 8).to_u64(), U32X4_ZERO)
+        idx += ntid().to_u32()
+    }
+}
+
+/// Copies `tile_len` V rows of `d` elements to `s_vt` as V^T, and zeros the columns of it that the
+/// WMMAs read past them: up to 16, or 32 for a tile longer than 16.
+@overflow(wrap)
+priv fn load_vt_tile(s_vt: u64, d: u32, kv: KvRows, tile_len: i32) needs { GpuDev } {
+    let vecs = d / 8
+    let idx = tid().to_u32()
+    while idx < tile_len.to_u32() * vecs {
+        let row = idx / vecs
+        let col = (idx - row * vecs) * 8
+        st_transposed(s_vt, row, col, ld4_u16(kv.v, row.to_u64() * kv.row_stride + col.to_u64()))
+        idx += ntid().to_u32()
+    }
+    let end: u32 = if tile_len > 16 { 32 } else { 16 }
+    idx = tile_len.to_u32() * vecs + tid().to_u32()
+    while idx < end * vecs {
+        let row = idx / vecs
+        st_transposed(s_vt, row, (idx - row * vecs) * 8, U32X4_ZERO)
+        idx += ntid().to_u32()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// One tile
+// ---------------------------------------------------------------------------------------------
+
+/// `S^T += K @ Q^T` for 16 columns of K, from `col`, and the 16 tile rows from `first`.
+@overflow(wrap)
+priv fn wmma_scores(mut s: F32x8, q: U16x16, s_k: u64, stride: u32, first: u32, col: u64) needs { GpuDev } {
+    let row = first + (tid().to_u32() & 15)
+    s = wmma_f32_bf16(ld16_bf(s_k, (row * stride).to_u64() + col), q, s)
+}
+
+/// A lane's 16 scores, in place, become unnormalized probabilities, and what `row` has accumulated
+/// is scaled to match them. The query sees the first `visible` K rows.
+@overflow(wrap)
+priv fn wmma_softmax(mut row: WmmaRow, mut s0: F32x8, mut s1: F32x8, scale: f32, visible: i32, blocks: u64) needs { GpuDev } {
+    let half = (tid() & 31) >> 4
+    let rmax = NEG_BIG
+    for i in 0u64..8 {
+        unroll()
+        let c = half + 2 * i.to_i32()
+        s0.v[i] = if c < visible { s0.v[i] * scale } else { NEG_BIG }
+        s1.v[i] = if c + 16 < visible { s1.v[i] * scale } else { NEG_BIG }
+        rmax = fmaxf(fmaxf(rmax, s0.v[i]), s1.v[i])
+    }
+    rmax = fmaxf(rmax, shuffle_xor_f32(rmax, 16))
+    let alpha = row.softmax.raise(rmax)
+    let l: f32 = 0.0
+    for i in 0u64..8 {
+        unroll()
+        s0.v[i] = row.softmax.weight(s0.v[i])
+        s1.v[i] = row.softmax.weight(s1.v[i])
+        l += s0.v[i] + s1.v[i]
+    }
+    l += shuffle_xor_f32(l, 16)
+    row.softmax.l = row.softmax.l * alpha + l
+    for db in 0u64..blocks {
+        unroll()
+        for i in 0u64..8 {
+            unroll()
+            row.acc[db].v[i] *= alpha
+        }
+    }
+}
+
+/// A lane's 8 probabilities and those of the lane in the other half, interleaved as the 16 bf16
+/// values of operand B.
+priv fn pack_p16(p: F32x8) -> U16x16 needs { GpuDev } {
+    let odd_half = tid() & 16 != 0
+    let w: [u32; 8] = [0; 8]
+    for j in 0u64..4 {
+        unroll()
+        let mine = pack_bf2(p.v[2 * j], p.v[2 * j + 1])
+        let peer = shuffle_xor_u32(mine, 16)
+        let even = if odd_half { peer } else { mine }
+        let odd = if odd_half { mine } else { peer }
+        w[2 * j] = (even & 0xffff) | (odd << 16)
+        w[2 * j + 1] = (even >> 16) | (odd & 0xffff_0000)
+    }
+    bf16x16(U32x4 { a: w[0], b: w[1], c: w[2], d: w[3] }, U32x4 { a: w[4], b: w[5], c: w[6], d: w[7] })
+}
+
+/// `O^T += V^T @ P^T` for `blocks` times 16 output columns.
+@overflow(wrap)
+priv fn wmma_accumulate(mut row: WmmaRow, s_vt: u64, p0: U16x16, p1: U16x16, blocks: u64, tile_len: i32) needs { GpuDev } {
+    let l16 = (tid() & 15).to_u64()
+    for db in 0u64..blocks {
+        unroll()
+        row.acc[db] = wmma_f32_bf16(ld16_bf(s_vt, (db * 16 + l16) * VT_STRIDE), p0, row.acc[db])
+    }
+    if tile_len > 16 {
+        for db in 0u64..blocks {
+            unroll()
+            row.acc[db] = wmma_f32_bf16(ld16_bf(s_vt, (db * 16 + l16) * VT_STRIDE + 16), p1, row.acc[db])
+        }
+    }
+}
+
+/// Writes the lane's query row, over its sum and, when `gated`, times its gate. Lanes of the first
+/// half store the pairs of columns the two halves hold.
+@overflow(wrap)
+priv fn wmma_store(out: u64, gate: u64, gated: bool, query: WmmaQuery, row: WmmaRow, d: u64) needs { GpuDev } {
+    // Both halves of a row leave together, so every shuffle below has its partner.
+    if !query.active {
+        return
+    }
+    let half = ((tid() & 31) >> 4).to_u64()
+    let inv_l = row.softmax.inv_sum()
+    for pair in 0..d / 2 {
+        unroll()
+        let y = row.acc[pair / 8].v[pair % 8] * inv_l
+        if gated {
+            y *= sigmoid(bf(ld_u16(gate, query.at + 2 * pair + half)))
+        }
+        let mine = to_bf(y).to_u32()
+        let peer = shuffle_xor_u32(mine, 16)
+        if half == 0 {
+            st_u32_at_u16(out, query.at + 2 * pair, mine | (peer << 16))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Head dimension 256
+// ---------------------------------------------------------------------------------------------
+
+/// Attends to every row of `kv`, with K and then V^T of each tile in `s_kv`.
+@overflow(wrap)
+priv fn wmma_attend_d256(mut row: WmmaRow, q: u64, query: WmmaQuery, s_kv: u64, kv: KvRows) needs { GpuDev } {
+    let k_base: i32 = 0
+    while k_base < kv.len {
+        let tile_len = std.num.min(ATTN_BK, kv.len - k_base)
+        let tile = kv.from_row(k_base)
+        load_k_tile(s_kv, ATTN_D, ATTN_D_STRIDE, tile, tile_len)
+        sync()
+        let s0 = F32X8_ZERO
+        let s1 = F32X8_ZERO
+        // Testing the length once, outside the loops, lets LLVM finish with a piece of Q before it
+        // loads the next. An inactive lane reads row 0 and stores nothing.
+        if tile_len > 16 {
+            for kc in 0u64..16 {
+                unroll()
+                let q_cur = ld16_bf(q, query.at + kc * 16)
+                wmma_scores(mut s0, q_cur, s_kv, ATTN_D_STRIDE, 0, kc * 16)
+                wmma_scores(mut s1, q_cur, s_kv, ATTN_D_STRIDE, 16, kc * 16)
+            }
+        } else {
+            for kc in 0u64..16 {
+                unroll()
+                wmma_scores(mut s0, ld16_bf(q, query.at + kc * 16), s_kv, ATTN_D_STRIDE, 0, kc * 16)
+            }
+        }
+        wmma_softmax(mut row, mut s0, mut s1, ATTN_SCALE, kv.visible(query.tok, k_base, tile_len), 16)
+        let p0 = pack_p16(s0)
+        let p1 = if tile_len > 16 { pack_p16(s1) } else { U16X16_ZERO }
+        sync()
+        load_vt_tile(s_kv, ATTN_D, tile, tile_len)
+        sync()
+        wmma_accumulate(mut row, s_kv, p0, p1, 16, tile_len)
+        sync()
+        k_base += ATTN_BK
+    }
+}
+
+/// A lane's attention: its query over `prefix`, then `own`.
+@overflow(wrap)
+priv fn wmma_attention_d256(q: u64, gate: u64, out: u64, query: WmmaQuery, prefix: KvRows, own: KvRows) needs { GpuDev } {
+    let s_kv = smem_alloc(0, 256 * 40 * 2)
+    let row = WmmaRow { softmax: SOFTMAX_START, acc: [F32X8_ZERO; 16] }
+    wmma_attend_d256(mut row, q, query, s_kv, prefix)
+    wmma_attend_d256(mut row, q, query, s_kv, own)
+    wmma_store(out, gate, true, query, row, 256)
+}
+
+/// Prefix of `t_len` tokens, 4 query heads per K/V head. K/V caches are `[num_kv_heads, T, 256]`.
+/// Grid (ceil(T / 16), num_kv_heads), block 128.
+@overflow(wrap)
+pub fn rocm_attn_prefill_d256_gqa4_tc_kernel(q: u64, gate: u64, k_cache: u64, v_cache: u64, out: u64, t_len: i32, num_q_heads: i32, is_causal: i32) needs { GpuDev } {
+    launch_bounds(128, 2)
+    let seq = RaggedSeq { b: 0, h: bid_y(), start: 0, len: t_len }
+    let q_start = bid_x() * ATTN_PREFILL_BQ
+    let own = cache_rows(k_cache, v_cache, seq.h, t_len).seen_by(is_causal, q_start + ATTN_PREFILL_BQ)
+    wmma_attention_d256(q, gate, out, wmma_gqa4_query(seq, q_start, num_q_heads), NO_KV_ROWS, own)
+}
+
+/// Prefixes of different lengths, 4 query heads per K/V head, prefix `b` with its own cache
+/// `[num_kv_heads, P_b, 256]` at `k_ptrs[b]` and `v_ptrs[b]`.
+/// Grid (ceil(max_p_len / 16), num_prefixes * num_kv_heads), block 128.
+@overflow(wrap)
+pub fn rocm_attn_prefill_d256_gqa4_ragged_tc_kernel(q: u64, gate: u64, cu_seqlens: u64, k_ptrs: u64, v_ptrs: u64, out: u64, num_prefixes: i32, num_q_heads: i32, num_kv_heads: i32, is_causal: i32) needs { GpuDev } {
+    launch_bounds(128, 2)
+    let seq = ragged_seq(cu_seqlens, num_prefixes, num_kv_heads)
+    let q_start = bid_x() * ATTN_PREFILL_BQ
+    if q_start >= seq.len {
+        return
+    }
+    let b = seq.b.to_u64()
+    let own = cache_rows(ld_u64(k_ptrs, b), ld_u64(v_ptrs, b), seq.h, seq.len).seen_by(is_causal, q_start + ATTN_PREFILL_BQ)
+    wmma_attention_d256(q, gate, out, wmma_gqa4_query(seq, q_start, num_q_heads), NO_KV_ROWS, own)
+}
+
+/// Suffix branches, 4 query heads per K/V head, each over its cached prefix `[num_kv_heads, P_b,
+/// 256]` and then its own token-major K/V.
+/// Grid (ceil(max_branch_len / 8), num_branches * num_kv_heads), block 64.
+@overflow(wrap)
+pub fn rocm_attn_suffix_splitkv_d256_gqa4_tc_kernel(q_suf: u64, gate_suf: u64, k_suf: u64, v_suf: u64, cu_seqlens: u64, prefix_lens: u64, prefix_k_ptrs: u64, prefix_v_ptrs: u64, out_suf: u64, num_branches: i32, num_q_heads: i32, num_kv_heads: i32, is_causal: i32) needs { GpuDev } {
+    launch_bounds(64, 2)
+    let seq = ragged_seq(cu_seqlens, num_branches, num_kv_heads)
+    let q_start = bid_x() * ATTN_SUFFIX_BQ
+    if q_start >= seq.len {
+        return
+    }
+    let b = seq.b.to_u64()
+    let prefix = cache_rows(ld_u64(prefix_k_ptrs, b), ld_u64(prefix_v_ptrs, b), seq.h, ld_i32(prefix_lens, b))
+    let own = token_rows(k_suf, v_suf, seq, num_kv_heads).seen_by(is_causal, q_start + ATTN_SUFFIX_BQ)
+    wmma_attention_d256(q_suf, gate_suf, out_suf, wmma_gqa4_query(seq, q_start, num_q_heads), prefix, own)
+}
+
+/// Prefix of `t_len` tokens, 6 query heads per K/V head.
+/// Grid (ceil(T / 8), num_kv_heads), block 96.
+@overflow(wrap)
+pub fn rocm_attn_prefill_d256_gqa6_tc_kernel(q: u64, gate: u64, k_cache: u64, v_cache: u64, out: u64, t_len: i32, num_q_heads: i32, is_causal: i32) needs { GpuDev } {
+    launch_bounds(96, 2)
+    let seq = RaggedSeq { b: 0, h: bid_y(), start: 0, len: t_len }
+    let q_start = bid_x() * ATTN_GQA6_BQ
+    let own = cache_rows(k_cache, v_cache, seq.h, t_len).seen_by(is_causal, q_start + ATTN_GQA6_BQ)
+    wmma_attention_d256(q, gate, out, wmma_gqa6_query(seq, q_start, num_q_heads), NO_KV_ROWS, own)
+}
+
+/// Prefixes of different lengths, 6 query heads per K/V head.
+/// Grid (ceil(max_p_len / 8), num_prefixes * num_kv_heads), block 96.
+@overflow(wrap)
+pub fn rocm_attn_prefill_d256_gqa6_ragged_tc_kernel(q: u64, gate: u64, cu_seqlens: u64, k_ptrs: u64, v_ptrs: u64, out: u64, num_prefixes: i32, num_q_heads: i32, num_kv_heads: i32, is_causal: i32) needs { GpuDev } {
+    launch_bounds(96, 2)
+    let seq = ragged_seq(cu_seqlens, num_prefixes, num_kv_heads)
+    let q_start = bid_x() * ATTN_GQA6_BQ
+    if q_start >= seq.len {
+        return
+    }
+    let b = seq.b.to_u64()
+    let own = cache_rows(ld_u64(k_ptrs, b), ld_u64(v_ptrs, b), seq.h, seq.len).seen_by(is_causal, q_start + ATTN_GQA6_BQ)
+    wmma_attention_d256(q, gate, out, wmma_gqa6_query(seq, q_start, num_q_heads), NO_KV_ROWS, own)
+}
+
+/// Suffix branches over their cached prefixes, 6 query heads per K/V head.
+/// Grid (ceil(max_branch_len / 8), num_branches * num_kv_heads), block 96.
+@overflow(wrap)
+pub fn rocm_attn_suffix_splitkv_d256_gqa6_tc_kernel(q_suf: u64, gate_suf: u64, k_suf: u64, v_suf: u64, cu_seqlens: u64, prefix_lens: u64, prefix_k_ptrs: u64, prefix_v_ptrs: u64, out_suf: u64, num_branches: i32, num_q_heads: i32, num_kv_heads: i32, is_causal: i32) needs { GpuDev } {
+    launch_bounds(96, 2)
+    let seq = ragged_seq(cu_seqlens, num_branches, num_kv_heads)
+    let q_start = bid_x() * ATTN_GQA6_BQ
+    if q_start >= seq.len {
+        return
+    }
+    let b = seq.b.to_u64()
+    let prefix = cache_rows(ld_u64(prefix_k_ptrs, b), ld_u64(prefix_v_ptrs, b), seq.h, ld_i32(prefix_lens, b))
+    let own = token_rows(k_suf, v_suf, seq, num_kv_heads).seen_by(is_causal, q_start + ATTN_GQA6_BQ)
+    wmma_attention_d256(q_suf, gate_suf, out_suf, wmma_gqa6_query(seq, q_start, num_q_heads), prefix, own)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vision
+// ---------------------------------------------------------------------------------------------
+
+/// Attention of the lane's vision query over its segment. K and V^T have an array each and Q stays
+/// in registers. `d` is 64 or 72, and `blocks` is `d / 16` rounded up.
+@overflow(wrap)
+priv fn wmma_vision_attention(q: u64, k: u64, v: u64, out: u64, seg: RaggedSeq, num_heads: i32, d: u32, stride: u32, blocks: u64, scale: f32, s_k: u64, s_vt: u64) needs { GpuDev } {
+    let tok = bid_x() * VIS_BQ + (tid() >> 5) * 16 + (tid() & 15)
+    let query = wmma_query(seg, tok, seg.h, num_heads, d)
+    let q_frag: [U16x16; 5] = [U16X16_ZERO; 5]
+    if query.active {
+        for kc in 0u64..blocks {
+            unroll()
+            let at = query.at + kc * 16
+            let hi = if kc * 16 + 8 < d.to_u64() { ld4_u16(q, at + 8) } else { U32X4_ZERO }
+            q_frag[kc] = bf16x16(ld4_u16(q, at), hi)
+        }
+    }
+
+    // Past the head dimension, K's columns and the matching rows of V^T are zero in every tile.
+    if d % 16 != 0 {
+        if tid() < 32 {
+            st4_u16(s_k, (tid().to_u32() * stride + d).to_u64(), U32X4_ZERO)
+        }
+        let idx = tid().to_u64()
+        while idx < 8 * VT_STRIDE {
+            st_u16(s_vt, d.to_u64() * VT_STRIDE + idx, 0)
+            idx += ntid().to_u64()
+        }
+    }
+
+    let row_stride = num_heads.to_u64() * d.to_u64()
+    let first = (seg.start.to_u64() * row_stride + seg.h.to_u64() * d.to_u64()) * 2
+    let kv = KvRows { k: k + first, v: v + first, row_stride, len: seg.len, causal: false }
+    let row = WmmaRow { softmax: SOFTMAX_START, acc: [F32X8_ZERO; 16] }
+    let k_base: i32 = 0
+    while k_base < kv.len {
+        let tile_len = std.num.min(ATTN_BK, kv.len - k_base)
+        let tile = kv.from_row(k_base)
+        load_k_tile(s_k, d, stride, tile, tile_len)
+        load_vt_tile(s_vt, d, tile, tile_len)
+        sync()
+        let s0 = F32X8_ZERO
+        let s1 = F32X8_ZERO
+        for kc in 0u64..blocks {
+            unroll()
+            wmma_scores(mut s0, q_frag[kc], s_k, stride, 0, kc * 16)
+        }
+        if tile_len > 16 {
+            for kc in 0u64..blocks {
+                unroll()
+                wmma_scores(mut s1, q_frag[kc], s_k, stride, 16, kc * 16)
+            }
+        }
+        wmma_softmax(mut row, mut s0, mut s1, scale, tile_len, blocks)
+        let p0 = pack_p16(s0)
+        let p1 = if tile_len > 16 { pack_p16(s1) } else { U16X16_ZERO }
+        wmma_accumulate(mut row, s_vt, p0, p1, blocks, tile_len)
+        sync()
+        k_base += ATTN_BK
+    }
+    wmma_store(out, 0, false, query, row, d.to_u64())
+}
+
+/// Bidirectional attention within each vision segment, head dimension 72 padded to 80 for the WMMA.
+/// Every tensor is `[tokens, num_heads, 72]`.
+/// Grid (ceil(max_seg_len / 64), num_segs * num_heads), block 128.
+@overflow(wrap)
+pub fn rocm_vision_attn_varlen_d72_tc_kernel(q: u64, k: u64, v: u64, cu_seqlens: u64, out: u64, num_segs: i32, num_heads: i32) needs { GpuDev } {
+    launch_bounds(128, 4)
+    let seg = ragged_seq(cu_seqlens, num_segs, num_heads)
+    if bid_x() * VIS_BQ >= seg.len {
+        return
+    }
+    let s_k = smem_alloc(0, 32 * 88 * 2)
+    let s_vt = smem_alloc(1, 80 * 40 * 2)
+    wmma_vision_attention(q, k, v, out, seg, num_heads, VIS_D, VIS_D_STRIDE, 5, VIS_SCALE, s_k, s_vt)
+}
+
+/// The same with a head dimension of 64.
+@overflow(wrap)
+pub fn rocm_vision_attn_varlen_d64_tc_kernel(q: u64, k: u64, v: u64, cu_seqlens: u64, out: u64, num_segs: i32, num_heads: i32) needs { GpuDev } {
+    launch_bounds(128, 4)
+    let seg = ragged_seq(cu_seqlens, num_segs, num_heads)
+    if bid_x() * VIS_BQ >= seg.len {
+        return
+    }
+    let s_k = smem_alloc(0, 32 * 72 * 2)
+    let s_vt = smem_alloc(1, 64 * 40 * 2)
+    wmma_vision_attention(q, k, v, out, seg, num_heads, VIS_D64, VIS_D64_STRIDE, 4, VIS_SCALE64, s_k, s_vt)
+}

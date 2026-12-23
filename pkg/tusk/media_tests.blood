@@ -1,0 +1,549 @@
+/// The digests here were computed with the reference v0.3.2 media preprocessor on the
+/// same pseudo-random inputs.
+namespace tusk
+
+/// `n` pseudo-random bytes (an LCG the Rust digests were generated with too).
+@overflow(wrap)
+priv fn mdt_noise(seed: u32, n: u64) -> Vec<u8> {
+    let x = seed
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        x = x * 1_103_515_245 + 12_345
+        out.push((x >> 16 & 0xff).to_u8())
+    }
+    out
+}
+
+priv fn mdt_push_u32(mut out: Vec<u8>, v: u32) {
+    for i in 0..4u32 { out.push((v >> (8 * i) & 0xff).to_u8()) }
+}
+
+priv fn mdt_digest_i32(xs: [i32]) -> str {
+    let raw: Vec<u8> = Vec.with_capacity(xs.len() * 4)
+    for x in xs { mdt_push_u32(mut raw, x.to_u32()) }
+    std.enc.hex_32(std.hash.blake3(raw))
+}
+
+priv fn mdt_digest_f32(xs: [f32]) -> str {
+    let raw: Vec<u8> = Vec.with_capacity(xs.len() * 4)
+    for x in xs { mdt_push_u32(mut raw, x.to_bits()) }
+    std.enc.hex_32(std.hash.blake3(raw))
+}
+
+/// A PNG holding `rgb`, opaque.
+priv fn mdt_png(rgb: [u8], w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = Vec.with_capacity(rgb.len() / 3 * 4)
+    for i in 0..rgb.len() / 3 {
+        pixels.push(rgb[i * 3])
+        pixels.push(rgb[i * 3 + 1])
+        pixels.push(rgb[i * 3 + 2])
+        pixels.push(255)
+    }
+    image.png_encode(image.Image { w, h, pixels })?
+}
+
+priv fn mdt_remote(max_image_bytes: u64, allow_private_addrs: bool) -> MediaPolicy {
+    MediaPolicy { allow_remote: true, max_image_bytes, allow_private_addrs }
+}
+
+priv fn mdt_url(url: str) -> MediaSource { MediaSource { url: .Some(url.clone()) } }
+
+/// The error of loading `src`, or "" when it loads.
+priv fn mdt_load_error(src: MediaSource, policy: MediaPolicy) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    try {
+        let _ = load_image_bytes(src, policy)?
+        ""
+    } catch { MediaError { msg, .. } => msg }
+}
+
+/// Answers one connection per response, each after reading the request head.
+priv fn mdt_answer(listener: std.os.Fd, responses: [Vec<u8>]) needs { std.sys.Net } fails { std.sys.IoError } {
+    for r in responses {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(conn, mut head)?
+        // The client may hang up early once it has seen enough.
+        std.sys.Net.send(conn, r) ?? ()
+    }
+}
+
+/// What fetching from a loopback server that sends `responses` in order gives.
+priv fn mdt_fetch(responses: [Vec<u8>], policy: MediaPolicy) -> Result<Vec<u8>, MediaError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server: std.tasks.Task<(), std.sys.IoError> = fork { mdt_answer(listener, responses)? }
+        let got: Result<Vec<u8>, MediaError> = try { .Ok(fetch_image_url("http://127.0.0.1:$port/img", policy)?) } catch { e => .Err(e) }
+        let _ = std.tasks.Task.join(move server)
+        got
+    }
+}
+
+test "smart_resize matches Qwen2VL" {
+    assert smart_resize(240, 320, 32, 65_536, 16_777_216)? == (256, 320)
+    // Over budget: scaled down to fit the maximum.
+    let (h, w) = smart_resize(5_000, 7_000, 32, 65_536, 1_048_576)?
+    assert h % 32 == 0 && w % 32 == 0 && h * w <= 1_048_576
+    assert try { let _ = smart_resize(1, 201, 32, 65_536, 16_777_216)?; "" } catch { e => e.msg }
+        == "absolute aspect ratio must be smaller than 200, got 201.00"
+}
+
+test "rounding ties go to even" {
+    assert round_half_to_even(0.5) == 0
+    assert round_half_to_even(1.5) == 2
+    assert round_half_to_even(2.5) == 2
+    assert round_half_to_even(2.51) == 3
+    assert round_half_to_even(-1.5) == -2
+}
+
+test "mrope positions of a single image" {
+    // 2 text tokens, 6 image tokens (grid [1, 4, 6] merged to 2x3), 2 text tokens.
+    let p = compute_prefix_mrope_positions([0, 0, 1, 1, 1, 1, 1, 1, 0, 0], [[1, 4, 6]], 2)?
+    assert p.pos_t == [0, 1, 2, 2, 2, 2, 2, 2, 5, 6]
+    assert p.pos_h == [0, 1, 2, 2, 2, 3, 3, 3, 5, 6]
+    assert p.pos_w == [0, 1, 2, 3, 4, 2, 3, 4, 5, 6]
+    // max_pos = 6 over 10 tokens.
+    assert p.rope_delta == -3
+}
+
+test "mrope positions of text only" {
+    let p = compute_prefix_mrope_positions([0, 0, 0], [], 2)?
+    assert p.pos_t == [0, 1, 2] && p.pos_h == [0, 1, 2] && p.pos_w == [0, 1, 2]
+    assert p.rope_delta == 0
+}
+
+test "mrope positions of images and video match Rust" {
+    let types: Vec<i32> = []
+    let runs: Vec<(i32, u64)> = [(0, 5), (1, 6), (0, 3), (2, 493), (0, 2), (2, 1), (0, 4)]
+    for (kind, n) in runs { for _ in 0..n { types.push(kind) } }
+    let p = compute_prefix_mrope_positions(types, [[1, 4, 6], [1, 34, 58], [1, 2, 2]], 2)?
+    assert mdt_digest_i32(p.pos_t) == "f5339251de48a10d21bd807ba9bf79ceb3a7324a09d938462b2f2be4b4daa242"
+    assert mdt_digest_i32(p.pos_h) == "a7cd914a28355f283e003f85acd1a507799fe834115c4706f86aa933100fa8d3"
+    assert mdt_digest_i32(p.pos_w) == "872c762798acd1cfd398c4cf7ec6590726e519fd63f5a2459f75a3caa8c091d5"
+    assert p.rope_delta == -467
+}
+
+priv fn mdt_mrope_error(types: [i32]) -> str {
+    try {
+        let _ = compute_prefix_mrope_positions(types, [[1, 4, 4]], 2)?
+        ""
+    } catch { MediaError { msg, .. } => msg }
+}
+
+test "mrope refuses runs that do not match their grids" {
+    assert mdt_mrope_error([1, 1, 1]) == "image token run len 3 != grid [1, 4, 4] merged (1*2*2)"
+    assert mdt_mrope_error([1, 1, 1, 1, 0, 1]) == "more vision runs in mm_token_type_ids than vision grids"
+    assert mdt_mrope_error([0, 7]) == "unsupported mm_token_type_id 7"
+}
+
+test "video timestamps match the Qwen3-VL processor" {
+    // 5 frames at 2 fps: indices padded to [0..4, 4], patch times averaged.
+    assert video_timestamps(5, 2.0) == [0.25, 1.25, 2.0]
+    assert video_timestamps(4, 1.0) == [0.5, 2.5]
+    assert video_timestamps(0, 1.0).len() == 0
+}
+
+test "seconds format like Python" {
+    // Python's f"{t:.1f}" rounds exact ties to even.
+    assert format_seconds(0.25) == "0.2"
+    assert format_seconds(0.75) == "0.8"
+    assert format_seconds(1.25) == "1.2"
+    assert format_seconds(0.35) == "0.3"
+    assert format_seconds(0.45) == "0.5"
+    assert format_seconds(99.95) == "100.0"
+}
+
+test "video fps defaults to one" {
+    assert video_fps(.None)? == 1.0
+    assert video_fps(.Some(0.0))? == 1.0
+    assert video_fps(.Some(23.976))? == 23.976
+    assert (try { let _ = video_fps(.Some(-2.0))?; false } catch { MediaError { .. } => true })
+    assert (try { let _ = video_fps(.Some(std.f64.NAN))?; false } catch { MediaError { .. } => true })
+}
+
+test "video resize matches the Qwen3-VL processor" {
+    // Sizes transformers' Qwen3VLVideoProcessor produced with cap_pixels_per_frame=True.
+    let c = VideoProcParams {}
+    assert video_smart_resize(5, 360, 640, 32, c.shortest_edge, cap_pixels_per_frame(5, c) * 5)? == (352, 640)
+    assert video_smart_resize(8, 720, 1280, 32, c.shortest_edge, cap_pixels_per_frame(8, c) * 8)? == (640, 1152)
+    assert video_smart_resize(3, 90, 20, 32, c.shortest_edge, cap_pixels_per_frame(3, c) * 3)? == (128, 32)
+    assert (try { let _ = video_smart_resize(1, 64, 64, 32, 4096, 1 << 20)?; false } catch { MediaError { .. } => true })
+}
+
+test "resize to the same size changes nothing" {
+    let src: Vec<u8> = [0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255]
+    assert resize_rgb_bicubic(src, 4, 1, 4, 1) == src
+    assert resize_rgb_bicubic(src, 4, 1, 2, 1).len() == 6
+}
+
+test "resize is bit-identical to Rust" {
+    let cases: Vec<(u64, u64, u64, u64, str)> = [
+        (37, 23, 64, 32, "f91051593c4bba830e42a35d8dff65cdb376cf9973fea0a8a97f483f9e2fd255"),
+        (200, 150, 64, 96, "954ba6a66db51c5a38f3d5f0d10155f5583763f64afccf5355a8362754dd37e2"),
+        (50, 70, 50, 33, "3b2ebd09e0b872c1d4e47794672a7020b6e17fd2a80ba0e3ef4aa3138805eb65"),
+        (50, 70, 91, 70, "866f0d7fac317aac605682f168a8cb58b5d37045154c15c52c99b6ee273eba06"),
+        (3, 400, 32, 64, "ae22577791246daa1cbff1669946cfc9400aa3e89a97bba77ad4017b58c0b54f"),
+        (333, 251, 320, 256, "95428b450550b53102ed1fad577a24cd16b66c8452f30f4b092d2d11db491cf7"),
+        (1000, 7, 13, 5, "f320689899b0bbf5fe60323fe4190cb2a9e0770198adb2014720d84536d91487"),
+        (1, 1, 5, 3, "470c126824b4caac57e9162edb7dea2ea8bff53deed255eadfed58c6210d24ec"),
+    ]
+    for c in cases {
+        let src = mdt_noise((c.0 * 1000 + c.1).to_u32(), c.0 * c.1 * 3)
+        let out = resize_rgb_bicubic(src, c.0, c.1, c.2, c.3)
+        assert std.enc.hex_32(std.hash.blake3(out)) == c.4
+    }
+}
+
+test "a png preprocesses exactly like Rust" {
+    let rgb = mdt_noise(7, 301 * 203 * 3)
+    let png = mdt_png(rgb, 301, 203)?
+    let decoded = decode_rgb(png)?
+    assert decoded.w == 301 && decoded.h == 203 && decoded.pixels == rgb
+    let p = preprocess_image_bytes(png, ImageProcParams {})?
+    assert p.grid_thw == [1, 14, 20]
+    assert p.num_llm_tokens == 70 && !p.is_video
+    assert p.content_hash == std.hash.blake3(png)
+    assert mdt_digest_f32(p.pixel_values) == "a4326f0fb102cf2bc097f480f091755cf24dd4dd9ff92353603b1e3fd622d864"
+}
+
+test "a solid png data uri round trips" {
+    let uri = encode_solid_png_data_uri(320, 240, [255, 0, 128])?
+    assert uri.starts_with("data:image/png;base64,")
+    let p = preprocess_image_bytes(decode_base64_data(uri, 1 << 20)?, ImageProcParams {})?
+    assert p.grid_thw == [1, 16, 20] && p.num_llm_tokens == 80
+    // Channel order in a patch is all of R, then G, then B, two time slots of 16x16 each.
+    assert p.pixel_values.len() == 320 * 1536
+    assert p.pixel_values[0] == 1.0 && p.pixel_values[511] == 1.0
+    assert p.pixel_values[512] == -1.0 && p.pixel_values[1023] == -1.0
+    assert p.pixel_values[1024] == (128.0f32 * (1.0f32 / 255.0) - 0.5) * 2.0
+}
+
+test "video frames preprocess exactly like Rust" {
+    let frames: Vec<Vec<u8>> = []
+    for i in 0..5u32 { frames.push(mdt_png(mdt_noise(100 + i, 120 * 80 * 3), 120, 80)?) }
+    let patches = preprocess_video_frames(frames, VideoProcParams {})?
+    let digests: Vec<str> = [
+        "edf0a68145bd89f330709e929344382d0baaa4e293a16b2b6fd504988e78a198",
+        "64fccbe416100d594158f52124f8e490a286874effb7dde4045a8c6436b1ed3a",
+        "ac5e4d7b956c0b89712810b4851dcd804d9d1f1cf081aa14af2a6c8f9b31dd58",
+    ]
+    assert patches.len() == 3
+    for i in 0..3u64 {
+        assert patches[i].is_video && patches[i].grid_thw == [1, 4, 8] && patches[i].num_llm_tokens == 8
+        assert mdt_digest_f32(patches[i].pixel_values) == digests[i]
+    }
+    // The odd fifth frame is paired with itself.
+    let last = std.hash.blake3(frames[4])
+    let hasher = std.hash.Blake3.new()
+    hasher.update(b"video-pair")
+    hasher.update(last)
+    hasher.update(last)
+    assert patches[2].content_hash == hasher.finish()
+}
+
+priv fn mdt_video_error(frames: [Vec<u8>]) -> str {
+    try {
+        let _ = preprocess_video_frames(frames, VideoProcParams {})?
+        ""
+    } catch { MediaError { msg, .. } => msg }
+}
+
+test "video frames must agree in size and count" {
+    let a = mdt_png(mdt_noise(1, 64 * 48 * 3), 64, 48)?
+    let b = mdt_png(mdt_noise(2, 48 * 64 * 3), 48, 64)?
+    let mixed: Vec<Vec<u8>> = [a.clone(), b]
+    assert mdt_video_error(mixed) == "all frames of a video must have the same size: frame 0 is 64x48, frame 1 is 48x64"
+    assert mdt_video_error([]) == "a video item needs a non-empty frames list"
+    let single: Vec<Vec<u8>> = [a]
+    assert mdt_video_error(single) == "a video needs at least 2 frames, got 1"
+}
+
+/// An image whose pixel values count up from `first`, two per patch.
+priv fn mdt_counting_image(grid: [u64; 3], first: u64) -> PreprocessedImage {
+    let patches = grid[0] * grid[1] * grid[2]
+    let pixel_values: Vec<f32> = []
+    for i in 0..patches * 2 { pixel_values.push((i + first).to_f32()) }
+    let content_hash: [u8; 32] = [0; 32]
+    PreprocessedImage { pixel_values, grid_thw: grid, num_llm_tokens: patches / 4, content_hash, is_video: false }
+}
+
+test "vision batch metadata matches Rust" {
+    let images: Vec<PreprocessedImage> = [
+        mdt_counting_image([1, 4, 6], 0),
+        mdt_counting_image([2, 34, 58], 5),
+        mdt_counting_image([1, 2, 2], 9),
+        mdt_counting_image([1, 96, 50], 11),
+    ]
+    let m = build_vision_batch_meta(images, 2, 48)
+    assert m.total_patches == 8772 && m.total_llm_tokens == 2193
+    assert m.cu_seqlens == [0, 24, 1996, 3968, 3972, 8772]
+    assert m.grids.len() == 4 && m.grids[1] == [2, 34, 58]
+    assert mdt_digest_i32(m.vision_pos_ids) == "96a6c06d8cf30532d96195b6dd2fc77249c982feae1d0c7a13e09dfd89104623"
+    assert mdt_digest_i32(m.interp_indices) == "5f52a0a7293875621e8807f9a3ed4141d2eec80bcb6214b30d6d370f0d6bcb3c"
+    assert mdt_digest_f32(m.interp_weights) == "6b19d8117be49e159efca255423b7c440ddc88daefa7ed94cc332a880628ef4a"
+    assert mdt_digest_f32(m.pixel_values) == "e00e9e62347e9d5c927d0ac53dbd5e2335f60c8c9b29dab47078c5cb7a22d656"
+}
+
+test "vision patches come in merge block order" {
+    let images: Vec<PreprocessedImage> = [mdt_counting_image([1, 2, 4], 0)]
+    let m = build_vision_batch_meta(images, 2, 3)
+    assert m.vision_pos_ids == [0, 0, 0, 1, 1, 0, 1, 1, 0, 2, 0, 3, 1, 2, 1, 3]
+    // Corners align: the first patch reads position 0, the last reads the last of the 3x3 grid.
+    assert m.interp_indices.view_of()[0..4] == [0, 1, 3, 4]
+    assert m.interp_weights.view_of()[0..4] == [1.0f32, 0.0, 0.0, 0.0]
+    assert m.interp_indices.view_of()[28..32] == [8, 8, 8, 8]
+}
+
+test "blocked addresses are not public" {
+    let blocked: Vec<str> = [
+        "0.0.0.0", "10.1.2.3", "100.64.0.1", "127.0.0.1", "169.254.169.254", "172.16.0.1", "172.31.255.255",
+        "192.0.2.1", "192.168.1.1", "198.18.0.1", "224.0.0.1", "255.255.255.255", "::", "::1",
+        "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::127.0.0.1", "64:ff9b::a9fe:a9fe", "2002:7f00:1::",
+        "fc00::1", "fd12:3456::1", "fe80::1", "ff02::1", "2001::1", "2001:db8::1",
+    ]
+    for ip in blocked { assert !is_public_ip(std.sys.IpAddr.parse(ip)?) }
+}
+
+test "global addresses are public" {
+    let public: Vec<str> = [
+        "1.1.1.1", "8.8.8.8", "172.32.0.1", "100.128.0.1", "::ffff:8.8.8.8", "64:ff9b::808:808", "2606:4700::1111",
+    ]
+    for ip in public { assert is_public_ip(std.sys.IpAddr.parse(ip)?) }
+}
+
+test "remote urls are disabled by default" {
+    provide { std.sys.Host } {
+        let e = mdt_load_error(mdt_url("https://example.com/a.png"), MediaPolicy { max_image_bytes: 1024 })
+        assert e.contains("--allow-remote-media")
+    }
+}
+
+/// The error of checking `url`, or "" when it passes.
+priv fn mdt_url_error(url: str) -> str {
+    try {
+        let _ = check_url_public(url, false)?
+        ""
+    } catch { MediaError { msg, .. } => msg }
+}
+
+test "private address literals are refused in every notation" {
+    let urls: Vec<str> = [
+        "http://127.0.0.1:9/a.png", "http://169.254.169.254/latest/meta-data/", "http://[::1]:9/a.png",
+        "http://[::ffff:10.0.0.1]/a.png", "http://2130706433/a.png", "http://0x7f000001/", "http://0x7f.1/",
+        "http://0177.0.0.1/", "http://127.1/", "http://127.0.0.1./", "http://10.257/",
+    ]
+    for u in urls {
+        let e = mdt_url_error(u)
+        assert e.contains("not a public address")
+    }
+}
+
+test "malformed and foreign urls are refused" {
+    let urls: Vec<str> = [
+        "ftp://1.1.1.1/a", "http://1.2.3.4.5/", "http://256.1.1.1/", "http://1.2.3.08/", "http://[::1/",
+        "http://user:pw@1.1.1.1/", "http:///a", "nonsense",
+    ]
+    for u in urls { assert mdt_url_error(u) != "" }
+}
+
+test "public urls pass in canonical form" {
+    assert http.url_text(check_url_public("http://16843009/a b.png", false)?) == "http://1.1.1.1/a%20b.png"
+    assert check_url_public("https://example.com/x?y=1", false)?.host == "example.com"
+}
+
+test "a host name resolving to a private address is refused" {
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, std.sys.Dns.Memory,
+    } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        // One public address does not excuse a private one.
+        std.sys.DnsTable.set("mixed.test", ["1.1.1.1", "10.0.0.8"])
+        let policy = mdt_remote(1024, false)
+        let local = mdt_load_error(mdt_url("http://localhost:9/a.png"), policy)
+        assert local == "image URL http://localhost:9/a.png rejected: 127.0.0.1 is not a public address"
+        let mixed = mdt_load_error(mdt_url("http://mixed.test/a.png"), policy)
+        assert mixed.contains("10.0.0.8 is not a public address")
+        // The reason a name fails to resolve is not told to the client.
+        let missing = mdt_load_error(mdt_url("http://missing.test/a.png"), policy)
+        assert missing == "failed to fetch image URL http://missing.test/a.png"
+    }
+}
+
+test "a download within the limit succeeds" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let body: Vec<u8> = Vec.filled(1000, 7)
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n".to_vec()
+        resp.append_copy(body)
+        let responses: Vec<Vec<u8>> = [resp]
+        let got = mdt_fetch(responses, mdt_remote(1024, true))?
+        assert got is .Ok(b) && b == body
+    }
+}
+
+/// The error message of `mdt_fetch`, or "" when it succeeds.
+priv fn mdt_fetch_error(responses: [Vec<u8>], policy: MediaPolicy) -> MediaError
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError } {
+    match mdt_fetch(responses, policy)? {
+        .Ok(_) => MediaError { msg: "" }
+        .Err(e) => e
+    }
+}
+
+test "a download is refused by its content length" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let responses: Vec<Vec<u8>> = [b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\nxx".to_vec()]
+        assert mdt_fetch_error(responses, mdt_remote(1024, true))?.msg.contains("exceeds the 1024-byte limit")
+    }
+}
+
+test "a download without a content length is still limited" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // The body runs until the connection closes.
+        let resp = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec()
+        resp.append_copy(Vec.filled<u8>(4096, 7))
+        let responses: Vec<Vec<u8>> = [resp]
+        assert mdt_fetch_error(responses, mdt_remote(1024, true))?.msg.contains("exceeds the 1024-byte limit")
+    }
+}
+
+test "redirects are followed" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let responses: Vec<Vec<u8>> = [
+            b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc".to_vec(),
+        ]
+        let got = mdt_fetch(responses, mdt_remote(1024, true))?
+        assert got is .Ok(b) && b == b"abc"
+    }
+}
+
+test "redirects stop at the limit" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let responses: Vec<Vec<u8>> = []
+        for _ in 0..5u64 { responses.push(b"HTTP/1.1 302 Found\r\nLocation: /again\r\nContent-Length: 0\r\n\r\n".to_vec()) }
+        let e = mdt_fetch_error(responses, mdt_remote(1024, true))?
+        assert e.msg.starts_with("failed to fetch image URL http://127.0.0.1:")
+        assert e.detail == "too many redirects"
+    }
+}
+
+test "an http error status is reported" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let responses: Vec<Vec<u8>> = [b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()]
+        assert mdt_fetch_error(responses, mdt_remote(1024, true))?.msg.starts_with("HTTP 404 Not Found fetching image URL")
+    }
+}
+
+priv fn mdt_base64_ones(n: u64) -> str {
+    std.enc.base64_str(Vec.filled<u8>(n, 1), .Standard)
+}
+
+test "base64 data is limited in size" {
+    assert decode_base64_data(mdt_base64_ones(1024), 1024)?.len() == 1024
+    assert decode_base64_data(mdt_base64_ones(1022), 1024)?.len() == 1022
+    let uri = "data:image/png;base64,${mdt_base64_ones(1025)}"
+    assert try { let _ = decode_base64_data(uri, 1024)?; "" } catch { e => e.msg } == "image data exceeds the 1024-byte limit"
+}
+
+priv fn mdt_base64_error(s: str) -> str {
+    try {
+        let _ = decode_base64_data(s, 1024)?
+        ""
+    } catch { MediaError { msg, .. } => msg }
+}
+
+test "malformed base64 data is refused" {
+    assert mdt_base64_error("data:image/png;base64") == "malformed data: URI (missing comma)"
+    assert mdt_base64_error("!!!!").starts_with("failed to base64 decode image data")
+    assert decode_base64_data("  aGk=\n", 1024)? == b"hi"
+}
+
+test "oversized dimensions are refused" {
+    // One pixel wider than allowed: refused from the header, before pixels are decoded.
+    let png = mdt_png(Vec.filled<u8>(8193 * 3, 0), 8193, 1)?
+    let e = try { let _ = preprocess_image_bytes(png, ImageProcParams {})?; "" } catch { e => e.msg }
+    assert e.contains("at most 8192x8192")
+}
+
+priv fn mdt_decode_error(raw_bytes: [u8]) -> str {
+    try {
+        let _ = decode_rgb(raw_bytes)?
+        ""
+    } catch { MediaError { msg, .. } => msg }
+}
+
+test "undecodable bytes are refused" {
+    assert mdt_decode_error(b"not an image").starts_with("failed to decode image bytes")
+    assert mdt_decode_error([]).starts_with("failed to decode image bytes")
+    // A format the decoder knows but the server does not accept.
+    assert mdt_decode_error(b"P6 1 1 255\nabc").starts_with("failed to decode image bytes")
+}
+
+test "local files stay inside media_root" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("tusk-media")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let top = dir.path()
+        std.sys.Fs.create_dir("$top/root")?
+        std.sys.Fs.create_dir("$top/root-other")?
+        std.sys.Fs.write("$top/root/in.png", b"inside")?
+        std.sys.Fs.write("$top/root-other/out.png", b"outside")?
+        std.sys.Fs.symlink("$top/root-other/out.png", "$top/root/link.png")?
+        let policy = MediaPolicy { media_root: .Some("$top/root"), allow_local_paths: true, max_image_bytes: 1024 }
+        assert load_image_bytes(MediaSource { path: .Some("in.png") }, policy)? == b"inside"
+        assert load_image_bytes(MediaSource { path: .Some("$top/root/in.png") }, policy)? == b"inside"
+        let escapes: Vec<str> = ["../root-other/out.png", "$top/root-other/out.png", "link.png"]
+        for p in escapes {
+            let e = mdt_load_error(MediaSource { path: .Some(p.clone()) }, policy)
+            assert e.contains("escapes media_root")
+        }
+        assert mdt_load_error(MediaSource { path: .Some("gone.png") }, policy).starts_with("image path not found")
+        let closed = MediaPolicy { max_image_bytes: 1024 }
+        assert mdt_load_error(MediaSource { path: .Some("in.png") }, closed).starts_with("local paths are disabled")
+        assert mdt_load_error(MediaSource {}, closed) == "image media item requires one of data, url, or path"
+        assert mdt_load_error(mdt_url("ftp://x/y"), closed) == "unsupported image url scheme: \"ftp://x/y\""
+    }
+}
+
+test "video frames load from strings and objects" {
+    let v = std.json.decode_value_bytes(b"[\"data:,aGk=\", \"a.png\", {\"data\": \"aGk=\"}, {\"url\": null, \"path\": \"b\"}, 7, {\"url\": 1}]", 16)?
+    assert MediaSource.from_frame_json(v.at(0)?, 0)? == MediaSource { url: .Some("data:,aGk=") }
+    assert MediaSource.from_frame_json(v.at(1)?, 1)? == MediaSource { path: .Some("a.png") }
+    assert MediaSource.from_frame_json(v.at(2)?, 2)? == MediaSource { data: .Some("aGk=") }
+    assert MediaSource.from_frame_json(v.at(3)?, 3)? == MediaSource { path: .Some("b") }
+    let e4 = v.at(4)?
+    assert (try { let _ = MediaSource.from_frame_json(e4, 4)?; "" } catch { e => e.msg })
+        == "video frame 4 must be a string or an object with path, url or data"
+    let e5 = v.at(5)?
+    assert (try { let _ = MediaSource.from_frame_json(e5, 5)?; "" } catch { e => e.msg })
+        .starts_with("video frame 5 is not a valid image reference")
+}
+
+priv fn mdt_frames_error(fs: [MediaSource], policy: MediaPolicy) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    try {
+        let _ = load_video_frames(fs, policy)?
+        ""
+    } catch { MediaError { msg, .. } => msg }
+}
+
+test "a bad video frame is named in the error" {
+    provide { std.sys.Host } {
+        let policy = MediaPolicy { max_image_bytes: 1024 }
+        let good = MediaSource { data: .Some("aGk=") }
+        let frames: Vec<MediaSource> = [good.clone(), good.clone()]
+        let loaded = load_video_frames(frames, policy)?
+        assert loaded.len() == 2 && loaded[1] == b"hi"
+        frames.push(MediaSource { path: .Some("x.png") })
+        assert mdt_frames_error(frames, policy).starts_with("video frame 2: local paths are disabled")
+        assert mdt_frames_error([], policy) == "a video item needs a non-empty frames list"
+        let many: Vec<MediaSource> = []
+        for _ in 0..769u64 { many.push(good.clone()) }
+        assert mdt_frames_error(many, policy) == "a video may have at most 768 frames, got 769"
+    }
+}

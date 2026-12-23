@@ -1,0 +1,12 @@
+Workspace {
+    members: [
+        "pkg/tusk_gpu",
+        "pkg/tusk_gpu_cc",
+        "pkg/tusk",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

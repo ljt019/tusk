@@ -1,0 +1,127 @@
+/// The ROCm (`gfx1151`, wave32) definition of every device operation, as AMDGCN LLVM IR.
+/// Operations without an instruction come from `tusk_kernels.softmath`; see `ROCM_SOFT_OPS`.
+namespace tusk_gpu_cc
+
+const AMDGPU_TRAP: str = """
+    define internal void @__tusk_trap() alwaysinline cold noreturn nounwind {
+      call void @llvm.trap()
+      unreachable
+    }
+    """
+
+/// The IR for the operations in `ops` (full symbols) and everything they refer to.
+pub fn amdgpu_runtime(ops: Vec<str>) -> str fails { CcError } {
+    let out = "$AMDGPU_TRAP\n"
+    for symbol in ops {
+        let op = symbol[OP_PREFIX.len()..]
+        let .Some(def) = amdgpu_op(op) else { fail CcError { msg: "tusk_gpu_cc has no ROCm definition of $op" } }
+        out.push(def)
+    }
+    // What `!invariant.load` points at: the dispatch packet never changes.
+    out.push("!100001 = !{}\n")
+    out
+}
+
+/// The number of work-groups along an axis, from the HSA dispatch packet: work-group sizes are
+/// `u16` from byte 4 and grid sizes, in work-items, `u32` from byte 12.
+priv fn group_count(op: str, axis: u64) -> Option<str> {
+    let lines: Vec<str> = [
+        "  %d = call ptr addrspace(4) @llvm.amdgcn.dispatch.ptr()",
+        "  %wp = getelementptr i8, ptr addrspace(4) %d, i64 ${4 + 2 * axis}",
+        "  %w16 = load i16, ptr addrspace(4) %wp, align 2, !invariant.load !100001",
+        "  %w = zext i16 %w16 to i32",
+        "  %gp = getelementptr i8, ptr addrspace(4) %d, i64 ${12 + 4 * axis}",
+        "  %g = load i32, ptr addrspace(4) %gp, align 4, !invariant.load !100001",
+        "  %r = udiv i32 %g, %w",
+        "  ret i32 %r",
+    ]
+    .Some(op_def("i32 $op()", std.text.join(lines, "\n")))
+}
+
+/// An XOR shuffle over the 32 lanes. `ds_swizzle` does it in one instruction when the mask is a
+/// constant power of two, which is every use in practice.
+priv fn shuffle(op: str, ty: str) -> Option<str> {
+    let float = ty == "float"
+    let entry = if float { "  %x = bitcast float %v to i32\n" } else { "  %x = add i32 %v, 0\n" }
+    let cases = "  switch i32 %m, label %any [\n"
+    let blocks = ""
+    let phi = ""
+    for bit in 0u64..5 {
+        let mask = 1u64 << bit
+        // Swizzle bit mode: AND mask 0x1f, OR mask 0, XOR mask `mask`.
+        cases.push("    i32 $mask, label %s$mask\n")
+        blocks.push("s$mask:\n  %r$mask = call i32 @llvm.amdgcn.ds.swizzle(i32 %x, i32 ${mask << 10 | 31})\n  br label %done\n")
+        phi.push("[ %r$mask, %s$mask ], ")
+    }
+    let any = "any:\n  %t = call i32 @llvm.amdgcn.workitem.id.x()\n  %l = and i32 %t, 31\n  %o = xor i32 %l, %m\n  %b = shl i32 %o, 2\n  %ra = call i32 @llvm.amdgcn.ds.bpermute(i32 %b, i32 %x)\n  br label %done\n"
+    let done = if float { "  %f = bitcast i32 %r to float\n  ret float %f" } else { "  ret i32 %r" }
+    .Some(op_def("$ty $op($ty %v, i32 %m)", "$entry$cases  ]\n$blocks${any}done:\n  %r = phi i32 $phi[ %ra, %any ]\n$done"))
+}
+
+/// The definition of `op`, without the `__tusk_gpu_` prefix.
+priv fn amdgpu_op(op: str) -> Option<str> {
+    if mem_op(op, true) is .Some(def) {
+        return .Some(def.clone())
+    }
+    match op {
+        "tid" => intrinsic("i32 $op()", "llvm.amdgcn.workitem.id.x()"),
+        "bid_x" => intrinsic("i32 $op()", "llvm.amdgcn.workgroup.id.x()"),
+        "bid_y" => intrinsic("i32 $op()", "llvm.amdgcn.workgroup.id.y()"),
+        "bid_z" => intrinsic("i32 $op()", "llvm.amdgcn.workgroup.id.z()"),
+        "ntid" => {
+            let lines: Vec<str> = [
+                "  %d = call ptr addrspace(4) @llvm.amdgcn.dispatch.ptr()",
+                "  %wp = getelementptr i8, ptr addrspace(4) %d, i64 4",
+                "  %w16 = load i16, ptr addrspace(4) %wp, align 2, !invariant.load !100001",
+                "  %r = zext i16 %w16 to i32",
+                "  ret i32 %r",
+            ]
+            .Some(op_def("i32 $op()", std.text.join(lines, "\n")))
+        }
+        "nbid_x" => group_count(op, 0),
+        "nbid_y" => group_count(op, 1),
+        // The wait finishes this thread's LDS accesses first; `~{memory}` keeps LLVM from moving
+        // any across.
+        "sync" => .Some(op_def("void $op()", "  call void asm sideeffect \"s_waitcnt lgkmcnt(0)\\0A\\09s_barrier\", \"~{memory}\"() convergent nounwind")),
+        "trap" => .Some(op_def("void $op()", "  call void @__tusk_trap()")),
+
+        "smem_to_u32" => .Some(op_def("i32 $op(i64 %a)", "  %r = trunc i64 %a to i32\n  ret i32 %r")),
+        "f32_from_bits" => .Some(op_def("float $op(i32 %x)", "  %r = bitcast i32 %x to float\n  ret float %r")),
+        "f32_to_bits" => .Some(op_def("i32 $op(float %x)", "  %r = bitcast float %x to i32\n  ret i32 %r")),
+        "f32_abs" => intrinsic("float $op(float %x)", "llvm.fabs.f32(float %x)"),
+        "fmaxf" => intrinsic("float $op(float %a, float %b)", "llvm.maxnum.f32(float %a, float %b)"),
+        "fminf" => intrinsic("float $op(float %a, float %b)", "llvm.minnum.f32(float %a, float %b)"),
+        "f2i_rn" => .Some(op_def("i32 $op(float %x)", "  %f = call float @llvm.rint.f32(float %x)\n  %r = call i32 @llvm.fptosi.sat.i32.f32(float %f)\n  ret i32 %r")),
+
+        "rsqrtf" => intrinsic("float $op(float %x)", "llvm.amdgcn.rsq.f32(float %x)"),
+        "sqrtf" => intrinsic("float $op(float %x)", "llvm.sqrt.f32(float %x)"),
+        // `v_exp_f32` is exp2; the constant is log2(e).
+        "expf" => .Some(op_def("float $op(float %x)", "  %y = fmul float %x, 0x3FF7154760000000\n  %r = call float @llvm.exp2.f32(float %y)\n  ret float %r")),
+
+        "shuffle_xor_f32" => shuffle(op, "float"),
+        "shuffle_xor_u32" => shuffle(op, "i32"),
+
+        "wmma_f32_bf16" => {
+            let lines: Vec<str> = [
+                "  %a = load <16 x i16>, ptr %pa, align 2",
+                "  %b = load <16 x i16>, ptr %pb, align 2",
+                "  %c = load <8 x float>, ptr %pc, align 4",
+                "  %r = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16> %a, <16 x i16> %b, <8 x float> %c)",
+                "  store <8 x float> %r, ptr %out, align 4",
+            ]
+            .Some(op_def("void $op(ptr %pa, ptr %pb, ptr %pc, ptr %out)", std.text.join(lines, "\n")))
+        }
+        "wmma_i32_i8" => {
+            // The i1 flags are: a is signed, b is signed, clamp.
+            let lines: Vec<str> = [
+                "  %a = load <4 x i32>, ptr %pa, align 4",
+                "  %b = load <4 x i32>, ptr %pb, align 4",
+                "  %c = load <8 x i32>, ptr %pc, align 4",
+                "  %r = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %a, i1 true, <4 x i32> %b, <8 x i32> %c, i1 false)",
+                "  store <8 x i32> %r, ptr %out, align 4",
+            ]
+            .Some(op_def("void $op(ptr %pa, ptr %pb, ptr %pc, ptr %out)", std.text.join(lines, "\n")))
+        }
+        _ => .None,
+    }
+}

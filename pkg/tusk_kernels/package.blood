@@ -1,0 +1,8 @@
+Package {
+    name: "tusk_kernels"
+    version: "0.4.0"
+    entry: "tusk_kernels.main"
+    ffi: Ffi {
+        symbols: ["__tusk_gpu_*"]
+    }
+}

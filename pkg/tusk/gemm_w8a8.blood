@@ -1,0 +1,473 @@
+/// The fused W8A8 GEMM: its tile configurations, which one each GPU runs for each shape, per-device
+/// tuning of that choice (`tusk tune-gemm`), and the fallback to cuBLASLt.
+namespace tusk
+
+/// A tile configuration: a block computes `bm x bn` outputs with warps of `wm x wn`, and streams `bks`
+/// bytes of K per stage through `stages` stages of shared memory.
+@derive(Copy)
+priv struct GemmTile {
+    bm: u32
+    bn: u32
+    wm: u32
+    wn: u32
+    stages: u32
+    bks: u32
+}
+
+priv const NUM_GEMM_CONFIGS: u64 = 18
+
+// Indexed by configuration id: the kernels are `gemm_w8a8_{i8,f8}_c{id}`. Keep in step with
+// `gemm_configs!` in the kernel sources. All of them compute the same bits.
+priv const GEMM_TILES: [GemmTile; 18] = [
+    GemmTile { bm: 64, bn: 128, wm: 64, wn: 32, stages: 4, bks: 64 },
+    GemmTile { bm: 128, bn: 128, wm: 64, wn: 32, stages: 4, bks: 64 },
+    GemmTile { bm: 128, bn: 256, wm: 64, wn: 64, stages: 3, bks: 64 },
+    GemmTile { bm: 256, bn: 128, wm: 64, wn: 64, stages: 3, bks: 64 },
+    GemmTile { bm: 128, bn: 128, wm: 64, wn: 64, stages: 4, bks: 64 },
+    GemmTile { bm: 64, bn: 64, wm: 32, wn: 32, stages: 4, bks: 64 },
+    GemmTile { bm: 32, bn: 64, wm: 32, wn: 16, stages: 4, bks: 64 },
+    GemmTile { bm: 64, bn: 256, wm: 64, wn: 64, stages: 4, bks: 64 },
+    GemmTile { bm: 32, bn: 128, wm: 32, wn: 32, stages: 4, bks: 64 },
+    GemmTile { bm: 128, bn: 64, wm: 64, wn: 32, stages: 4, bks: 64 },
+    GemmTile { bm: 64, bn: 64, wm: 32, wn: 32, stages: 4, bks: 128 },
+    GemmTile { bm: 32, bn: 64, wm: 32, wn: 16, stages: 6, bks: 128 },
+    GemmTile { bm: 64, bn: 32, wm: 32, wn: 16, stages: 6, bks: 128 },
+    GemmTile { bm: 64, bn: 128, wm: 64, wn: 32, stages: 3, bks: 128 },
+    GemmTile { bm: 128, bn: 128, wm: 64, wn: 32, stages: 3, bks: 128 },
+    GemmTile { bm: 32, bn: 32, wm: 16, wn: 16, stages: 8, bks: 128 },
+    GemmTile { bm: 256, bn: 64, wm: 64, wn: 32, stages: 4, bks: 64 },
+    GemmTile { bm: 128, bn: 64, wm: 64, wn: 32, stages: 4, bks: 128 },
+]
+
+// The tables below were measured by `tusk tune-gemm`, with weights streamed from DRAM: on an RTX 3060
+// for sm_86, an L40S for sm_89 and an RTX PRO 6000 Blackwell for sm_120. Each cell is the fastest
+// configuration for a model shape and M bucket, or `CUBLAS_CELL` unless the fused kernel was more
+// than 3% faster than cuBLASLt and its rescale. Only INT8 may use cuBLASLt: its I32 sums are exact, so
+// both paths give the same bits. FP8 always runs fused, because cuBLASLt adds in another order and
+// mixing the two by M would break batch invariance.
+
+/// The table cell that sends a call to cuBLASLt.
+priv const CUBLAS_CELL: i32 = -1
+/// A tuned cell that defers to the built-in table.
+priv const UNTUNED_CELL: i32 = -2
+
+priv const NUM_GEMM_SHAPES: u64 = 15
+priv const NUM_GEMM_BUCKETS: u64 = 8
+
+/// `(N, K)` of every decoder linear in elephant-1, joey-1 and mammoth-1, five each. All are
+/// distinct, so a shape names one row of the tables.
+priv const GEMM_SHAPES: [(u64, u64); 15] = [
+    // elephant-1 (9B)
+    (12288, 4096),
+    (10240, 4096),
+    (4096, 4096),
+    (24576, 4096),
+    (4096, 12288),
+    // joey-1 (2B)
+    (8192, 2048),
+    (5120, 2048),
+    (2048, 2048),
+    (12288, 2048),
+    (2048, 6144),
+    // mammoth-1 (27B)
+    (16384, 5120),
+    (14336, 5120),
+    (5120, 6144),
+    (34816, 5120),
+    (5120, 17408),
+]
+
+/// Largest M of every bucket but the last, which has no limit.
+priv const GEMM_BUCKET_MAX: [u64; 7] = [32, 90, 181, 401, 802, 1468, 2936]
+/// The M that each bucket was measured at. The limits above are their geometric midpoints.
+priv const GEMM_BUCKET_M: [u64; 8] = [16, 63, 128, 256, 629, 1024, 2105, 4096]
+
+priv const INT8_SM86: [[i32; 8]; 15] = [
+    // elephant-1
+    [15, 10, CUBLAS_CELL, 0, CUBLAS_CELL, CUBLAS_CELL, 2, 2],
+    [11, 13, 14, CUBLAS_CELL, 0, CUBLAS_CELL, 2, CUBLAS_CELL],
+    [15, 11, 17, 0, 2, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    [11, 13, 17, CUBLAS_CELL, CUBLAS_CELL, 2, 2, 2],
+    [15, 11, 17, 9, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    // joey-1
+    [11, 10, 17, 9, 9, 9, 2, 2],
+    [11, 10, 5, 0, 9, 0, 0, 2],
+    [6, 6, 5, 5, 9, 9, 0, 2],
+    [11, 13, 14, 0, 0, 0, 0, 2],
+    [13, 13, 5, 0, 0, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    // mammoth-1
+    [15, 13, 14, 0, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    [15, 13, 14, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    [11, 10, 17, 14, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    [15, 13, CUBLAS_CELL, CUBLAS_CELL, 2, 3, CUBLAS_CELL, CUBLAS_CELL],
+    [11, 10, 17, 14, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+]
+
+priv const INT8_SM89: [[i32; 8]; 15] = [
+    // elephant-1
+    [15, 15, 12, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, 2, 2],
+    [15, 15, 12, CUBLAS_CELL, 14, 14, 2, 3],
+    [15, 15, 12, 17, 17, 3, CUBLAS_CELL, 3],
+    [15, 15, 12, 10, 14, 14, 2, 2],
+    [15, 15, 12, CUBLAS_CELL, 17, 3, 2, CUBLAS_CELL],
+    // joey-1
+    [12, 15, 10, 17, 13, CUBLAS_CELL, 14, 14],
+    [11, 10, 5, 5, 13, CUBLAS_CELL, 14, 14],
+    [12, 15, 11, 10, 5, 14, 14, CUBLAS_CELL],
+    [12, 15, 12, CUBLAS_CELL, CUBLAS_CELL, 14, 2, 2],
+    [15, 15, 11, 10, 9, 14, 2, CUBLAS_CELL],
+    // mammoth-1
+    [15, 15, 12, 17, 14, 3, 2, 2],
+    [15, 15, 12, CUBLAS_CELL, 14, 14, 2, 2],
+    [11, 15, CUBLAS_CELL, 14, 13, CUBLAS_CELL, 14, 2],
+    [15, 15, 12, 17, 14, 2, 2, 2],
+    [11, 15, CUBLAS_CELL, 14, 17, 17, 14, CUBLAS_CELL],
+]
+
+priv const FP8_SM89: [[i32; 8]; 15] = [
+    // elephant-1
+    [15, 15, 12, 13, 2, 2, 2, 2],
+    [15, 15, 12, 10, 14, 14, 2, 14],
+    [12, 15, 10, 17, 5, 3, 2, 2],
+    [15, 15, 12, 10, 14, 14, 2, 2],
+    [15, 15, 12, 17, 17, 2, 2, 2],
+    // joey-1
+    [15, 15, 10, 17, 9, 14, 14, 14],
+    [11, 10, 6, 5, 13, 0, 0, 14],
+    [15, 15, 12, 10, 5, 9, 14, 9],
+    [15, 15, 12, 13, 0, 14, 14, 2],
+    [15, 15, 11, 10, 5, 14, 14, 2],
+    // mammoth-1
+    [15, 15, 10, 14, 14, 2, 2, 2],
+    [15, 15, 12, 14, 14, 14, 2, 2],
+    [11, 15, 13, 14, 13, 13, 14, 2],
+    [15, 15, 12, 17, 2, 2, 2, 2],
+    [11, 15, 17, 14, 13, 17, 14, 2],
+]
+
+priv const INT8_SM120: [[i32; 8]; 15] = [
+    // elephant-1
+    [13, 13, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    [11, 10, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    [12, 12, 10, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    [15, 15, 10, CUBLAS_CELL, CUBLAS_CELL, 0, 0, 0],
+    [15, 12, 10, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    // joey-1
+    [11, 10, 13, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    [15, 11, 10, CUBLAS_CELL, 5, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    [15, 15, 12, 10, 17, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    [13, 13, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, 0, 0],
+    [15, 15, 11, 10, 17, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    // mammoth-1
+    [15, 12, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    [15, 12, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    [15, 11, 10, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+    [15, 12, 17, 14, 14, 14, 1, 1],
+    [15, 11, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL, CUBLAS_CELL],
+]
+
+priv const FP8_SM120: [[i32; 8]; 15] = [
+    // elephant-1
+    [13, 13, 14, 10, 14, 9, 0, 9],
+    [11, 10, 17, 9, 9, 0, 0, 9],
+    [15, 11, 10, 5, 9, 0, 14, 9],
+    [15, 15, 10, 5, 9, 0, 0, 0],
+    [15, 11, 10, 5, 14, 0, 14, 9],
+    // joey-1
+    [11, 10, 13, 5, 14, 0, 0, 0],
+    [15, 11, 10, 5, 5, 3, 0, 0],
+    [15, 15, 12, 10, 17, 5, 5, 0],
+    [13, 13, 5, 5, 0, 0, 9, 9],
+    [15, 15, 11, 10, 13, 5, 9, 9],
+    // mammoth-1
+    [15, 12, 10, 13, 9, 0, 0, 9],
+    [15, 15, 14, 10, 0, 9, 0, 9],
+    [15, 11, 10, 13, 0, 14, 0, 9],
+    [15, 12, 17, 14, 9, 9, 0, 9],
+    [15, 12, 10, 13, 0, 3, 3, 14],
+]
+
+/// FP8 configurations for a shape that no table covers.
+priv const FP8_DEFAULT: [i32; 8] = [15, 15, 10, 17, 14, 14, 14, 14]
+
+/// Picks how each W8A8 GEMM runs. Tuned cells win over the built-in tables, and change speed but never
+/// results. An engine makes one at startup and passes it to `gemm_w8a8_dispatch`.
+pub struct GemmSelector {
+    /// Never run the fused kernel, whatever the tables say.
+    pub force_cublaslt: bool
+    priv tuned_int8: [[i32; 8]; 15]
+    priv tuned_fp8: [[i32; 8]; 15]
+    // Tuned prefill token caps, 0 while untuned.
+    priv prefill_cap_int8: u64
+    priv prefill_cap_fp8: u64
+}
+
+/// The built-in tables.
+pub fn GemmSelector.new() -> GemmSelector {
+    GemmSelector {
+        force_cublaslt: false,
+        tuned_int8: [[UNTUNED_CELL; 8]; 15],
+        tuned_fp8: [[UNTUNED_CELL; 8]; 15],
+        prefill_cap_int8: 0,
+        prefill_cap_fp8: 0,
+    }
+}
+
+/// `new`, with `force_cublaslt` set by `TUSK_GEMM_BACKEND=cublaslt`. The variable is read only here.
+pub fn GemmSelector.from_env() -> GemmSelector needs { std.sys.Env } {
+    let backend = std.sys.Env.var("TUSK_GEMM_BACKEND")
+    GemmSelector { force_cublaslt: backend is .Some("cublaslt"), ..GemmSelector.new() }
+}
+
+/// Overrides one cell with a configuration, or with cuBLASLt when `config` is `.None` (INT8 only).
+/// `shape` indexes `w8a8_shapes()` and `bucket` `w8a8_bucket_ms()`.
+pub fn GemmSelector.set_tuned(
+    mut s: GemmSelector, fp8: bool, shape: u64, bucket: u64, config: Option<u64>,
+) fails { tusk_gpu.GpuError } {
+    if shape >= NUM_GEMM_SHAPES || bucket >= NUM_GEMM_BUCKETS {
+        fail tusk_gpu.GpuError { msg: "W8A8 tuning: no cell ($shape, $bucket)" }
+    }
+    let cell = match config {
+        .None => {
+            if fp8 { fail tusk_gpu.GpuError { msg: "W8A8 tuning: FP8 always uses the fused kernel" } }
+            CUBLAS_CELL
+        }
+        .Some(c) => {
+            if c >= NUM_GEMM_CONFIGS { fail tusk_gpu.GpuError { msg: "W8A8 tuning: no configuration $c" } }
+            c.to_i32()
+        }
+    }
+    if fp8 { s.tuned_fp8[shape][bucket] = cell } else { s.tuned_int8[shape][bucket] = cell }
+}
+
+/// Overrides the prefill token cap for FP8 or INT8.
+pub fn GemmSelector.set_prefill_cap(
+    mut s: GemmSelector, fp8: bool, cap: u64,
+) fails { tusk_gpu.GpuError } {
+    if cap == 0 { fail tusk_gpu.GpuError { msg: "W8A8 tuning: prefill token cap must be > 0" } }
+    if fp8 { s.prefill_cap_fp8 = cap } else { s.prefill_cap_int8 = cap }
+}
+
+/// The `(N, K)` weight shapes that the tables cover.
+pub fn w8a8_shapes() -> Vec<(u64, u64)> { [s for s in GEMM_SHAPES] }
+
+/// The M that stands for each bucket, which is what tuning times.
+pub fn w8a8_bucket_ms() -> Vec<u64> { [m for m in GEMM_BUCKET_M] }
+
+/// Number of fused tile configurations.
+pub fn w8a8_num_configs() -> u64 { NUM_GEMM_CONFIGS }
+
+/// The table row of `(n, k)`.
+priv fn gemm_shape_index(n: u64, k: u64) -> Option<u64> {
+    for i in 0..NUM_GEMM_SHAPES {
+        if GEMM_SHAPES[i].0 == n && GEMM_SHAPES[i].1 == k { return .Some(i) }
+    }
+    .None
+}
+
+/// The configuration that the fused GEMM runs on an `sm_<sm>` GPU, or `.None` when cuBLASLt runs the
+/// call.
+pub fn GemmSelector.choose(s: GemmSelector, sm: i32, fp8: bool, m: u64, n: u64, k: u64) -> Option<u64> {
+    let bucket: u64 = 0
+    while bucket < 7 && m > GEMM_BUCKET_MAX[bucket] { bucket += 1 }
+    let cell = if gemm_shape_index(n, k) is .Some(row) {
+        let tuned = if fp8 { s.tuned_fp8[row][bucket] } else { s.tuned_int8[row][bucket] }
+        if tuned != UNTUNED_CELL { tuned } else { built_in_cell(sm, fp8, row, bucket) }
+    } else if fp8 {
+        FP8_DEFAULT[bucket]
+    } else {
+        CUBLAS_CELL
+    }
+    if cell == CUBLAS_CELL { .None } else { .Some(cell.to_u64()) }
+}
+
+priv fn built_in_cell(sm: i32, fp8: bool, row: u64, bucket: u64) -> i32 {
+    if fp8 {
+        if sm >= 120 { FP8_SM120[row][bucket] } else { FP8_SM89[row][bucket] }
+    } else if sm >= 120 {
+        INT8_SM120[row][bucket]
+    } else if sm >= 89 {
+        INT8_SM89[row][bucket]
+    } else {
+        INT8_SM86[row][bucket]
+    }
+}
+
+/// The prefill cap of an untuned `sm_<sm>` GPU, near the M where the GEMMs become compute-bound: short
+/// cold prefixes pack together, and longer ones run alone without waiting.
+pub fn default_prefill_batch_token_cap(sm: i32) -> u64 {
+    if sm >= 120 { 4096 } else if sm >= 89 { 2048 } else { 1024 }
+}
+
+/// Most tokens that one ragged batch of prefixes should hold. BF16 uses the INT8 value.
+pub fn prefill_batch_token_cap(selector: GemmSelector, sm: i32, mode: QuantMode) -> u64 {
+    let tuned = if mode is .Fp8 { selector.prefill_cap_fp8 } else { selector.prefill_cap_int8 }
+    if tuned > 0 { tuned } else { default_prefill_batch_token_cap(sm) }
+}
+
+/// `y[m, n] = bf16((x[m, k] . w[n, k]) * sx[m] * sw[n])` with configuration `cfg_idx`, for FP8 or INT8
+/// `x` and `w`, F32 scales and BF16 `y`. Returns `false`, with nothing queued, when `n` or `k` does not
+/// fit the configuration's tiles. Fails for FP8 on a GPU without FP8 tensor cores.
+pub fn gemm_w8a8_config(
+    kernels: Kernels,
+    fp8: bool,
+    cfg_idx: u64,
+    x: tusk_gpu.DeviceView,
+    sx: tusk_gpu.DeviceView,
+    w: tusk_gpu.DeviceView,
+    sw: tusk_gpu.DeviceView,
+    y: tusk_gpu.DeviceView,
+    m: u64,
+    n: u64,
+    k: u64,
+    stream: tusk_gpu.Stream,
+) -> bool needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if cfg_idx >= NUM_GEMM_CONFIGS { fail tusk_gpu.GpuError { msg: "W8A8 GEMM: no configuration $cfg_idx" } }
+    check_w8a8(x, sx, w, sw, y, m, n, k)?
+    let tile = GEMM_TILES[cfg_idx]
+    if n % tile.bn.to_u64() != 0 || k % tile.bks.to_u64() != 0 { return false }
+    if m == 0 { return true }
+    let grid = tusk_gpu.d2(blocks_for(m, tile.bm), n.to_u32() / tile.bn)
+    let block = tusk_gpu.d1(tile.bm / tile.wm * (tile.bn / tile.wn) * 32)
+    let smem = tile.stages * (tile.bm + tile.bn) * tile.bks
+    let (xp, sxp, wp, swp, yp) = (x.dev_ptr(), sx.dev_ptr(), w.dev_ptr(), sw.dev_ptr(), y.dev_ptr())
+    let (mi, ni, ki) = (m.to_i32(), n.to_i32(), k.to_i32())
+    if fp8 {
+        match cfg_idx {
+            0 => kernels.gemm_w8a8_f8_c0(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            1 => kernels.gemm_w8a8_f8_c1(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            2 => kernels.gemm_w8a8_f8_c2(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            3 => kernels.gemm_w8a8_f8_c3(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            4 => kernels.gemm_w8a8_f8_c4(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            5 => kernels.gemm_w8a8_f8_c5(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            6 => kernels.gemm_w8a8_f8_c6(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            7 => kernels.gemm_w8a8_f8_c7(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            8 => kernels.gemm_w8a8_f8_c8(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            9 => kernels.gemm_w8a8_f8_c9(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            10 => kernels.gemm_w8a8_f8_c10(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            11 => kernels.gemm_w8a8_f8_c11(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            12 => kernels.gemm_w8a8_f8_c12(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            13 => kernels.gemm_w8a8_f8_c13(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            14 => kernels.gemm_w8a8_f8_c14(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            15 => kernels.gemm_w8a8_f8_c15(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            16 => kernels.gemm_w8a8_f8_c16(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            17 => kernels.gemm_w8a8_f8_c17(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            _ => {},
+        }
+    } else {
+        match cfg_idx {
+            0 => kernels.gemm_w8a8_i8_c0(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            1 => kernels.gemm_w8a8_i8_c1(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            2 => kernels.gemm_w8a8_i8_c2(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            3 => kernels.gemm_w8a8_i8_c3(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            4 => kernels.gemm_w8a8_i8_c4(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            5 => kernels.gemm_w8a8_i8_c5(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            6 => kernels.gemm_w8a8_i8_c6(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            7 => kernels.gemm_w8a8_i8_c7(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            8 => kernels.gemm_w8a8_i8_c8(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            9 => kernels.gemm_w8a8_i8_c9(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            10 => kernels.gemm_w8a8_i8_c10(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            11 => kernels.gemm_w8a8_i8_c11(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            12 => kernels.gemm_w8a8_i8_c12(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            13 => kernels.gemm_w8a8_i8_c13(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            14 => kernels.gemm_w8a8_i8_c14(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            15 => kernels.gemm_w8a8_i8_c15(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            16 => kernels.gemm_w8a8_i8_c16(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            17 => kernels.gemm_w8a8_i8_c17(grid, block, smem, stream, xp, sxp, wp, swp, yp, mi, ni, ki)?,
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn check_w8a8(
+    x: tusk_gpu.DeviceView,
+    sx: tusk_gpu.DeviceView,
+    w: tusk_gpu.DeviceView,
+    sw: tusk_gpu.DeviceView,
+    y: tusk_gpu.DeviceView,
+    m: u64,
+    n: u64,
+    k: u64,
+) fails { tusk_gpu.GpuError } {
+    tusk_gpu.check_len("W8A8 GEMM x", x, 1, m * k)?
+    check_f32("W8A8 GEMM sx", sx, m)?
+    tusk_gpu.check_len("W8A8 GEMM w", w, 1, n * k)?
+    check_f32("W8A8 GEMM sw", sw, n)?
+    check_bf16("W8A8 GEMM y", y, m * n)?
+}
+
+/// `gemm_w8a8_config` with the configuration that `selector` picks for an `sm_<sm>` GPU. Returns
+/// `false`, with nothing queued, when cuBLASLt should run the call: an INT8 shape that is not covered
+/// or where cuBLASLt measured faster.
+pub fn gemm_w8a8_fused(
+    selector: GemmSelector,
+    kernels: Kernels,
+    sm: i32,
+    fp8: bool,
+    x: tusk_gpu.DeviceView,
+    sx: tusk_gpu.DeviceView,
+    w: tusk_gpu.DeviceView,
+    sw: tusk_gpu.DeviceView,
+    y: tusk_gpu.DeviceView,
+    m: u64,
+    n: u64,
+    k: u64,
+    stream: tusk_gpu.Stream,
+) -> bool needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if m == 0 { return true }
+    let .Some(config) = selector.choose(sm, fp8, m, n, k) else { return false }
+    gemm_w8a8_config(kernels, fp8, config, x, sx, w, sw, y, m, n, k, stream)?
+}
+
+/// `y[m, n] = bf16((x[m, k] . w[n, k]) * sx[m] * sw[n])` for INT8 or FP8 operands: the fused kernel, or
+/// cuBLASLt where that is faster, not covered, or forced by `blas.force_blas` or
+/// `selector.force_cublaslt`. `x`, `sx` and `y` may hold `m_cap >= m` rows, with `x` and `sx` zero past
+/// `m`, which cuBLASLt then uses as padding instead of copying.
+pub fn gemm_w8a8_dispatch(
+    rt: tusk_gpu.GpuRuntime,
+    mut blas: tusk_gpu.BlasContext,
+    selector: GemmSelector,
+    kernels: Kernels,
+    mode: QuantMode,
+    x: tusk_gpu.DeviceView,
+    sx: tusk_gpu.DeviceView,
+    w: tusk_gpu.DeviceView,
+    sw: tusk_gpu.DeviceView,
+    y: tusk_gpu.DeviceView,
+    m: u64,
+    m_cap: u64,
+    n: u64,
+    k: u64,
+    stream: tusk_gpu.Stream,
+) needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let cap = std.num.max(m_cap, m)
+    check_w8a8(x, sx, w, sw, y, cap, n, k)?
+    if m == 0 || n == 0 || k == 0 { return }
+    if mode is .Bf16 { fail tusk_gpu.GpuError { msg: "W8A8 GEMM needs quantized operands" } }
+    let fp8 = mode is .Fp8
+    let may_fuse = !blas.force_blas && !selector.force_cublaslt && (!fp8 || rt.info.supports_native_fp8())
+    if may_fuse && gemm_w8a8_fused(selector, kernels, rt.info.arch_code, fp8, x, sx, w, sw, y, m, n, k, stream)? {
+        return
+    }
+    if fp8 && blas.fp8_outer_vec_supported && blas.gemm_fp8_outer_vec(rt, x, sx, w, sw, y, m, cap, n, k, stream)? {
+        return
+    }
+    // A 4-byte accumulator and a rescale, in runs of rows that keep the accumulator under its cap.
+    let step = tusk_gpu.acc_chunk_rows(n)
+    let m0: u64 = 0
+    while m0 < m {
+        let rows = std.num.min(m - m0, step)
+        let x_rows = x.tail_bytes(m0 * k)?
+        let sx_rows = sx.slice_elems(F32_BYTES, m0, rows)?
+        let y_rows = y.slice_elems(BF16_BYTES, m0 * n, rows * n)?
+        if fp8 {
+            let acc = blas.gemm_fp8_scalar_chunk(rt, x_rows, w, rows, cap - m0, n, k, stream)?
+            dequant_f32_to_bf16(kernels, acc, sx_rows, sw, y_rows, rows, n, stream)?
+        } else {
+            let acc = blas.gemm_int8_chunk(rt, x_rows, w, rows, cap - m0, n, k, stream)?
+            dequant_i32_to_bf16(kernels, acc, sx_rows, sw, y_rows, rows, n, stream)?
+        }
+        m0 += rows
+    }
+}

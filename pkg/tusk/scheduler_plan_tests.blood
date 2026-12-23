@@ -1,0 +1,71 @@
+namespace tusk
+
+priv fn spt_key(id: u8) -> [u8; 32] {
+    let k: [u8; 32] = [0; 32]
+    k[0] = id
+    k
+}
+
+test "cold steps sort shortest first pack shorts and flush before longs" {
+    let steps = plan_cold_steps(
+        [
+            (spt_key(1), 6000),
+            (spt_key(2), 300),
+            (spt_key(3), 8000),
+            (spt_key(4), 200),
+            (spt_key(5), 400),
+        ],
+        1024,
+        8,
+    )
+    let want: Vec<ColdStep> = [
+        .Packed { keys: [spt_key(4), spt_key(2), spt_key(5)] },
+        .Solo { key: spt_key(1), flush_before: true },
+        .Solo { key: spt_key(3), flush_before: true },
+    ]
+    assert steps == want
+}
+
+test "cold steps preserve arrival order on equal lengths" {
+    let steps = plan_cold_steps([(spt_key(10), 400), (spt_key(20), 400), (spt_key(30), 400)], 1024, 8)
+    let want: Vec<ColdStep> = [
+        .Packed { keys: [spt_key(10), spt_key(20)] },
+        // Leftover short prefix does not flush so its suffix coalesces with the first two.
+        .Solo { key: spt_key(30), flush_before: false },
+    ]
+    assert steps == want
+}
+
+test "cold steps isolate zero length prefixes first" {
+    let steps = plan_cold_steps(
+        [(spt_key(1), 5000), (spt_key(2), 0), (spt_key(3), 100), (spt_key(4), 150)],
+        1024,
+        8,
+    )
+    let want: Vec<ColdStep> = [
+        .Solo { key: spt_key(2), flush_before: false },
+        .Packed { keys: [spt_key(3), spt_key(4)] },
+        .Solo { key: spt_key(1), flush_before: true },
+    ]
+    assert steps == want
+}
+
+test "cold steps respect max prefill batch and sequential mode" {
+    let capped = plan_cold_steps(
+        [(spt_key(1), 100), (spt_key(2), 100), (spt_key(3), 100), (spt_key(4), 100)],
+        1024,
+        2,
+    )
+    let want_capped: Vec<ColdStep> = [
+        .Packed { keys: [spt_key(1), spt_key(2)] },
+        .Packed { keys: [spt_key(3), spt_key(4)] },
+    ]
+    assert capped == want_capped
+
+    let seq = plan_cold_steps([(spt_key(1), 4000), (spt_key(2), 200)], 1024, 1)
+    let want_seq: Vec<ColdStep> = [
+        .Solo { key: spt_key(2), flush_before: false },
+        .Solo { key: spt_key(1), flush_before: true },
+    ]
+    assert seq == want_seq
+}

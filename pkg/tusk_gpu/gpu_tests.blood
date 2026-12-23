@@ -1,0 +1,788 @@
+namespace tusk_gpu
+
+// These run on CUDA device 0. Every test takes `CudaSys` even where it only checks arithmetic:
+// a test with no host effects runs without LD_LIBRARY_PATH, where the CUDA libraries cannot load.
+
+/// Doubles as a check of every parameter width: pointers, i32, f32 and i64.
+priv const TEST_PTX: str = """
+    .version 7.0
+    .target sm_80
+    .address_size 64
+    .extern .shared .align 4 .b8 dyn_shared[];
+
+    // out[i] = in[i] * scale + shift, wide[i] = bias + i, for i < n. Null `wide` is skipped.
+    .visible .entry scale_add(
+        .param .u64 p_out, .param .u64 p_wide, .param .u64 p_in,
+        .param .s32 p_n, .param .f32 p_scale, .param .s64 p_bias, .param .s32 p_shift)
+    {
+        .reg .pred %p<3>;
+        .reg .b32 %r<8>;
+        .reg .f32 %f<6>;
+        .reg .b64 %rd<12>;
+        mov.u32 %r1, %ctaid.x;
+        mov.u32 %r2, %ntid.x;
+        mov.u32 %r3, %tid.x;
+        mad.lo.s32 %r4, %r1, %r2, %r3;
+        ld.param.s32 %r5, [p_n];
+        setp.ge.s32 %p1, %r4, %r5;
+        @%p1 bra DONE;
+        ld.param.u64 %rd1, [p_out];
+        ld.param.u64 %rd2, [p_wide];
+        ld.param.u64 %rd3, [p_in];
+        ld.param.f32 %f1, [p_scale];
+        ld.param.s64 %rd4, [p_bias];
+        ld.param.s32 %r6, [p_shift];
+        mul.wide.s32 %rd5, %r4, 4;
+        add.s64 %rd6, %rd3, %rd5;
+        ld.global.f32 %f2, [%rd6];
+        mul.f32 %f3, %f2, %f1;
+        cvt.rn.f32.s32 %f4, %r6;
+        add.f32 %f5, %f3, %f4;
+        add.s64 %rd7, %rd1, %rd5;
+        st.global.f32 [%rd7], %f5;
+        setp.eq.s64 %p2, %rd2, 0;
+        @%p2 bra DONE;
+        mul.wide.s32 %rd8, %r4, 8;
+        add.s64 %rd9, %rd2, %rd8;
+        cvt.s64.s32 %rd10, %r4;
+        add.s64 %rd11, %rd4, %rd10;
+        st.global.s64 [%rd9], %rd11;
+    DONE:
+        ret;
+    }
+
+    // Round-trips 1234 through the last word of `bytes` bytes of dynamic shared memory.
+    .visible .entry shared_tail(.param .u64 p_out, .param .s32 p_bytes)
+    {
+        .reg .b32 %r<5>;
+        .reg .b64 %rd<2>;
+        ld.param.u64 %rd1, [p_out];
+        ld.param.s32 %r1, [p_bytes];
+        mov.u32 %r2, dyn_shared;
+        add.s32 %r3, %r2, %r1;
+        mov.u32 %r4, 1234;
+        st.shared.u32 [%r3+-4], %r4;
+        ld.shared.u32 %r4, [%r3+-4];
+        st.global.u32 [%rd1], %r4;
+        ret;
+    }
+    """
+
+/// The message `r` failed with, or `""` when it did not fail.
+priv fn failure_of<T>(move r: Result<T, GpuError>) -> str {
+    match move r {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+}
+
+/// xorshift64*, so inputs are the same on every run.
+@derive(Copy)
+priv struct Rng {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn next_bits(mut r: Rng) -> u32 {
+    r.state ^= r.state >> 12
+    r.state ^= r.state << 25
+    r.state ^= r.state >> 27
+    (r.state * 0x2545_f491_4f6c_dd1d >> 32).to_u32()
+}
+
+/// BF16 values spread over [-1, 1).
+priv fn random_bf16(seed: u64, count: u64) -> Vec<u16> {
+    let rng = Rng { state: seed }
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for _ in 0..count {
+        out.push(bf16_from_f32(next_bits(mut rng).to_i32().to_f32() / 2147483648.0))
+    }
+    out
+}
+
+/// Every INT8 code, -128 included, as raw bytes.
+priv fn random_i8(seed: u64, count: u64) -> Vec<u8> {
+    let rng = Rng { state: seed }
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for _ in 0..count {
+        out.push((next_bits(mut rng) >> 24).to_u8())
+    }
+    out
+}
+
+test "init_device describes the GPU" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let info = rt.info
+        assert info.device_id == 0
+        assert info.arch == "sm_${info.arch_code}"
+        assert info.arch_code >= 80
+        assert info.supports_native_fp8() == (info.arch_code >= 89)
+        assert info.sm_count > 0
+        assert info.free_bytes > 0 && info.free_bytes <= info.total_bytes
+        assert info.total_bytes > 1_073_741_824
+        let (name, version) = rt.device_identity()?
+        assert name.contains("NVIDIA")
+        assert version >= 12_000
+        if name.contains("RTX 3060") {
+            assert info.arch == "sm_86"
+            assert info.sm_count == 28
+        }
+        let (free_bytes, total_bytes) = rt.mem_info()?
+        let (raw_free, raw_total) = rt.mem_info_raw()?
+        assert total_bytes == info.total_bytes && raw_total == total_bytes
+        assert free_bytes > 0 && raw_free > 0
+        assert failure_of(try init_device(4096)).contains("cuDeviceGet: CUDA error 101")
+    }
+}
+
+test "device buffers round-trip every element type" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+
+        let zeros = alloc_zeros(rt, s, 64)?
+        assert download_bytes(s, zeros.view_all(), 64)? == Vec.filled(64, 0)
+
+        let u8s: Vec<u8> = [0, 1, 127, 128, 255]
+        let b8 = upload_bytes(rt, s, u8s)?
+        assert download_bytes(s, b8.view_all(), 5)? == u8s
+        let u16s: Vec<u16> = [0, 1, 0x3f80, 65_535]
+        let b16 = upload_u16(rt, s, u16s)?
+        assert download_u16(s, b16.view_all(), 4)? == u16s
+        let i32s: Vec<i32> = [0, -1, 2_147_483_647, -2_147_483_648]
+        let b32 = upload_i32(rt, s, i32s)?
+        assert download_i32(s, b32.view_all(), 4)? == i32s
+        let f32s: Vec<f32> = [0.0, -1.5, 3.25e30, 1.0e-40]
+        let bf = upload_f32(rt, s, f32s)?
+        assert download_f32(s, bf.view_all(), 4)? == f32s
+        let wide = upload_u64(rt, s, [1, 0x0123_4567_89ab_cdef])?
+        assert download_bytes(s, wide.view_all(), 16)?[8] == 0xef
+        let u32s = upload_u32(rt, s, [0xdead_beef])?
+        assert download_bytes(s, u32s.view_all(), 4)? == [0xef, 0xbe, 0xad, 0xde]
+
+        // Writes land at the start of the view they are given.
+        write_i32(s, [7, 8], b32.slice_elems(4, 1, 2)?)?
+        assert download_i32(s, b32.view_all(), 4)? == [0, 7, 8, -2_147_483_648]
+        write_bytes(s, [9], b8.view_all())?
+        assert download_bytes(s, b8.view_all(), 2)? == [9, 1]
+        write_u16(s, [5], b16.view_all())?
+        write_f32(s, [2.0], bf.view_all())?
+        write_u32(s, [1], u32s.view_all())?
+        write_u64(s, [2], wide.view_all())?
+        assert download_u16(s, b16.view_all(), 2)? == [5, 1]
+        assert download_f32(s, bf.view_all(), 2)? == [2.0, -1.5]
+        assert download_bytes(s, u32s.view_all(), 4)? == [1, 0, 0, 0]
+        assert download_bytes(s, wide.view_all(), 2)? == [2, 0]
+
+        copy_bytes(s, b32.view_all(), zeros.slice_bytes(16, 16)?)?
+        assert download_i32(s, zeros.view_all(), 9)? == [0, 0, 0, 0, 0, 7, 8, -2_147_483_648, 0]
+        zero_bytes(s, zeros.slice_bytes(20, 4)?)?
+        assert download_i32(s, zeros.view_all(), 7)? == [0, 0, 0, 0, 0, 0, 8]
+
+        assert failure_of(try write_i32(s, [1, 2, 3, 4, 5], b32.view_all())).contains("copy of 5 elements, device view holds 4")
+        assert failure_of(try download_u16(s, b16.view_all(), 5)).contains("copy of 5 elements, device view holds 4")
+        assert failure_of(try copy_bytes(s, zeros.view_all(), b32.view_all())).contains("64 bytes into 16")
+        assert failure_of(try b32.slice_bytes(12, 5)).contains("exceeds 16 bytes")
+        assert failure_of(try b32.slice_elems(4, 5, 0)).contains("exceeds 4 elements")
+        assert failure_of(try b32.view_all().tail_bytes(17)).contains("exceeds 16 bytes")
+        assert failure_of(try check_len("x", b32.view_all(), 4, 5)) == "x: device buffer has 4 elements, needs 5"
+
+        let empty = upload_bytes(rt, s, [])?
+        assert empty.bytes == 0 && empty.ptr == 0
+        assert download_bytes(s, empty.view_all(), 0)?.len() == 0
+
+        for b in [zeros.ptr, b8.ptr, b16.ptr, b32.ptr, bf.ptr, wide.ptr, u32s.ptr] {
+            free_raw(b)
+        }
+    }
+}
+
+test "grow replaces the allocation and keeps a big enough one" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+        let buf = alloc_empty()
+        grow(rt, s, mut buf, 100)?
+        assert buf.bytes == 100 && buf.ptr != 0
+        let before = buf.ptr
+        grow(rt, s, mut buf, 40)?
+        assert buf.bytes == 100 && buf.ptr == before
+        grow(rt, s, mut buf, 4096)?
+        assert buf.bytes == 4096
+        assert download_bytes(s, buf.view_all(), 4096)? == Vec.filled(4096, 0)
+        free_buf(rt, move buf)
+    }
+}
+
+test "byte slab checks bounds and alignment" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+        let slab = ByteSlab.alloc(rt, s, 34)?
+        assert slab.len_bytes() == 34
+        write_i32(s, [11, 22], slab.view_elems(8, 2, 4)?)?
+        assert download_i32(s, slab.view_all(4), 4)? == [0, 0, 11, 22]
+        assert slab.view_all(4).bytes == 32
+        assert slab.view_elems(32, 1, 2)?.bytes == 2
+        assert slab.view_elems(34, 0, 2)?.bytes == 0
+        assert failure_of(try slab.view_elems(2, 1, 4)).contains("not 4-byte aligned")
+        assert failure_of(try slab.view_elems(32, 1, 4)).contains("32..36 exceeds slab size 34")
+        assert failure_of(try slab.view_elems(0, std.u64.MAX, 4)).contains("size overflow")
+        assert failure_of(try slab.view_elems(std.u64.MAX - 3, 2, 4)).contains("offset overflow")
+        assert failure_of(try slab.view_elems(0, 1, 0)).contains("size overflow")
+        slab.close(rt)
+    }
+}
+
+test "a sealed runtime refuses allocations" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+        let buf = alloc_zeros(rt, s, 16)?
+        let pinned = alloc_pinned(rt, 16)?
+        rt.seal()
+        rt.seal()
+        let sealed = "GPU allocation attempted after engine VRAM seal"
+        assert failure_of(try alloc_zeros(rt, s, 16)).contains(sealed)
+        assert failure_of(try upload_i32(rt, s, [1])).contains(sealed)
+        assert failure_of(try ByteSlab.alloc(rt, s, 16)).contains(sealed)
+        assert failure_of(try alloc_pinned(rt, 16)).contains(sealed)
+        assert failure_of(try grow_pinned(rt, mut pinned, 32)).contains(sealed)
+        assert pinned.bytes == 16
+        // Existing memory stays usable.
+        grow(rt, s, mut buf, 8)?
+        write_i32(s, [3], buf.view_all())?
+        assert download_i32(s, buf.view_all(), 1)? == [3]
+        rt.unseal()
+        assert rt.is_sealed()
+        rt.unseal()
+        assert !rt.is_sealed()
+        grow(rt, s, mut buf, 32)?
+        assert buf.bytes == 32
+        free_buf(rt, move buf)
+        free_pinned(rt, move pinned)
+    }
+}
+
+test "pinned memory uploads asynchronously" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+        let pinned = PinnedBuf.empty()
+        grow_pinned(rt, mut pinned, 16)?
+        let host = pinned.host
+        grow_pinned(rt, mut pinned, 8)?
+        assert pinned.host == host
+        pinned.write_from_u16(0, [1, 2, 3, 4])?
+        pinned.write_from_u8(8, [5, 0, 6, 0])?
+        pinned.write_from_i32(12, [0x0008_0007])?
+        let buf = alloc_zeros(rt, s, 20)?
+        pinned.copy_to_device_async(s, buf.view_all(), 16)?
+        assert download_u16(s, buf.view_all(), 10)? == [1, 2, 3, 4, 5, 6, 7, 8, 0, 0]
+        pinned.write_from_f32(4, [1.5])?
+        pinned.copy_to_device_async(s, buf.slice_bytes(16, 4)?, 4)?
+        assert download_u16(s, buf.view_all(), 10)? == [1, 2, 3, 4, 5, 6, 7, 8, 1, 2]
+        assert failure_of(try pinned.write_from_u16(10, [1, 2, 3, 4])).contains("exceeds 16 bytes")
+        assert failure_of(try pinned.copy_to_device_async(s, buf.view_all(), 17)).contains("pinned copy of 17 bytes")
+        assert failure_of(try pinned.copy_to_device_async(s, buf.slice_bytes(0, 4)?, 16)).contains("into 4")
+        free_buf(rt, move buf)
+        free_pinned(rt, move pinned)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn launch_in_place(k: Kernel, s: Stream, out: DeviceView, wide: DeviceView, x: DeviceView, n: i32) needs { CudaSys } fails { GpuError } {
+    write_f32(s, [4.0], x)?
+    k.launch(d1(2), d1(4), 0, s, [out.ptr, wide.ptr, x.ptr, arg_i32(n), arg_f32(0.5), arg_i64(-5_000_000_000), arg_i32(-3)])?
+}
+
+test "kernels receive pointer, i32, f32 and i64 parameters" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+        let m = load_ptx(rt, TEST_PTX)?
+        defer m.close()
+        let k = m.kernel("scale_add")?
+        assert k.name == "scale_add"
+        let x = upload_f32(rt, s, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?
+        let out = alloc_zeros(rt, s, 32)?
+        let wide = alloc_zeros(rt, s, 64)?
+        launch_in_place(k, s, out.view_all(), wide.view_all(), x.view_all(), 7)?
+        // x[0] was rewritten to 4.0, and row 7 is past n.
+        assert download_f32(s, out.view_all(), 8)? == [-1.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 0.0]
+        let words = download_i32(s, wide.view_all(), 16)?
+        for i in 0..8u64 {
+            let got = (words[2 * i + 1].to_i64() << 32) | words[2 * i].to_u32().to_i64()
+            assert got == (if i < 7 { i.to_i64() - 5_000_000_000 } else { 0 })
+        }
+        // A null pointer means "absent".
+        zero_bytes(s, out.view_all())?
+        k.launch(d2(1, 1), d3(8, 1, 1), 0, s, [arg_ptr(out.dev_ptr()), arg_ptr(opt_ptr(.None)), arg_view(x.view_all()), arg_u32(1), arg_f32(1.0), 0, 0])?
+        assert download_f32(s, out.view_all(), 2)? == [4.0, 0.0]
+        assert out.dev_ptr().offset_bytes(4).raw == out.ptr + 4
+
+        assert failure_of(try m.kernel("missing")).contains("kernel missing not found in the module: CUDA error 500")
+        let too_many: [u64; 33] = [0; 33]
+        assert failure_of(try k.launch(d1(1), d1(1), 0, s, too_many)).contains("33 arguments, at most 32")
+        assert failure_of(try k.launch(d1(1), d1(100_000), 0, s, [0, 0, 0, 0, 0, 0, 0])).contains("launching scale_add: CUDA error")
+        assert failure_of(try load_module(rt, b"not a module at all")).contains("cuModuleLoadData")
+        assert failure_of(try load_module(rt, [])).contains("empty image")
+        free_buf(rt, move x)
+        free_buf(rt, move out)
+        free_buf(rt, move wide)
+    }
+}
+
+test "dynamic shared memory past 48 KiB is opted in once per size" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+        let m = load_ptx(rt, TEST_PTX)?
+        defer m.close()
+        let k = m.kernel("shared_tail")?
+        let out = alloc_zeros(rt, s, 4)?
+        for bytes in [1024u32, 65_536, 4096, 98_304] {
+            zero_bytes(s, out.view_all())?
+            k.launch(d1(1), d1(1), bytes, s, [out.ptr, bytes.to_u64()])?
+            assert download_i32(s, out.view_all(), 1)? == [1234]
+        }
+        assert k.max_smem.load(.Relaxed) == 98_304
+        assert failure_of(try k.launch(d1(1), d1(1), 67_108_864, s, [out.ptr, 4])).contains("shared_tail")
+        // A refused opt-in releases the lock and keeps the old limit.
+        assert k.max_smem.load(.Relaxed) == 98_304
+        k.launch(d1(1), d1(1), 98_304, s, [out.ptr, 4])?
+        s.synchronize()?
+        free_buf(rt, move out)
+    }
+}
+
+priv fn sum_on_worker(rt: GpuRuntime, seed: i32) -> i32 needs { CudaSys } fails { GpuError } {
+    let s = rt.new_stream()?
+    defer s.close()
+    let buf = upload_i32(rt, s, [seed, seed + 1])?
+    let back = download_i32(s, buf.view_all(), 2)?
+    free_buf(rt, move buf)
+    back[0] + back[1]
+}
+
+priv fn fill_on_worker(s: Stream, dst: DeviceView) -> i32 needs { CudaSys } fails { GpuError } {
+    write_i32(s, [5], dst)?
+    download_i32(s, dst, 1)?[0]
+}
+
+test "worker threads bind the context themselves" {
+    provide { CudaSys, std.tasks.PoolTasks } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let sums = std.tasks.par_map([10i32, 20, 30, 40]) { seed => sum_on_worker(rt, seed) ?? -1 }
+        assert sums == [21, 41, 61, 81]
+
+        // Threads that only ever see a stream and a view bind through the stream.
+        let s = rt.new_stream()?
+        defer s.close()
+        let buf = alloc_zeros(rt, s, 64)?
+        let cells: Vec<DeviceView> = []
+        for i in 0..16 {
+            cells.push(buf.slice_elems(4, i, 1)?)
+        }
+        let filled = std.tasks.par_map(cells) { cell => fill_on_worker(s, cell) ?? -1 }
+        assert filled == Vec.filled(16, 5)
+        free_buf(rt, move buf)
+    }
+}
+
+test "index tables are validated before upload" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+        let dst = alloc_zeros(rt, s, 64)?
+
+        let rows = RowIndices.write_into(s, dst, [2, 0, 4], 5)?
+        assert rows.len() == 3 && rows.row_limit == 5 && rows.dev_ptr() == dst.dev_ptr()
+        assert download_i32(s, dst.view_all(), 3)? == [2, 0, 4]
+        assert failure_of(try RowIndices.write_into(s, dst, [2, 5], 5)) == "row index[1] = 5 out of range 0..5"
+        assert failure_of(try RowIndices.write_into(s, dst, [-1], 5)) == "row index[0] = -1 out of range 0..5"
+        let owned_rows = RowIndicesBuf.upload(rt, s, [1, 1], 2)?
+        assert owned_rows.indices().len() == 2
+        owned_rows.close(rt)
+
+        let lens = SeqLens.write_into(s, dst, [0, 3, 3, 10])?
+        assert lens.num_seqs() == 3 && lens.total_tokens() == 10 && lens.max_seq_len() == 7
+        assert failure_of(try SeqLens.write_into(s, dst, [])).contains("must start with 0")
+        assert failure_of(try SeqLens.write_into(s, dst, [1, 2])).contains("must start with 0")
+        assert failure_of(try SeqLens.write_into(s, dst, [0, 3, 2])).contains("not monotonic: 3 -> 2")
+        let owned_lens = SeqLensBuf.upload(rt, s, [0, 4])?
+        assert owned_lens.seq_lens().total_tokens() == 4
+        owned_lens.close(rt)
+
+        let map = TokToBranch.write_into(s, dst, [0, 2, 2, 3], [0, 0, 2])?
+        assert map.len() == 3 && map.num_branches == 3
+        assert failure_of(try TokToBranch.write_into(s, dst, [0, 2], [0])).contains("len 1 != cu_seqlens total 2")
+        assert failure_of(try TokToBranch.write_into(s, dst, [0, 1, 2], [0, 0])).contains("at branch 1")
+        free_buf(rt, move dst)
+    }
+}
+
+test "pointer tables check every target" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+        let small = alloc_zeros(rt, s, 16)?
+        let big = alloc_zeros(rt, s, 64)?
+        let lens_dst = alloc_zeros(rt, s, 16)?
+        let table = alloc_zeros(rt, s, 64)?
+        let host_lens: Vec<i32> = [1, 4]
+        let lens = PrefixLens.write_into(s, lens_dst, host_lens)?
+        assert lens.len() == 2 && lens.dev_ptr() == lens_dst.dev_ptr()
+        assert failure_of(try PrefixLens.write_into(s, lens_dst, [0, -2])) == "negative prefix length -2 at branch 1"
+
+        let packer = PtrPacker.with_capacity(5)
+        let fixed = packer.push_fixed([big.view_all(), small.view_all(), big.view_all()], 4, 4)?
+        let scaled = packer.push_scaled([small.view_all(), big.view_all()], 2, lens, 8)?
+        // A refused push adds nothing.
+        assert failure_of(try packer.push_fixed([big.view_all(), small.view_all()], 4, 5)).contains("entry 1 has 4 elements, needs 5")
+        assert failure_of(try packer.push_scaled([small.view_all(), small.view_all()], 2, lens, 8)).contains("entry 1 has 8 elements, needs 32")
+        assert failure_of(try packer.push_scaled([big.view_all()], 2, lens, 8)).contains("1 views, expected 2")
+        let packed = packer.write_into(s, table)?
+        let t0 = packed.get(fixed)?
+        let t1 = packed.get(scaled)?
+        assert t0.len() == 3 && t0.min_elems == 4 && t0.dev_ptr() == table.dev_ptr()
+        assert t1.len() == 2 && t1.min_elems == 8 && t1.dev_ptr().raw == table.ptr + 24
+        let words = download_i32(s, table.view_all(), 10)?
+        for (i, want) in [(0u64, big.ptr), (1u64, small.ptr), (2u64, big.ptr), (3u64, small.ptr), (4u64, big.ptr)] {
+            assert words[2 * i].to_u32().to_u64() | words[2 * i + 1].to_u32().to_u64() << 32 == want
+        }
+        packer.clear()
+        let again = packer.push_fixed([small.view_all()], 1, 16)?
+        assert packer.write_into(s, table)?.get(again)?.len() == 1
+        assert failure_of(try packer.write_into(s, table)?.get(scaled)).contains("exceeds 1 elements")
+        free_buf(rt, move small)
+        free_buf(rt, move big)
+        free_buf(rt, move lens_dst)
+        free_buf(rt, move table)
+    }
+}
+
+test "bf16 conversion rounds to nearest even" {
+    provide { CudaSys } {
+        let version: i32 = 0
+        assert CudaSys.cuDriverGetVersion(mut version) == 0
+        assert bf16_from_f32(1.0) == 0x3f80 && bf16_from_f32(-2.0) == 0xc000
+        assert bf16_from_f32(std.f32.from_bits(0x3f80_8000)) == 0x3f80
+        assert bf16_from_f32(std.f32.from_bits(0x3f81_8000)) == 0x3f82
+        assert bf16_from_f32(std.f32.from_bits(0x3f80_8001)) == 0x3f81
+        assert bf16_from_f32(std.f32.from_bits(0x7f7f_ffff)) == 0x7f80
+        assert bf16_from_f32(std.f32.from_bits(0x7f80_0001)) == 0x7fc0
+        assert bf16_to_f32(0x4049) == 3.140625
+    }
+}
+
+/// `y[m, n] = x . w^T` of BF16 operands in f64.
+priv fn cpu_gemm_bf16(x: [u16], w: [u16], m: u64, n: u64, k: u64) -> Vec<f64> {
+    let xf: Vec<f64> = [bf16_to_f32(b).to_f64() for b in x]
+    let wf: Vec<f64> = [bf16_to_f32(b).to_f64() for b in w]
+    let out: Vec<f64> = Vec.with_capacity(m * n)
+    for r in 0..m {
+        for c in 0..n {
+            let acc: f64 = 0.0
+            for i in 0..k {
+                acc += xf[r * k + i] * wf[c * k + i]
+            }
+            out.push(acc)
+        }
+    }
+    out
+}
+
+/// Runs one BF16 GEMM on fresh device copies of `x`.
+priv fn gpu_gemm_bf16(rt: GpuRuntime, mut cx: BlasContext, s: Stream, x: [u16], w: DeviceView, m: u64, n: u64, k: u64) -> Vec<u16> needs { CudaSys } fails { GpuError } {
+    let dx = upload_u16(rt, s, x)?
+    let dy = alloc_zeros(rt, s, m * n * 2)?
+    cx.gemm_bf16(dx.view_all(), w, dy.view_all(), m, n, k, s)?
+    let y = download_u16(s, dy.view_all(), m * n)?
+    free_buf(rt, move dx)
+    free_buf(rt, move dy)
+    y
+}
+
+test "BF16 GEMM matches an f64 reference" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+        let cx = BlasContext.new(rt)?
+        defer cx.destroy(rt)
+        let (m, n, k) = (17u64, 96u64, 256u64)
+
+        // Multiples of 1/8 up to 2 keep every partial sum exact in fp32, so the GPU must return the
+        // f64 sum rounded once to BF16.
+        let xe: Vec<u16> = [bf16_from_f32((b.to_i8() / 8).to_f32() / 8.0) for b in random_i8(11, m * k)]
+        let we: Vec<u16> = [bf16_from_f32((b.to_i8() / 8).to_f32() / 8.0) for b in random_i8(12, n * k)]
+        let dwe = upload_u16(rt, s, we)?
+        let ye = gpu_gemm_bf16(rt, mut cx, s, xe, dwe.view_all(), m, n, k)?
+        let want = cpu_gemm_bf16(xe, we, m, n, k)
+        let wrong: u64 = 0
+        for i in 0..m * n {
+            // Compared as numbers, since a zero may carry either sign.
+            if bf16_to_f32(ye[i]) != bf16_to_f32(bf16_from_f32(want[i].to_f32())) {
+                wrong += 1
+            }
+        }
+        assert wrong == 0
+
+        // Full-range values round while they accumulate: allow one BF16 rounding, plus fp32
+        // accumulation error far below it.
+        let x = random_bf16(21, m * k)
+        let w = random_bf16(22, n * k)
+        let dw = upload_u16(rt, s, w)?
+        let y = gpu_gemm_bf16(rt, mut cx, s, x, dw.view_all(), m, n, k)?
+        let exact = cpu_gemm_bf16(x, w, m, n, k)
+        let worst: f64 = 0.0
+        for i in 0..m * n {
+            let err = (bf16_to_f32(y[i]).to_f64() - exact[i]).abs()
+            worst = std.num.max(worst, err / (exact[i].abs() / 256.0 + 1.0e-4))
+        }
+        assert worst <= 1.0
+        assert cx.take_log().is_empty()
+
+        let short = dw.slice_bytes(0, 10)?
+        assert failure_of(try cx.gemm_bf16(short, dw.view_all(), dw.view_all(), 1, n, k, s)).contains("BF16 GEMM x: device buffer has 5 elements")
+        cx.gemm_bf16(DeviceView.empty(), dw.view_all(), DeviceView.empty(), 0, n, k, s)?
+        free_buf(rt, move dwe)
+        free_buf(rt, move dw)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn repeat_gemms(rt: GpuRuntime, mut cx: BlasContext, s: Stream, x: DeviceView, w: DeviceView, y: DeviceView) needs { CudaSys } fails { GpuError } {
+    cx.gemm_bf16(x, w, y, 2, 32, 64, s)?
+    let _ = cx.gemm_int8_chunk(rt, x, w, 3, 3, 32, 64, s)?
+}
+
+test "a GEMM with a cached plan allocates nothing" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+        let cx = BlasContext.new(rt)?
+        defer cx.destroy(rt)
+        let zeros = alloc_zeros(rt, s, 65_536)?
+        let y = alloc_zeros(rt, s, 128)?
+        cx.gemm_bf16(zeros.view_all(), zeros.view_all(), y.view_all(), 2, 32, 64, s)?
+        let _ = cx.gemm_int8_chunk(rt, zeros.view_all(), zeros.view_all(), 3, 3, 32, 64, s)?
+        rt.seal()
+        repeat_gemms(rt, mut cx, s, zeros.view_all(), zeros.view_all(), y.view_all())?
+        rt.unseal()
+        assert cx.plans.len() == 2
+        free_buf(rt, move zeros)
+        free_buf(rt, move y)
+    }
+}
+
+test "BF16 GEMM rows do not depend on the batch" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+        let cx = BlasContext.new(rt)?
+        defer cx.destroy(rt)
+        cx.debug = true
+        for (n, k) in [(32u64, 4096u64), (1024u64, 512u64), (768u64, 3072u64)] {
+            let m: u64 = 228
+            let x = random_bf16(31, m * k)
+            let dw = upload_u16(rt, s, random_bf16(32, n * k))?
+            let packed = gpu_gemm_bf16(rt, mut cx, s, x, dw.view_all(), m, n, k)?
+            // Row 0 alone, in a batch of 17, and in the batch of 228.
+            let one = gpu_gemm_bf16(rt, mut cx, s, x[0..k], dw.view_all(), 1, n, k)?
+            let batch = gpu_gemm_bf16(rt, mut cx, s, x[0..17 * k], dw.view_all(), 17, n, k)?
+            assert one.view_of().eq(batch.view_of()[0..n])
+            assert batch.view_of().eq(packed.view_of()[0..17 * n])
+            // Three requests packed together against each one alone.
+            let at: u64 = 0
+            for len in [63u64, 88u64, 77u64] {
+                let solo = gpu_gemm_bf16(rt, mut cx, s, x[at * k..(at + len) * k], dw.view_all(), len, n, k)?
+                assert solo.view_of().eq(packed.view_of()[at * n..(at + len) * n])
+                at += len
+            }
+            free_buf(rt, move dw)
+        }
+        // One algorithm per (n, k), none of them in-place, and no per-M fallback.
+        let log = cx.take_log()
+        assert log.len() == 3
+        for line in log {
+            assert line.contains("shared kind=Bf16") && !line.contains("reduction=1 ")
+        }
+    }
+}
+
+/// `acc[m, n] = x . w^T` of INT8 bytes in i32.
+priv fn cpu_gemm_int8(x: [u8], w: [u8], m: u64, n: u64, k: u64) -> Vec<i32> {
+    let xi: Vec<i32> = [b.to_i8().to_i32() for b in x]
+    let wi: Vec<i32> = [b.to_i8().to_i32() for b in w]
+    let out: Vec<i32> = Vec.with_capacity(m * n)
+    for r in 0..m {
+        for c in 0..n {
+            let acc: i32 = 0
+            for i in 0..k {
+                acc += xi[r * k + i] * wi[c * k + i]
+            }
+            out.push(acc)
+        }
+    }
+    out
+}
+
+test "INT8 GEMM is exact for every batch size" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+        let cx = BlasContext.new(rt)?
+        defer cx.destroy(rt)
+        let (n, k) = (64u64, 256u64)
+        let x = random_i8(41, 36 * k)
+        let w = random_i8(42, n * k)
+        let dx = upload_bytes(rt, s, x)?
+        let dw = upload_bytes(rt, s, w)?
+        for m in [1u64, 16u64, 33u64] {
+            // The spare row past m holds data, so m_cap = m makes the driver pad a copy.
+            let rows = dx.slice_bytes(0, m * k)?
+            let want = cpu_gemm_int8(x[0..m * k], w, m, n, k)
+            let got: Vec<i32> = Vec.with_capacity(m * n)
+            cx.gemm_int8_raw<GpuError>(rt, rows, dw.view_all(), m, m, n, k, s) { c =>
+                assert c.m0 == 0 && c.rows == m && c.n == n
+                got.append_move(download_i32(s, c.acc, c.rows * c.n)?)
+            }?
+            assert got == want
+        }
+
+        // Zeroed rows supplied by the caller take the no-copy path.
+        let padded = alloc_zeros(rt, s, 36 * k)?
+        copy_bytes(s, dx.slice_bytes(0, 33 * k)?, padded.view_all())?
+        let pad_bytes = cx.pad_x.bytes
+        let acc = cx.gemm_int8_chunk(rt, padded.view_all(), dw.view_all(), 33, 36, n, k, s)?
+        assert download_i32(s, acc, 33 * n)? == cpu_gemm_int8(x[0..33 * k], w, 33, n, k)
+        assert cx.pad_x.bytes == pad_bytes
+
+        let failed = failure_of(try cx.gemm_int8_raw<GpuError>(rt, dx.view_all(), dw.view_all(), 1, 1, n, k, s) { _ => fail GpuError { msg: "rescale failed" } })
+        assert failed == "rescale failed"
+        assert failure_of(try cx.gemm_int8_chunk(rt, dx.view_all(), dw.view_all(), 37, 37, n, k, s)).contains("INT8 GEMM x")
+        free_buf(rt, move dx)
+        free_buf(rt, move dw)
+        free_buf(rt, move padded)
+    }
+}
+
+test "long INT8 GEMMs run in chunks that fit the preallocated accumulator" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+        let cx = BlasContext.new(rt)?
+        defer cx.destroy(rt)
+        let before = cx.vram_bytes()
+        assert before == WORKSPACE_BYTES + 4
+        cx.preallocate_scratch(rt, .Bf16, s)?
+        assert cx.vram_bytes() == before
+        cx.preallocate_scratch(rt, .Int8, s)?
+        assert cx.vram_bytes() == before + MAX_ACC_SCRATCH_BYTES
+
+        assert acc_chunk_rows(4096) == 4096 && acc_chunk_rows(12_288) == 1360
+        assert acc_chunk_rows(100_000_000) == 16
+        // The reference covers the first 64 columns of the second chunk.
+        let (m, n, k) = (1501u64, 12_288u64, 64u64)
+        let x = random_i8(51, 1504 * k)
+        for i in m * k..1504 * k {
+            x[i] = 0
+        }
+        let w = random_i8(52, n * k)
+        let dx = upload_bytes(rt, s, x)?
+        let dw = upload_bytes(rt, s, w)?
+        let tail = cpu_gemm_int8(x[1360 * k..m * k], w[0..64 * k], m - 1360, 64, k)
+        let starts: Vec<u64> = []
+        let wrong: u64 = 0
+        // The engine calls this sealed: nothing may allocate.
+        rt.seal()
+        cx.gemm_int8_raw<GpuError>(rt, dx.view_all(), dw.view_all(), m, 1504, n, k, s) { c =>
+            starts.push(c.m0)
+            if c.m0 == 1360 {
+                for r in 0..c.rows {
+                    let row = download_i32(s, c.acc.slice_elems(4, r * n, 64)?, 64)?
+                    if !row.view_of().eq(tail.view_of()[r * 64..(r + 1) * 64]) {
+                        wrong += 1
+                    }
+                }
+            }
+        }?
+        rt.unseal()
+        assert starts == [0, 1360]
+        assert wrong == 0
+        assert failure_of(try cx.gemm_int8_chunk(rt, dx.view_all(), dw.view_all(), 1361, 1361, n, k, s)).contains("at most 1360")
+        free_buf(rt, move dx)
+        free_buf(rt, move dw)
+    }
+}
+
+test "FP8 GEMMs run on sm_89 and are refused before it" {
+    provide { CudaSys } {
+        let rt = init_device(0)?
+        defer rt.close()
+        let s = rt.new_stream()?
+        defer s.close()
+        let cx = BlasContext.new(rt)?
+        defer cx.destroy(rt)
+        let (m, n, k) = (3u64, 16u64, 32u64)
+        // 0x38 is 1.0 in e4m3, so every product is k.
+        let ones: Vec<u8> = Vec.filled(n * k, 0x38)
+        let quarters: Vec<f32> = Vec.filled(n, 0.25)
+        let x = upload_bytes(rt, s, ones[0..m * k])?
+        let w = upload_bytes(rt, s, ones)?
+        let sx = upload_f32(rt, s, [1.0, 2.0, 0.5])?
+        let sw = upload_f32(rt, s, quarters)?
+        let y = alloc_zeros(rt, s, m * n * 2)?
+        let ran = cx.gemm_fp8_outer_vec(rt, x.view_all(), sx.view_all(), w.view_all(), sw.view_all(), y.view_all(), m, m, n, k, s)?
+        assert !ran || cx.fp8_outer_vec_supported
+        if ran {
+            let got = download_u16(s, y.view_all(), m * n)?
+            assert bf16_to_f32(got[0]) == 8.0 && bf16_to_f32(got[n]) == 16.0 && bf16_to_f32(got[2 * n]) == 4.0
+        }
+        let sums: Vec<f32> = []
+        let failed = failure_of(try cx.gemm_fp8_scalar_raw<GpuError>(rt, x.view_all(), w.view_all(), m, m, n, k, s) { c => sums.append_move(download_f32(s, c.acc, c.rows * c.n)?) })
+        if rt.info.supports_native_fp8() {
+            assert failed == "" && sums == Vec.filled(m * n, 32.0)
+        } else {
+            assert !cx.fp8_outer_vec_supported
+            assert failed == "FP8 GEMM: no cuBLASLt algorithm for M_eff=16 N=16 K=32"
+        }
+        free_buf(rt, move x)
+        free_buf(rt, move w)
+        free_buf(rt, move sx)
+        free_buf(rt, move sw)
+        free_buf(rt, move y)
+    }
+}

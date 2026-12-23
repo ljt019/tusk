@@ -1,0 +1,937 @@
+/// Turning Blood's host IR into a device module, in two steps around one run of `opt`:
+///
+///   1. `device_module` takes the kernels and everything they call, drops what belongs to the host
+///      (calling conventions, attributes, trap reports), wraps each kernel in a device entry point
+///      and marks the loops that call `unroll()`.
+///   2. `opt` inlines every helper, so the constants given to `launch_bounds` and `smem_alloc` and
+///      the origin of every address are visible in one function per kernel.
+///   3. `lower_kernels` turns those directives into attributes and shared arrays, and sends each
+///      memory access to global or shared memory.
+///
+/// The device operations left after that are defined by `nvptx_rt.blood` or `amdgpu_rt.blood`.
+namespace tusk_gpu_cc
+
+/// What a module is compiled for.
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Cuda { fp8: bool }
+    Rocm
+}
+
+pub fn Target.triple(t: Target) -> str {
+    match t {
+        .Cuda { .. } => "nvptx64-nvidia-cuda",
+        .Rocm => "amdgcn-amd-amdhsa",
+    }
+}
+
+/// Whether the target has the E4M3 conversion and tensor-core instructions.
+pub fn Target.has_fp8(t: Target) -> bool {
+    match t {
+        .Cuda { fp8 } => fp8,
+        .Rocm => false,
+    }
+}
+
+/// The type of an entry parameter, as the kernel's Blood source declares it.
+@derive(Copy, Eq, Show)
+pub enum ParamKind {
+    /// `u64`: a device pointer.
+    Ptr
+    I64
+    I32
+    U32
+    F32
+}
+
+pub fn ParamKind.from_blood(ty: str) -> Option<ParamKind> {
+    match ty {
+        "u64" => .Some(.Ptr),
+        "i64" => .Some(.I64),
+        "i32" => .Some(.I32),
+        "u32" => .Some(.U32),
+        "f32" => .Some(.F32),
+        _ => .None,
+    }
+}
+
+/// The LLVM type a value of this kind has inside the kernel.
+pub fn ParamKind.llvm(k: ParamKind) -> str {
+    match k {
+        .Ptr | .I64 => "i64",
+        .I32 | .U32 => "i32",
+        .F32 => "float",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Param {
+    pub name: str
+    pub kind: ParamKind
+}
+
+/// A kernel's Blood function and the entry point made from it.
+@derive(Eq, Show)
+pub struct KernelSig {
+    /// The Blood path, such as `tusk_kernels.add_inplace_bf16_kernel`.
+    pub path: str
+    /// The entry point's name on the device.
+    pub entry: str
+    pub params: Vec<Param>
+}
+
+/// The entry name a kernel function has on `target`, or `.None` when it is not built for it.
+pub fn entry_name(name: str, target: Target) -> Option<str> {
+    let bare = device_name(name)
+    if name.starts_with("cuda_") && target is .Rocm || name.starts_with("rocm_") && !(target is .Rocm) {
+        return .None
+    }
+    if bare.starts_with("gemm_w8a8_f8_") && !target.has_fp8() {
+        return .None
+    }
+    .Some(bare)
+}
+
+/// Lines of LLVM IR being written.
+pub struct IrText {
+    priv b: std.text.Builder
+}
+
+pub fn IrText.new() -> IrText {
+    IrText { b: std.text.Builder.with_capacity(1 << 16) }
+}
+
+pub fn IrText.line(mut t: IrText, s: str) {
+    t.b.push_line(s)
+}
+
+pub fn IrText.finish(move t: IrText) -> str {
+    t.b.to_str()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loops
+// ---------------------------------------------------------------------------------------------
+
+priv struct Block {
+    label: str
+    /// The block's lines are `first..end`, without its label.
+    first: u64
+    end: u64
+    succs: Vec<u64>
+    preds: Vec<u64>
+}
+
+/// Splits a function body into basic blocks.
+priv fn blocks_of(body: Vec<str>) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let at: Map<str, u64> = Map.new()
+    for i in 0..body.len() {
+        let label = label_of(body[i])
+        if label is .None && out.len() > 0 {
+            continue
+        }
+        if out.len() > 0 {
+            let last = out.len() - 1
+            out[last].end = i
+        }
+        let first = if label is .None { i } else { i + 1 }
+        let name = label ?? ""
+        at.insert(name.clone(), out.len())
+        out.push(Block { label: name, first, end: body.len(), succs: [], preds: [] })
+    }
+    for b in 0..out.len() {
+        // The terminator is the last instruction; a switch puts each case on its own line, and
+        // nothing else in a block names a label.
+        let succs: Vec<u64> = []
+        for i in out[b].first..out[b].end {
+            let line: view str = body[i]
+            for span in names_in(line, '%') {
+                if span.0 < 6 || line[span.0 - 6..span.0] != "label " {
+                    continue
+                }
+                if at.get_view(line[span.0 + 1..span.1]) is .Some(s) && !succs.contains(s) {
+                    succs.push(s.to_owned())
+                }
+            }
+        }
+        for s in succs {
+            out[s].preds.push(b)
+        }
+        out[b].succs = succs
+    }
+    out
+}
+
+/// Whether `a` is on every path from the entry block to `b`: the entry cannot reach `b` around it.
+priv fn dominates(blocks: Vec<Block>, a: u64, b: u64) -> bool {
+    if a == b || a == 0 {
+        return true
+    }
+    let seen: Vec<bool> = [false for _ in 0..blocks.len()]
+    let work: Vec<u64> = [0]
+    seen[0] = true
+    while (try work.pop()).ok() is .Some(n) {
+        if n == b {
+            return false
+        }
+        for s in blocks[n].succs {
+            if s != a && !seen[s] {
+                seen[s] = true
+                work.push(s)
+            }
+        }
+    }
+    true
+}
+
+priv struct Loop {
+    /// The blocks that branch back to the header.
+    latches: Vec<u64>
+    /// Whether each block of the function is in the loop.
+    inside: Vec<bool>
+    size: u64
+}
+
+/// The natural loops of a function, one per header.
+priv fn loops_of(blocks: Vec<Block>) -> Vec<Loop> {
+    let out: Vec<Loop> = []
+    for h in 0..blocks.len() {
+        let latches: Vec<u64> = []
+        for p in blocks[h].preds {
+            if dominates(blocks, h, p) {
+                latches.push(p)
+            }
+        }
+        if latches.len() == 0 {
+            continue
+        }
+        // The loop is everything that reaches a latch without passing the header.
+        let inside: Vec<bool> = [false for _ in 0..blocks.len()]
+        inside[h] = true
+        let size: u64 = 1
+        let work = latches.clone()
+        while (try work.pop()).ok() is .Some(n) {
+            if inside[n] {
+                continue
+            }
+            inside[n] = true
+            size += 1
+            for p in blocks[n].preds {
+                work.push(p)
+            }
+        }
+        out.push(Loop { latches, inside, size })
+    }
+    out
+}
+
+/// The latches of the innermost loop around block `at`; empty when it is in no loop.
+priv fn innermost_latches(loops: Vec<Loop>, at: u64) -> Vec<u64> {
+    let best: Vec<u64> = []
+    let best_size = std.u64.MAX
+    for l in loops {
+        if l.inside[at] && l.size < best_size {
+            best = l.latches.clone()
+            best_size = l.size
+        }
+    }
+    best
+}
+
+/// The number the next loop's metadata node gets.
+@derive(Copy)
+priv struct LoopIds {
+    next: u64
+}
+
+/// The function an instruction calls, if it calls one by name. `opt` quotes names with a `$`.
+priv fn callee(line: str) -> Option<str> {
+    if !line.contains("call ") {
+        return .None
+    }
+    let names = names_in(line, '@')
+    if names.len() == 0 {
+        return .None
+    }
+    let (start, end) = names[0]
+    let name = line[start + 1..end].clone()
+    .Some(name.replace("\"", ""))
+}
+
+/// Drops the calls to `unroll()` from `body` and gives the innermost loop around each of them
+/// `llvm.loop.unroll.full`.
+priv fn mark_unrolled_loops(body: Vec<str>, package: str, mut ids: LoopIds) -> Vec<str> {
+    let calls: Vec<u64> = []
+    for i in 0..body.len() {
+        if callee(body[i]) is .Some(name) {
+            if name == "${OP_PREFIX}unroll" || (blood_path(name, package) ?? "") == "$package.unroll" {
+                calls.push(i)
+            }
+        }
+    }
+    if calls.len() == 0 {
+        return body.clone()
+    }
+    let blocks = blocks_of(body)
+    let loops = loops_of(blocks)
+    let suffix: Map<u64, str> = Map.new()
+    for c in calls {
+        let b: u64 = 0
+        while !(c >= blocks[b].first && c < blocks[b].end) {
+            b += 1
+        }
+        let fresh = false
+        for latch in innermost_latches(loops, b) {
+            let line = blocks[latch].end - 1
+            if !suffix.contains(line) {
+                suffix.insert(line, ", !llvm.loop !${ids.next}")
+                fresh = true
+            }
+        }
+        if fresh {
+            ids.next += 1
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..body.len() {
+        if calls.contains(i) {
+            // Blood's wrapper returns unit as an `i8` nothing reads.
+            continue
+        }
+        let line = body[i].clone()
+        if suffix.get_view(i) is .Some(s) {
+            line = strip_host_marks(line)
+            line.push(s)
+        }
+        out.push(line)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Step 1: the device module
+// ---------------------------------------------------------------------------------------------
+
+/// The operations ROCm has no instruction for. `tusk_kernels.softmath` implements each one.
+const ROCM_SOFT_OPS: [str; 8] = ["to_bf", "pack_bf2", "to_e4m3x2", "sin_approx", "cos_approx", "ln_1pf", "erff", "tanhf"]
+
+priv fn is_soft_op(op: str) -> bool {
+    for name in ROCM_SOFT_OPS {
+        if name == op {
+            return true
+        }
+    }
+    false
+}
+
+/// Every function, constant and operation some kernels need.
+priv struct Reach {
+    fns: Vec<str>
+    constants: Vec<str>
+    declares: Vec<str>
+    ops: Vec<str>
+    /// Who asked for each symbol first, for error messages.
+    via: Map<str, str>
+}
+
+/// `a, called by b, called by c`, in Blood names.
+priv fn call_chain(r: Reach, symbol: str) -> str {
+    let out = readable(symbol)
+    let at = symbol.clone()
+    loop {
+        let caller = r.via.lookup(at) ?? ""
+        if caller == "" {
+            return out
+        }
+        out.push(", called by ${readable(caller)}")
+        at = caller
+    }
+}
+
+/// The Blood path in a mangled symbol, for messages. A package's symbols are `<package>_<path>`,
+/// and its paths normally start with its name again.
+priv fn readable(symbol: str) -> str {
+    let bare = symbol.replace("\"", "")
+    if !bare.starts_with("blood$$") {
+        return bare
+    }
+    let named = bare["blood$$".len()..].clone()
+    let path = named[..named.find("$$") ?? named.len()].clone()
+    for i in 1..path.len() {
+        if path.byte(i) == '_' && path[i + 1..].starts_with(path[..i]) {
+            return path[i + 1..].clone()
+        }
+    }
+    path
+}
+
+priv fn Reach.need(mut r: Reach, symbol: str, caller: str) -> bool {
+    if r.via.contains(symbol) {
+        return false
+    }
+    r.via.insert(symbol.clone(), caller.clone())
+    true
+}
+
+/// Finds what the functions called `roots` need, following every call.
+priv fn reach(m: IrModule, package: str, roots: Vec<str>, target: Target) -> Reach fails { CcError } {
+    let r = Reach { fns: [], constants: [], declares: [], ops: [], via: Map.new() }
+    let work: Vec<str> = []
+    // Blood passes such constants to host runtime functions, and the function is the better thing
+    // to report, so this error waits until every call has been looked at.
+    let with_pointers = ""
+    for root in roots {
+        if Reach.need(mut r, root, "") {
+            work.push(root.clone())
+        }
+    }
+    while (try work.pop()).ok() is .Some(symbol) {
+        let .Some(f) = m.find(symbol) else { fail CcError { msg: "no definition of ${call_chain(r, symbol)}" } }
+        r.fns.push(symbol.clone())
+        for line in f.body {
+            for span in names_in(line, '@') {
+                let name = line[span.0 + 1..span.1].clone()
+                if name.starts_with("__blood_trap_") {
+                    // The call becomes a trap, so its site argument is not needed either.
+                    break
+                }
+                if !Reach.need(mut r, name, symbol) {
+                    continue
+                }
+                if name.starts_with(OP_PREFIX) {
+                    let op = name[OP_PREFIX.len()..]
+                    if target is .Rocm && is_soft_op(op) {
+                        let soft = find_path(m, package, "$package.softmath.$op")?
+                        if Reach.need(mut r, soft, name) {
+                            work.push(soft)
+                        }
+                    }
+                    r.ops.push(name)
+                } else if m.find(name) is .Some(_) {
+                    work.push(name)
+                } else if m.constants.get_view(name) is .Some(value) {
+                    if names_in(value, '@').len() > 0 && with_pointers == "" {
+                        with_pointers = name.clone()
+                    }
+                    r.constants.push(name)
+                } else if name.starts_with("llvm.") {
+                    r.declares.push(name)
+                } else {
+                    fail CcError { msg: "device code uses the host function or variable ${call_chain(r, name)}" }
+                }
+            }
+        }
+    }
+    if with_pointers != "" {
+        fail CcError { msg: "a constant that holds pointers cannot be used on the device: ${call_chain(r, with_pointers)}" }
+    }
+    r
+}
+
+/// Blood cuts the readable part of a mangled symbol, `<package>_<path>`, to this many bytes. The hash
+/// after it keeps the symbol unique.
+const MANGLED_NAME_BYTES: u64 = 64
+
+/// The symbol of the function at Blood path `path`.
+priv fn find_path(m: IrModule, package: str, path: str) -> str fails { CcError } {
+    let room = MANGLED_NAME_BYTES - package.len() - 1
+    let kept = if path.len() > room { path[..room].clone() } else { path.clone() }
+    let found = ""
+    for f in m.fns {
+        if (blood_path(f.symbol, package) ?? "") != kept || f.symbol == found {
+            continue
+        }
+        if found != "" {
+            fail CcError { msg: "$path and another function are both called $kept in the IR; shorten one name" }
+        }
+        found = f.symbol.clone()
+    }
+    if found == "" {
+        fail CcError { msg: "$path is not in the IR; is it called from ${package}.main?" }
+    }
+    found
+}
+
+/// One body line as device IR.
+priv fn device_line(line: str, constants: Set<str>, rocm: bool, mut out: IrText) {
+    let s = line.clone()
+    let names = names_in(s, '@')
+    if names.len() > 0 && s[names[0].0 + 1..names[0].1].starts_with("__blood_trap_") {
+        out.line("  call void @__tusk_trap()")
+        return
+    }
+    if names.len() > 0 {
+        let t = ""
+        let from: u64 = 0
+        for span in names {
+            let name = s[span.0 + 1..span.1]
+            if constants.contains(name) {
+                t.push(s[from..span.0])
+                t.push("addrspacecast (ptr addrspace(4) @$name to ptr)")
+                from = span.1
+            }
+        }
+        t.push(s[from..])
+        s = t
+    }
+    if rocm && s.contains(" = alloca ") {
+        // Private memory is address space 5 on AMDGPU. SROA looks through the cast.
+        let name = s[..s.find(" = ") ?? 0].trim()
+        let after: view str = s[(s.find(" = ") ?? 0)..]
+        out.line("  $name.p5$after, addrspace(5)")
+        out.line("  $name = addrspacecast ptr addrspace(5) $name.p5 to ptr")
+        return
+    }
+    out.line(s)
+}
+
+/// The LLVM IR module for `kernels`, ready for the first run of `opt`.
+pub fn device_module(m: IrModule, package: str, kernels: Vec<KernelSig>, target: Target) -> str fails { CcError } {
+    let roots: Vec<str> = []
+    for k in kernels {
+        roots.push(find_path(m, package, k.path)?)
+    }
+    let r = reach(m, package, roots, target)?
+    let constants: Set<str> = Set.new()
+    for c in r.constants {
+        constants.insert(c.clone())
+    }
+
+    let out = IrText.new()
+    out.line("target triple = \"${target.triple()}\"")
+    for t in m.types {
+        out.line(t)
+    }
+    for c in r.constants {
+        out.line("@$c = internal unnamed_addr addrspace(4) constant ${m.constants.lookup(c) ?? ""}")
+    }
+    out.line("declare void @__tusk_trap() cold noreturn nounwind")
+    for d in r.declares {
+        let .Some(line) = m.declares.get_view(d) else { fail CcError { msg: "no declaration of $d" } }
+        out.line(line)
+    }
+    for op in r.ops {
+        let name = op[OP_PREFIX.len()..]
+        let .Some(line) = m.declares.get_view(op) else { fail CcError { msg: "no declaration of $op" } }
+        if target is .Rocm && is_soft_op(name) {
+            out.line(soft_op(op, line, find_path(m, package, "$package.softmath.$name")?)?)
+        } else {
+            check_op(name, target, call_chain(r, op))?
+            out.line("$line convergent nounwind")
+        }
+    }
+
+    let ids = LoopIds { next: 1 }
+    for symbol in r.fns {
+        let .Some(f) = m.find(symbol) else { fail CcError { msg: "no definition of $symbol" } }
+        out.line("define internal ${f.ret} @$symbol(${std.text.join(f.params, ", ")}) alwaysinline convergent nounwind {")
+        let body: Vec<str> = [strip_host_marks(l) for l in f.body]
+        for line in mark_unrolled_loops(body, package, mut ids) {
+            device_line(line, constants, target is .Rocm, mut out)
+        }
+        out.line("}")
+    }
+    for i in 0..kernels.len() {
+        let .Some(f) = m.find(roots[i]) else { fail CcError { msg: "no definition of ${roots[i]}" } }
+        push_entry(kernels[i], f, target, mut out)?
+    }
+    out.line("!0 = !{!\"llvm.loop.unroll.full\"}")
+    for i in 1..ids.next {
+        out.line("!$i = distinct !{!$i, !0}")
+    }
+    out.finish()
+}
+
+/// Fails when `target` has no instruction for operation `op`.
+priv fn check_op(op: str, target: Target, chain: str) fails { CcError } {
+    let cuda_only = op.starts_with("ldmatrix_") || op.starts_with("mma_") || op.starts_with("cp_async")
+    let rocm_only = op.starts_with("wmma_")
+    if target is .Rocm && cuda_only || !(target is .Rocm) && rocm_only {
+        fail CcError { msg: "${target.triple()} has no $op: $chain. Give the kernel a cuda_ or rocm_ prefix" }
+    }
+}
+
+/// Defines operation `op` as a call to the Blood function `soft`.
+priv fn soft_op(op: str, declare: str, soft: str) -> str fails { CcError } {
+    let h = parse_header(declare)?
+    let params: Vec<str> = []
+    for i in 0..h.params.len() {
+        params.push("${leading_type(h.params[i])} %a$i")
+    }
+    let args = std.text.join(params, ", ")
+    "define internal ${h.ret} @$op($args) alwaysinline convergent nounwind {\n  %r = call ${h.ret} @$soft($args)\n  ret ${h.ret} %r\n}"
+}
+
+/// The device entry point of `k`: it passes its parameters to the Blood function, pointers as
+/// integers.
+priv fn push_entry(k: KernelSig, f: IrFn, target: Target, mut out: IrText) fails { CcError } {
+    if f.params.len() != k.params.len() {
+        fail CcError { msg: "${k.path} has ${k.params.len()} parameters in Blood and ${f.params.len()} in its IR" }
+    }
+    let params: Vec<str> = []
+    let args: Vec<str> = []
+    let casts: Vec<str> = []
+    for i in 0..k.params.len() {
+        let kind = k.params[i].kind
+        if leading_type(f.params[i]) != kind.llvm() {
+            fail CcError { msg: "${k.path}: parameter ${k.params[i].name} is ${f.params[i]} in the IR" }
+        }
+        if kind == .Ptr {
+            params.push("ptr addrspace(1) %p$i")
+            casts.push("  %a$i = ptrtoint ptr addrspace(1) %p$i to i64")
+            args.push("i64 %a$i")
+        } else {
+            params.push("${kind.llvm()} %p$i")
+            args.push("${kind.llvm()} %p$i")
+        }
+    }
+    let convention = if target is .Rocm { "amdgpu_kernel" } else { "ptx_kernel" }
+    out.line("define $convention void @${k.entry}(${std.text.join(params, ", ")}) convergent nounwind {")
+    for c in casts {
+        out.line(c)
+    }
+    let result = if f.ret == "void" { "  " } else { "  %r = " }
+    out.line("${result}call ${f.ret} @${f.symbol}(${std.text.join(args, ", ")})")
+    out.line("  ret void")
+    out.line("}")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Step 3: directives and address spaces
+// ---------------------------------------------------------------------------------------------
+
+/// The memory an address is in. `Loaded` came out of memory as a `u64`: a global pointer if it is
+/// used as an address by itself, and just an integer when it is added to one.
+const SPACE_GLOBAL: u8 = 1
+const SPACE_SHARED: u8 = 2
+const SPACE_LOADED: u8 = 4
+
+/// Address spaces of a function's values, joined over everything that flows into them.
+priv struct Spaces {
+    at: Map<str, u8>
+    changed: bool
+}
+
+priv fn Spaces.of(s: Spaces, name: str) -> u8 {
+    s.at.lookup(name) ?? 0
+}
+
+priv fn Spaces.join(mut s: Spaces, name: str, add: u8) {
+    let old = Spaces.of(s, name)
+    if old | add != old {
+        s.at.insert(name.clone(), old | add)
+        s.changed = true
+    }
+}
+
+/// An instruction: its result (or ""), its opcode and the rest of the line.
+priv struct Inst {
+    result: str
+    op: str
+    rest: str
+}
+
+priv fn parse_inst(line: str) -> Inst {
+    let t = line.trim()
+    let result = ""
+    if t.starts_with("%") {
+        let end = ident_end(t, 1)
+        result = t[..end].clone()
+        t = t[end..].trim()
+        if t.starts_with("=") {
+            t = t[1..].trim()
+        }
+    }
+    while t.starts_with("tail ") || t.starts_with("musttail ") || t.starts_with("notail ") {
+        t = t[(t.find(" ") ?? 0)..].trim()
+    }
+    let end = t.find(" ") ?? t.len()
+    Inst { result, op: t[..end].clone(), rest: t[end..].trim() }
+}
+
+/// The arguments of the call to `name` in `line`, each as `type attributes value`.
+pub fn call_args(line: str, name: str) -> Vec<str> fails { CcError } {
+    let open = line.find("@$name(") ?? fail CcError { msg: "no call to $name in: $line" }
+    let at = open + name.len() + 1
+    let .Some(close) = matching_close(line, at) else { fail CcError { msg: "unclosed call: $line" } }
+    split_top(line[at + 1..close])
+}
+
+/// Where each value of a kernel's body points. Stack slots that survived `opt` take the space of
+/// what is stored in them.
+priv fn spaces_of(body: Vec<str>) -> Map<str, u8> {
+    let s = Spaces { at: Map.new(), changed: true }
+    let insts: Vec<Inst> = []
+    for line in body {
+        if label_of(line) is .None {
+            insts.push(parse_inst(line))
+        }
+    }
+    while s.changed {
+        s.changed = false
+        for i in insts {
+            if i.op == "store" {
+                let parts = split_top(i.rest)
+                if parts.len() >= 2 {
+                    let value = Spaces.of(s, last_word(parts[0]))
+                    Spaces.join(mut s, last_word(parts[1]), value)
+                }
+                continue
+            }
+            if i.result == "" {
+                continue
+            }
+            let add: u8 = 0
+            match i.op {
+                "ptrtoint" if i.rest.starts_with("ptr addrspace(1)") => add = SPACE_GLOBAL,
+                "icmp" | "fcmp" => {}
+                "call" => {
+                    match callee("call ${i.rest}") ?? "" {
+                        "__tusk_gpu_smem_alloc" | "__tusk_gpu_smem_dynamic" => add = SPACE_SHARED,
+                        "__tusk_gpu_ld_u64" => add = SPACE_LOADED,
+                        _ => {}
+                    }
+                }
+                _ => {
+                    for span in names_in(i.rest, '%') {
+                        add |= Spaces.of(s, i.rest[span.0..span.1])
+                    }
+                    // A pointer into a stack slot shares the slot's space both ways.
+                    if i.op == "getelementptr" || i.op == "addrspacecast" {
+                        for span in names_in(i.rest, '%') {
+                            let base = i.rest[span.0..span.1].clone()
+                            if !base.starts_with("%S_") {
+                                let own = Spaces.of(s, i.result)
+                                Spaces.join(mut s, base, own)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            Spaces.join(mut s, i.result, add)
+        }
+    }
+    s.at
+}
+
+/// The first argument's memory for the operations that take a `u64` address first.
+priv fn takes_address(op: str) -> bool {
+    op.starts_with("ld_") || op.starts_with("st_") || op.starts_with("ld4_") || op.starts_with("st4_") || op.starts_with("st2_")
+}
+
+/// The value of a constant `i32` argument.
+priv fn const_i32(arg: str, what: str, kernel: str) -> i64 fails { CcError } {
+    std.text.parse_i64(last_word(arg)) catch {
+        std.Malformed { .. } => fail CcError { msg: "$kernel: $what must be a compile-time constant, not ${last_word(arg)}" },
+        std.Overflow { .. } => fail CcError { msg: "$kernel: $what is too large" },
+    }
+}
+
+/// A kernel after its directives have been taken out.
+pub struct LoweredKernel {
+    pub name: str
+    pub max_threads: Option<i64>
+    pub min_blocks: Option<i64>
+    /// Bytes of each static shared array, by slot.
+    pub smem: Map<i64, i64>
+    pub uses_dynamic_smem: bool
+    pub body: Vec<str>
+}
+
+/// The symbol of a kernel's static shared array.
+pub fn smem_symbol(kernel: str, slot: i64) -> str {
+    "__tusk_smem_${kernel}_$slot"
+}
+
+/// Takes the directives out of an inlined kernel body and gives each memory access its address
+/// space.
+pub fn lower_kernel_body(kernel: str, body: Vec<str>) -> LoweredKernel fails { CcError } {
+    let spaces = spaces_of(body)
+    let k = LoweredKernel {
+        name: kernel.clone(),
+        max_threads: .None,
+        min_blocks: .None,
+        smem: Map.new(),
+        uses_dynamic_smem: false,
+        body: [],
+    }
+    for line in body {
+        let name = callee(line) ?? ""
+        if !name.starts_with(OP_PREFIX) {
+            if name.starts_with("blood$$") {
+                fail CcError { msg: "$kernel: ${readable(name)} calls itself; device code cannot recurse" }
+            }
+            k.body.push(line.clone())
+            continue
+        }
+        let op = name[OP_PREFIX.len()..]
+        let args = call_args(line, name)?
+        let inst = parse_inst(line)
+        match op {
+            "launch_bounds" => {
+                let threads = const_i32(args[0], "launch_bounds max_threads", kernel)?
+                let blocks = const_i32(args[1], "launch_bounds min_blocks", kernel)?
+                if threads < 1 || blocks < 1 {
+                    fail CcError { msg: "$kernel: launch_bounds($threads, $blocks) must be positive" }
+                }
+                let bounds: (Option<i64>, Option<i64>) = (.Some(threads), .Some(blocks))
+                if !(k.max_threads is .None) && (k.max_threads, k.min_blocks) != bounds {
+                    fail CcError { msg: "$kernel calls launch_bounds twice with different bounds" }
+                }
+                k.max_threads = .Some(threads)
+                k.min_blocks = .Some(blocks)
+            }
+            "smem_alloc" => {
+                let slot = const_i32(args[0], "smem_alloc slot", kernel)?
+                let bytes = const_i32(args[1], "smem_alloc bytes", kernel)?
+                if slot < 0 || bytes < 1 {
+                    fail CcError { msg: "$kernel: smem_alloc($slot, $bytes) needs a slot from 0 and a size from 1" }
+                }
+                if k.smem.lookup(slot) is .Some(old) {
+                    if old != bytes {
+                        fail CcError { msg: "$kernel: shared array $slot has two sizes, $old and $bytes bytes" }
+                    }
+                } else {
+                    k.smem.insert(slot, bytes)
+                }
+                if inst.result != "" {
+                    k.body.push("  ${inst.result} = ptrtoint ptr addrspace(3) @${smem_symbol(kernel, slot)} to i64")
+                }
+            }
+            "smem_dynamic" => {
+                k.uses_dynamic_smem = true
+                if inst.result != "" {
+                    k.body.push("  ${inst.result} = ptrtoint ptr addrspace(3) @__tusk_smem_dynamic to i64")
+                }
+            }
+            "unroll" => {}
+            _ if takes_address(op) => {
+                let space = spaces.lookup(last_word(args[0])) ?? 0
+                if space & SPACE_SHARED != 0 && space & SPACE_GLOBAL != 0 {
+                    fail CcError { msg: "$kernel: an address given to $op can be global or shared memory; each access must use one of them" }
+                }
+                let suffix = if space & SPACE_SHARED != 0 { "shared" } else { "global" }
+                k.body.push(line.replace("@$name(", "@$name.$suffix("))
+            }
+            _ => {
+                let wants: Option<(str, u8, str)> = match op {
+                    "ldmatrix_x2" | "ldmatrix_x2_trans" => .Some((args[0].clone(), SPACE_GLOBAL, "shared")),
+                    "smem_to_u32" => .Some((args[0].clone(), SPACE_GLOBAL, "shared")),
+                    "cp_async16" => .Some((args[1].clone(), SPACE_SHARED, "global")),
+                    _ => .None,
+                }
+                if wants is .Some((arg, wrong, name_of)) {
+                    if (spaces.lookup(last_word(arg)) ?? 0) & wrong != 0 {
+                        fail CcError { msg: "$kernel: $op needs a $name_of address there" }
+                    }
+                }
+                k.body.push(line.clone())
+            }
+        }
+    }
+    k
+}
+
+/// The function attributes that carry a kernel's launch bounds.
+priv fn bound_attributes(k: LoweredKernel, target: Target) -> str {
+    let .Some(threads) = k.max_threads else {
+        // ROCm needs a limit to size its registers for; HIP's own default is 1024.
+        return if target is .Rocm { " \"amdgpu-flat-work-group-size\"=\"1,1024\"" } else { "" }
+    }
+    if target is .Rocm {
+        return " \"amdgpu-flat-work-group-size\"=\"1,$threads\""
+    }
+    " \"nvvm.maxntid\"=\"$threads\" \"nvvm.minctasm\"=\"${k.min_blocks ?? 1}\""
+}
+
+/// Lowers every kernel in `text`, `opt`'s output for a `device_module`, and defines the device
+/// operations they use.
+pub fn lower_kernels(text: str, target: Target) -> str fails { CcError } {
+    let lines = text.lines()
+    let out = IrText.new()
+    let ops: Vec<str> = []
+    let dynamic = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let line: view str = lines[i]
+        i += 1
+        if line.starts_with("declare ") && (line.contains("@$OP_PREFIX") || line.contains("@__tusk_trap(")) {
+            continue
+        }
+        if !line.starts_with("define ") {
+            out.line(line)
+            continue
+        }
+        let h = parse_header(line)?
+        if !line.contains("ptx_kernel ") && !line.contains("amdgpu_kernel ") {
+            fail CcError { msg: "${readable(h.symbol)} calls itself; device code cannot recurse" }
+        }
+        let body: Vec<str> = []
+        while i < lines.len() && lines[i] != "}" {
+            body.push(lines[i].clone())
+            i += 1
+        }
+        i += 1
+        let k = lower_kernel_body(h.symbol, body)?
+        dynamic = dynamic || k.uses_dynamic_smem
+        for slot in k.smem.keys_view() {
+            // Rounded up, so arrays that follow it stay 16-byte aligned in the launch's total too.
+            let bytes = ((k.smem.lookup(slot) ?? 0) + 15) / 16 * 16
+            out.line("@${smem_symbol(h.symbol, slot)} = internal addrspace(3) global [$bytes x i8] undef, align 16")
+        }
+        let open = line.len() - 1
+        out.line("${line[..open].trim_end()}${bound_attributes(k, target)} {")
+        for b in k.body {
+            out.line(b)
+            for span in names_in(b, '@') {
+                let name = b[span.0 + 1..span.1].clone()
+                if name.starts_with(OP_PREFIX) && !ops.contains(name) {
+                    ops.push(name)
+                }
+            }
+        }
+        out.line("}")
+    }
+    if dynamic {
+        out.line("@__tusk_smem_dynamic = external addrspace(3) global [0 x i8], align 16")
+    }
+    let rt = match target {
+        .Cuda { fp8 } => nvptx_runtime(ops, fp8)?,
+        .Rocm => amdgpu_runtime(ops)?,
+    }
+    out.line(rt)
+    let module = out.finish()
+    module.push(missing_declares(module))
+    module
+}
+
+/// Declarations for the intrinsics and libdevice functions `text` calls and does not declare.
+priv fn missing_declares(text: str) -> str {
+    let out = ""
+    let seen: Set<str> = Set.new()
+    for line in text.lines() {
+        if line.starts_with("declare ") {
+            seen.insert(line[(line.find("@") ?? 0)..(line.find("(") ?? 0)].clone())
+        }
+    }
+    for line in text.lines() {
+        let names = names_in(line, '@')
+        if line.starts_with("d") || names.len() == 0 {
+            continue
+        }
+        let (start, end) = names[0]
+        let name = line[start..end].clone()
+        if !(name.starts_with("@llvm.") || name.starts_with("@__nv_")) || !seen.insert(name.clone()) {
+            continue
+        }
+        let types: Vec<str> = []
+        for a in call_args(line, name[1..]) catch { CcError { .. } => [] } {
+            types.push(leading_type(a))
+        }
+        let ret = leading_type(line[(line.find("call ") ?? 0) + 5..])
+        out.push("declare $ret $name(${std.text.join(types, ", ")})\n")
+    }
+    out
+}

@@ -1,0 +1,471 @@
+/// The `tusk` command line: subcommands, flags, their `TUSK_*` environment defaults and the help.
+namespace tusk
+
+pub const TUSK_VERSION: str = "0.4.0"
+
+/// Why the command line did not produce a command.
+@derive(Eq, Show)
+pub struct CliError {
+    /// What was wrong, or "" when the help or the version was asked for.
+    pub msg: str
+    /// Print `cli_usage()`: help was asked for (`msg` is empty) or no subcommand was given.
+    pub show_help: bool = false
+    /// Print `TUSK_VERSION`.
+    pub show_version: bool = false
+}
+
+/// How the decoder's linear layers are quantized.
+@derive(Copy, Eq, Show)
+pub enum QuantArg {
+    Fp8
+    Int8
+    Bf16
+}
+
+/// The engine settings that `serve`, `ask`, `bench` and `verify` share.
+@derive(Eq, Show)
+pub struct EngineCliConfig {
+    /// Model directory or HuggingFace repo ID.
+    pub model_spec: str
+    pub device_id: i32
+    pub quant: QuantArg
+    /// Whether `embed_tokens` stays on the CPU; `None` decides by free VRAM.
+    pub cpu_embed_override: Option<bool>
+    pub load_vision: bool
+    /// Fraction of total GPU VRAM pre-allocated to this instance.
+    pub gpu_memory_utilization: f64
+    /// Maximum tokens in the prefix plus its single longest suffix branch.
+    pub max_branch_tokens: u64
+    /// Maximum packed suffix tokens per GPU micro-batch, at least 64.
+    pub max_batch_suffix_tokens: u64
+    /// Maximum tokens across the prefix and all suffix branches of one request.
+    pub max_request_tokens: u64
+    /// Cap on cached prefixes in MiB; `None` uses the whole slab and 0 disables retention.
+    pub prefix_cache_mb: Option<u64>
+    pub media_root: Option<str>
+    pub allow_local_paths: bool
+    pub allow_remote_media: bool
+    pub max_image_bytes: u64
+    pub calibration_path: Option<str>
+    pub fork_mode: ForkMode
+}
+
+@derive(Eq, Show)
+pub enum CliCommand {
+    Serve {
+        engine: EngineCliConfig
+        host: str
+        port: u16
+        model_name: Option<str>
+        aliases: Vec<str>
+        debias: u64
+        max_batch_requests: u64
+    }
+    /// `input` is a path, or "-" for stdin.
+    Ask { engine: EngineCliConfig, input: str, debias: u64, debug: bool }
+    Bench { engine: EngineCliConfig, iters: u64, warmup: u64, no_vision_bench: bool }
+    Verify { engine: EngineCliConfig, oracle: Option<str>, max_logit_tol: f64, max_prob_tol: f64 }
+    TuneGemm { device: i32, out: Option<str> }
+}
+
+/// Every environment variable that supplies a default.
+const CLI_ENV_VARS: [str; 18] = [
+    "TUSK_MODEL",
+    "TUSK_DEVICE",
+    "TUSK_QUANT",
+    "TUSK_GPU_MEMORY_UTILIZATION",
+    "TUSK_MAX_BRANCH_TOKENS",
+    "TUSK_MAX_BATCH_SUFFIX_TOKENS",
+    "TUSK_MAX_REQUEST_TOKENS",
+    "TUSK_PREFIX_CACHE_MB",
+    "TUSK_MEDIA_ROOT",
+    "TUSK_ALLOW_REMOTE_MEDIA",
+    "TUSK_MAX_IMAGE_BYTES",
+    "TUSK_CALIBRATION",
+    "TUSK_FORK_MODE",
+    "TUSK_HOST",
+    "TUSK_PORT",
+    "TUSK_MODEL_NAME",
+    "TUSK_DEBIAS",
+    "TUSK_MAX_BATCH_REQUESTS",
+]
+
+const ENGINE_SWITCHES: [str; 5] = [
+    "--cpu-embed", "--gpu-embed", "--no-vision", "--allow-local-paths", "--allow-remote-media",
+]
+
+const ENGINE_OPTIONS: [str; 12] = [
+    "--model",
+    "--device",
+    "--quant",
+    "--gpu-memory-utilization",
+    "--max-branch-tokens",
+    "--max-batch-suffix-tokens",
+    "--max-request-tokens",
+    "--prefix-cache-mb",
+    "--media-root",
+    "--max-image-bytes",
+    "--calibration",
+    "--fork-mode",
+]
+
+/// The flags one subcommand accepts.
+priv struct CliShape {
+    /// Whether it also takes the engine flags.
+    engine: bool
+    /// Its own flags without a value.
+    switches: Vec<str>
+    /// Its own flags with a value.
+    options: Vec<str>
+    /// Whether it takes the `INPUT` operand.
+    input: bool = false
+}
+
+priv fn cli_shape(command: str) -> Option<CliShape> {
+    match command {
+        "serve" => .Some(CliShape {
+            engine: true,
+            switches: [],
+            options: ["--host", "--port", "--model-name", "--alias", "--debias", "--max-batch-requests"],
+        }),
+        "ask" => .Some(CliShape { engine: true, switches: ["--debug"], options: ["--debias"], input: true }),
+        "bench" => .Some(CliShape {
+            engine: true,
+            switches: ["--no-vision-bench"],
+            options: ["--iters", "--warmup"],
+        }),
+        "verify" => .Some(CliShape {
+            engine: true,
+            switches: [],
+            options: ["--oracle", "--max-logit-tol", "--max-prob-tol"],
+        }),
+        "tune-gemm" => .Some(CliShape { engine: false, switches: [], options: ["--device", "--out"] }),
+        _ => .None,
+    }
+}
+
+priv fn CliShape.has_switch(s: CliShape, flag: str) -> bool {
+    s.switches.contains(flag) || (s.engine && std.slice.any(ENGINE_SWITCHES, { f => f == flag }))
+}
+
+priv fn CliShape.has_option(s: CliShape, flag: str) -> bool {
+    s.options.contains(flag) || (s.engine && std.slice.any(ENGINE_OPTIONS, { f => f == flag }))
+}
+
+/// A subcommand's arguments split into flags and operands, with the environment behind them.
+priv struct CliMatches {
+    env: Map<str, str>
+    switches: Set<str>
+    options: Map<str, str>
+    aliases: Vec<str>
+    input: Option<str>
+}
+
+/// A setting's text and the flag or variable it came from.
+priv struct CliSetting {
+    text: str
+    origin: str
+}
+
+priv fn cli_scan(shape: CliShape, args: [str], env: Map<str, str>) -> CliMatches fails { CliError } {
+    let m = CliMatches {
+        env: env.clone(),
+        switches: Set.new(),
+        options: Map.new(),
+        aliases: [],
+        input: .None,
+    }
+    let only_operands = false
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i].clone()
+        i += 1
+        if only_operands || arg == "-" || !arg.starts_with("-") {
+            if !shape.input || m.input.is_some() { fail CliError { msg: "unexpected argument '$arg'" } }
+            m.input = .Some(arg)
+            continue
+        }
+        if arg == "--" {
+            only_operands = true
+            continue
+        }
+        if cli_info_request(arg) is .Some(info) { fail info }
+
+        let equals = (try arg.find("=")).ok()
+        let flag = arg[0..equals ?? arg.len()].clone()
+        if shape.has_switch(flag) {
+            if equals.is_some() { fail CliError { msg: "$flag does not take a value" } }
+            if !m.switches.insert(flag.clone()) { fail cli_repeated(flag) }
+            continue
+        }
+        if !shape.has_option(flag) { fail CliError { msg: "unexpected argument '$flag'" } }
+        let value = if equals is .Some(at) {
+            arg[at + 1..].clone()
+        } else if i < args.len && (args[i] == "-" || !args[i].starts_with("-")) {
+            i += 1
+            args[i - 1].clone()
+        } else {
+            fail CliError { msg: "$flag needs a value (write $flag=VALUE if it starts with '-')" }
+        }
+        if flag == "--alias" {
+            for name in value.split(",") { m.aliases.push(name.clone()) }
+        } else {
+            if m.options.contains(flag) { fail cli_repeated(flag) }
+            m.options.insert(flag.clone(), value)
+        }
+    }
+    m
+}
+
+priv fn cli_repeated(flag: str) -> CliError { CliError { msg: "$flag was given more than once" } }
+
+/// The help or version request that `arg` makes, if it is one.
+priv fn cli_info_request(arg: str) -> Option<CliError> {
+    match arg {
+        "-h" | "--help" => .Some(CliError { msg: "", show_help: true }),
+        "-V" | "--version" => .Some(CliError { msg: "", show_version: true }),
+        _ => .None,
+    }
+}
+
+/// `flag`'s value, else that of the environment variable `variable` ("" for none).
+priv fn CliMatches.setting(m: CliMatches, flag: str, variable: str) -> Option<CliSetting> {
+    if m.options.lookup(flag) is .Some(text) { return .Some(CliSetting { text, origin: flag.clone() }) }
+    if m.env.lookup(variable) is .Some(text) { return .Some(CliSetting { text, origin: variable.clone() }) }
+    .None
+}
+
+priv fn CliSetting.invalid(s: CliSetting, want: str) -> CliError {
+    CliError { msg: "invalid value '${s.text}' for ${s.origin}: expected $want" }
+}
+
+priv fn CliMatches.text(m: CliMatches, flag: str, variable: str) -> Option<str> {
+    let .Some(s) = m.setting(flag, variable) else { return .None }
+    .Some(s.text.clone())
+}
+
+/// Like `text`, for a path, which cannot be empty.
+priv fn CliMatches.path(m: CliMatches, flag: str, variable: str) -> Option<str> fails { CliError } {
+    let .Some(s) = m.setting(flag, variable) else { return .None }
+    if s.text.is_empty() { fail s.invalid("a path") }
+    .Some(s.text.clone())
+}
+
+priv fn CliMatches.count(m: CliMatches, flag: str, variable: str) -> Option<u64> fails { CliError } {
+    let .Some(s) = m.setting(flag, variable) else { return .None }
+    .Some(std.num.parse_u64(s.text) catch { _ => fail s.invalid("a non-negative integer") })
+}
+
+priv fn CliMatches.float(m: CliMatches, flag: str, variable: str) -> Option<f64> fails { CliError } {
+    let .Some(s) = m.setting(flag, variable) else { return .None }
+    .Some(std.num.parse_f64(s.text) catch { _ => fail s.invalid("a number") })
+}
+
+priv fn CliMatches.device(m: CliMatches) -> i32 fails { CliError } {
+    let .Some(s) = m.setting("--device", "TUSK_DEVICE") else { return 0 }
+    let id = std.num.parse_i64(s.text) catch { _ => fail s.invalid("a 32-bit integer") }
+    if id < std.i32.MIN.to_i64() || id > std.i32.MAX.to_i64() { fail s.invalid("a 32-bit integer") }
+    id.to_i32()
+}
+
+priv fn CliMatches.port(m: CliMatches) -> u16 fails { CliError } {
+    let .Some(s) = m.setting("--port", "TUSK_PORT") else { return 8000 }
+    let port = std.num.parse_u64(s.text) catch { _ => fail s.invalid("a port in 0..=65535") }
+    if port > 65_535 { fail s.invalid("a port in 0..=65535") }
+    port.to_u16()
+}
+
+priv fn CliMatches.quant(m: CliMatches) -> QuantArg fails { CliError } {
+    let .Some(s) = m.setting("--quant", "TUSK_QUANT") else { return .Int8 }
+    match s.text {
+        "fp8" => .Fp8,
+        "int8" => .Int8,
+        "bf16" => .Bf16,
+        _ => fail s.invalid("fp8, int8 or bf16"),
+    }
+}
+
+priv fn CliMatches.fork_mode(m: CliMatches) -> ForkMode fails { CliError } {
+    let .Some(s) = m.setting("--fork-mode", "TUSK_FORK_MODE") else { return .Auto }
+    match s.text {
+        "auto" => .Auto,
+        "batched" => .Batched,
+        "sequential" => .Sequential,
+        _ => fail s.invalid("auto, batched or sequential"),
+    }
+}
+
+priv fn CliMatches.allow_remote_media(m: CliMatches) -> bool fails { CliError } {
+    if m.switches.contains("--allow-remote-media") { return true }
+    let .Some(s) = m.setting("", "TUSK_ALLOW_REMOTE_MEDIA") else { return false }
+    match s.text {
+        "true" => true,
+        "false" => false,
+        _ => fail s.invalid("true or false"),
+    }
+}
+
+priv fn CliMatches.engine(m: CliMatches) -> EngineCliConfig fails { CliError } {
+    let cpu_embed = m.switches.contains("--cpu-embed")
+    let gpu_embed = m.switches.contains("--gpu-embed")
+    if cpu_embed && gpu_embed { fail CliError { msg: "--cpu-embed cannot be used with --gpu-embed" } }
+    let max_branch_tokens = m.count("--max-branch-tokens", "TUSK_MAX_BRANCH_TOKENS")? ?? 16_384
+    let max_batch_suffix_tokens = m.count("--max-batch-suffix-tokens", "TUSK_MAX_BATCH_SUFFIX_TOKENS")?
+        ?? std.num.min(8192, max_branch_tokens)
+    EngineCliConfig {
+        model_spec: m.text("--model", "TUSK_MODEL") ?? "baselabs/elephant-1",
+        device_id: m.device()?,
+        quant: m.quant()?,
+        cpu_embed_override: if cpu_embed || gpu_embed { .Some(cpu_embed) } else { .None },
+        load_vision: !m.switches.contains("--no-vision"),
+        gpu_memory_utilization: m.float("--gpu-memory-utilization", "TUSK_GPU_MEMORY_UTILIZATION")? ?? 0.90,
+        max_branch_tokens,
+        max_batch_suffix_tokens: std.num.max(max_batch_suffix_tokens, 64),
+        max_request_tokens: m.count("--max-request-tokens", "TUSK_MAX_REQUEST_TOKENS")? ?? 65_536,
+        prefix_cache_mb: m.count("--prefix-cache-mb", "TUSK_PREFIX_CACHE_MB")?,
+        media_root: m.path("--media-root", "TUSK_MEDIA_ROOT")?,
+        allow_local_paths: m.switches.contains("--allow-local-paths"),
+        allow_remote_media: m.allow_remote_media()?,
+        max_image_bytes: m.count("--max-image-bytes", "TUSK_MAX_IMAGE_BYTES")? ?? 33_554_432,
+        calibration_path: m.path("--calibration", "TUSK_CALIBRATION")?,
+        fork_mode: m.fork_mode()?,
+    }
+}
+
+/// The command that `args` (without the program name) and the process environment ask for.
+pub fn parse_cli(args: [str]) -> CliCommand needs { std.sys.Env } fails { CliError } {
+    let env: Map<str, str> = Map.new()
+    for name in CLI_ENV_VARS {
+        if std.sys.Env.var(name) is .Some(value) { env.insert(name.clone(), value) }
+    }
+    parse_cli_with_env(args, env)?
+}
+
+/// `parse_cli` with `env` as the environment. A flag overrides its variable, and a variable is read
+/// only by the subcommands that use it.
+pub fn parse_cli_with_env(args: [str], env: Map<str, str>) -> CliCommand fails { CliError } {
+    if args.len == 0 { fail CliError { msg: "a subcommand is required", show_help: true } }
+    let command = args[0].clone()
+    if cli_info_request(command) is .Some(info) { fail info }
+    if command == "help" { fail CliError { msg: "", show_help: true } }
+    let .Some(shape) = cli_shape(command) else {
+        let what = if command.starts_with("-") { "unexpected argument" } else { "unrecognized subcommand" }
+        fail CliError { msg: "$what '$command'" }
+    }
+    let m = cli_scan(shape, args[1..], env)?
+    match command {
+        "serve" => .Serve {
+            engine: m.engine()?,
+            host: m.text("--host", "TUSK_HOST") ?? "0.0.0.0",
+            port: m.port()?,
+            model_name: m.text("--model-name", "TUSK_MODEL_NAME"),
+            aliases: m.aliases.clone(),
+            debias: m.count("--debias", "TUSK_DEBIAS")? ?? 1,
+            max_batch_requests: m.count("--max-batch-requests", "TUSK_MAX_BATCH_REQUESTS")? ?? 32,
+        },
+        "ask" => .Ask {
+            engine: m.engine()?,
+            input: m.input.clone() ?? fail CliError { msg: "ask needs INPUT: a request file, or '-' for stdin" },
+            debias: m.count("--debias", "")? ?? 1,
+            debug: m.switches.contains("--debug"),
+        },
+        "bench" => .Bench {
+            engine: m.engine()?,
+            iters: m.count("--iters", "")? ?? 10,
+            warmup: m.count("--warmup", "")? ?? 2,
+            no_vision_bench: m.switches.contains("--no-vision-bench"),
+        },
+        "verify" => .Verify {
+            engine: m.engine()?,
+            oracle: m.path("--oracle", "")?,
+            max_logit_tol: m.float("--max-logit-tol", "")? ?? 0.25,
+            max_prob_tol: m.float("--max-prob-tol", "")? ?? 0.03,
+        },
+        _ => .TuneGemm { device: m.device()?, out: m.path("--out", "")? },
+    }
+}
+
+/// The help text for `tusk --help`, ending in a newline.
+pub fn cli_usage() -> str {
+    """
+    tusk $TUSK_VERSION
+    Dedicated GPU inference engine for baselabs/joey-1, elephant-1, and mammoth-1
+
+    Usage: tusk <COMMAND> [OPTIONS]
+
+    Commands:
+      serve        Serve the /v1/systemone HTTP API with continuous batching & prefix caching
+      ask <INPUT>  Run a single SystemOne JSON request from a file or stdin ('-')
+      bench        Run latency, prefix-cache, and multi-question scaling benchmarks
+      verify       Run end-to-end correctness checks (prefix cache, batching, vision, oracle)
+      tune-gemm    Time every W8A8 GEMM variant on this GPU and cache the fastest choices
+
+    Engine options (serve, ask, bench, verify):
+      --model <MODEL>                  Model directory or HuggingFace repo ID
+                                       [env: TUSK_MODEL] [default: baselabs/elephant-1]
+      --device <N>                     GPU device index [env: TUSK_DEVICE] [default: 0]
+      --quant <MODE>                   int8 (most accurate quantized mode), fp8, or bf16
+                                       (unquantized; needs a ~16 GiB GPU)
+                                       [env: TUSK_QUANT] [default: int8]
+      --cpu-embed                      Keep embed_tokens on the CPU (saves ~1.9 GiB VRAM,
+                                       automatic on <=14 GiB free)
+      --gpu-embed                      Force embed_tokens onto GPU VRAM
+      --no-vision                      Skip loading the vision tower (saves ~0.85 GiB VRAM)
+      --gpu-memory-utilization <F>     Fraction of total VRAM pre-allocated to this instance
+                                       [env: TUSK_GPU_MEMORY_UTILIZATION] [default: 0.9]
+      --max-branch-tokens <N>          Maximum tokens in prefix + longest suffix branch
+                                       [env: TUSK_MAX_BRANCH_TOKENS] [default: 16384]
+      --max-batch-suffix-tokens <N>    Maximum packed suffix tokens per GPU micro-batch
+                                       [env: TUSK_MAX_BATCH_SUFFIX_TOKENS]
+                                       [default: min(8192, max-branch-tokens)]
+      --max-request-tokens <N>         Maximum tokens across prefix + all branches of a request
+                                       [env: TUSK_MAX_REQUEST_TOKENS] [default: 65536]
+      --prefix-cache-mb <N>            Cap on cached prefixes in MiB; 0 disables retention
+                                       [env: TUSK_PREFIX_CACHE_MB] [default: the whole slab]
+      --media-root <DIR>               Root directory for local media paths
+                                       [env: TUSK_MEDIA_ROOT]
+      --allow-local-paths              Allow local image paths outside --media-root
+      --allow-remote-media             Allow fetching http(s) image URLs (public addresses only)
+                                       [env: TUSK_ALLOW_REMOTE_MEDIA=true|false]
+      --max-image-bytes <N>            Maximum encoded size of one image in bytes
+                                       [env: TUSK_MAX_IMAGE_BYTES] [default: 33554432]
+      --calibration <FILE>             calibration.json with temperatures
+                                       [env: TUSK_CALIBRATION] [default: next to the weights]
+      --fork-mode <MODE>               auto (measured at startup), batched, or sequential
+                                       [env: TUSK_FORK_MODE] [default: auto]
+
+    Serve options:
+      --host <HOST>                    Bind address [env: TUSK_HOST] [default: 0.0.0.0]
+      --port <PORT>                    Bind port [env: TUSK_PORT] [default: 8000]
+      --model-name <NAME>              Model name reported in responses
+                                       [env: TUSK_MODEL_NAME] [default: --model]
+      --alias <NAME>[,<NAME>...]       Additional accepted model names (repeatable)
+      --debias <N>                     Default cyclic option-order debiasing shifts (1 = off)
+                                       [env: TUSK_DEBIAS] [default: 1]
+      --max-batch-requests <N>         Maximum concurrent requests coalesced per GPU step
+                                       [env: TUSK_MAX_BATCH_REQUESTS] [default: 32]
+
+    Ask options:
+      --debias <N>                     Cyclic debiasing shifts [default: 1]
+      --debug                          Include slot logits, allowed_token_mass, and timings
+
+    Bench options:
+      --iters <N>                      Timed iterations per case [default: 10]
+      --warmup <N>                     Warmup iterations per case [default: 2]
+      --no-vision-bench                Skip the multimodal benchmark
+
+    Verify options:
+      --oracle <FILE>                  JSON oracle generated by scripts/ref_oracle.py
+      --max-logit-tol <F>              Maximum absolute slot logit error [default: 0.25]
+      --max-prob-tol <F>               Maximum absolute probability error [default: 0.03]
+
+    Tune-gemm options:
+      --device <N>                     GPU device index [env: TUSK_DEVICE] [default: 0]
+      --out <FILE>                     Write the table here instead of the per-device cache path
+
+    General options:
+      -h, --help                       Print help
+      -V, --version                    Print version
+
+    """
+}

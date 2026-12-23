@@ -1,0 +1,551 @@
+namespace tusk
+
+// The last test loads the real `baselabs/elephant-1` on CUDA device 0; it needs the checkpoint in the
+// Hugging Face cache and about 9 GiB of free VRAM. The others are plain arithmetic.
+
+priv const EGT_MODEL: str = "baselabs/elephant-1"
+
+// The shape of elephant-1's decoder.
+priv fn egt_config() -> ModelConfig {
+    let kinds: Vec<LayerType> = [if i % 4 == 3 { LayerType.FullAttention } else { LayerType.LinearAttention } for i in 0..32]
+    ModelConfig {
+        model_dir: "",
+        model_type: "qwen3_5",
+        text: TextConfig {
+            hidden_size: 4096,
+            intermediate_size: 12_288,
+            num_hidden_layers: 32,
+            num_attention_heads: 16,
+            num_key_value_heads: 4,
+            head_dim: 256,
+            vocab_size: 1000,
+            rms_norm_eps: 0.000001,
+            layer_types: kinds,
+            linear_conv_kernel_dim: 4,
+            linear_key_head_dim: 128,
+            linear_num_key_heads: 16,
+            linear_value_head_dim: 128,
+            linear_num_value_heads: 32,
+            attn_output_gate: true,
+            attention_bias: false,
+            partial_rotary_factor: 0.25,
+            rope_parameters: RopeParameters {
+                mrope_interleaved: true,
+                mrope_section: [11, 11, 10],
+                partial_rotary_factor: 0.25,
+                rope_theta: 10_000_000.0,
+                rope_type: "default",
+            },
+            eos_token_id: 0,
+            max_position_embeddings: 262_144,
+        },
+        vision: .None,
+        image_processor: ImageProcessorConfig {},
+        video_processor: VideoProcessorConfig {},
+        image_token_id: 1,
+        video_token_id: 2,
+        vision_start_token_id: 3,
+        vision_end_token_id: 4,
+        full_attention_mode: .Causal,
+        n_slots: 256,
+        calibration: CalibrationConfig.none(),
+    }
+}
+
+test "arena regions are aligned, disjoint where they coexist, and inside the arena" {
+    let c = egt_config()
+    for quant in [QuantMode.Bf16, QuantMode.Fp8, QuantMode.Int8] {
+        for t in [16u64, 48, 4096] {
+            let p = plan_arena(t, c.text, quant)
+            let phases: Vec<Vec<Region>> = [
+                [p.gdn_qkvz, p.gdn_q, p.gdn_k, p.gdn_v, p.gdn_z, p.gdn_a, p.gdn_b],
+                [p.attn_qkv_raw, p.attn_q, p.attn_gate, p.attn_k_suf, p.attn_v_suf],
+                [p.mlp_gate_up, p.mlp_mid],
+            ]
+            let longest: u64 = 0
+            for regions in phases {
+                let end: u64 = 0
+                for r in regions {
+                    assert r.off % 128 == 0 && r.off >= end
+                    end = r.off + r.len
+                }
+                longest = std.num.max(longest, align128_elems(end))
+            }
+            assert p.elems == longest
+            assert p.gdn_core.off == 0 && p.gdn_core.len <= p.gdn_qkvz.len
+            assert p.attn_out.off == 0 && p.attn_out.len <= p.attn_qkv_raw.len
+            assert (p.mlp_mid.len == 0) == (quant is .Fp8)
+        }
+    }
+}
+
+/// Bytes that `tokens` take in scratch memory and one prefix.
+priv fn egt_need(tokens: u64, limits: ScratchLimits, c: ModelConfig, layout: PrefixLayout) -> u64 {
+    scratch_vram_bytes(size_scratch(ScratchLimits { tokens, ..limits }, c)) + layout.bytes_for(tokens)
+}
+
+test "the largest token count that fits a budget" {
+    let c = egt_config()
+    let layout = PrefixLayout.from_dims(24, 8, 32, c.text.gdn_conv_dim(), 4, 256)
+    let limits = ScratchLimits {
+        tokens: 0, branches: MAX_MICROBATCH_BRANCHES, quant: .Int8, cpu_embed: true, has_vision: false, n_slots: 256,
+    }
+    let need = egt_need(1024, limits, c, layout)
+    assert max_fitting_branch_tokens(need, 16_384, limits, c, layout) == 1024
+    assert max_fitting_branch_tokens(need - 1, 16_384, limits, c, layout) == 960
+    assert max_fitting_branch_tokens(need, 512, limits, c, layout) == 512
+    assert max_fitting_branch_tokens(egt_need(64, limits, c, layout) - 1, 16_384, limits, c, layout) == 0
+}
+
+priv fn egt_choice(names: [str]) -> Question {
+    let criteria: Vec<(str, std.json.Value)> = [(n.clone(), std.json.Value.Null) for n in names]
+    .Choice { instructions: .None, criteria }
+}
+
+test "rotations average back onto the original options" {
+    let q = egt_choice(["a", "b", "c"])
+    let rendered: Vec<RenderedQuestion> = []
+    render_branches("q", q, 2, 256, mut rendered)?
+    assert rendered.len() == 2
+    assert rendered[1].labels == ["b", "c", "a"]
+    // Slot probabilities 0.5, 0.25, 0.25 for a, b, c; then 0.25, 0.25, 0.5 for b, c, a.
+    let (hi, lo) = ((2.0f64).ln(), 0.0f64)
+    let logits: Vec<Vec<f64>> = [[hi, lo, lo], [lo, lo, hi]]
+    let .Choice { choice, probabilities, .. } = merge_rotations(CalibrationConfig.none(), rendered, logits) else {
+        assert false
+        return
+    }
+    assert choice == "a"
+    assert (probabilities.get("a")? - 0.5).abs() < 0.00001
+    assert (probabilities.get("c")? - 0.25).abs() < 0.00001
+
+    // No more rotations than options, and 0 means 1.
+    for (debias, want) in [(0u64, 1u64), (3, 3), (9, 3)] {
+        let r: Vec<RenderedQuestion> = []
+        render_branches("q", q, debias, 256, mut r)?
+        assert r.len() == want
+    }
+}
+
+test "a choice with more options than slots is asked in chunks" {
+    let q = egt_choice(["a", "b", "c", "d", "e"])
+    let rendered: Vec<RenderedQuestion> = []
+    // Debiasing does not apply to chunks.
+    render_branches("q", q, 3, 4, mut rendered)?
+    assert is_chunked(q, 4) && !is_chunked(q, 5)
+    assert rendered.len() == 2
+    assert rendered[0].labels == ["a", "b", "c", NONE_OPTION]
+    assert rendered[1].labels == ["d", "e", NONE_OPTION]
+    // Chunk 1 gives its options 0.2, 0.2, 0.2 and none 0.4; chunk 2 gives 0.9, 0.05 and 0.05.
+    let logits: Vec<Vec<f64>> = [[0.0, 0.0, 0.0, (2.0f64).ln()], [(0.9f64).ln(), (0.05f64).ln(), (0.05f64).ln()]]
+    let .Choice { choice, probabilities, .. } = merge_chunks(CalibrationConfig.none(), rendered, logits) else {
+        assert false
+        return
+    }
+    assert choice == "d"
+    // Both chunks divide by the weights they keep, 0.6 + 0.95.
+    assert (probabilities.get("a")? - 0.2 / 1.55).abs() < 0.00001
+    assert (probabilities.get("d")? - 0.9 / 1.55).abs() < 0.00001
+
+    let taken = egt_choice(["a", "b", "c", "d", NONE_OPTION])
+    let refused = try render_branches("q", taken, 1, 4, mut rendered)
+    assert refused is .Err(_)
+}
+
+test "dump names pad their numbers" {
+    assert zero_pad(7, 2) == "07"
+    assert zero_pad(123, 2) == "123"
+}
+
+// ---------------------------------------------------------------------------------------------
+// The real model
+// ---------------------------------------------------------------------------------------------
+
+/// The largest difference between two equally shaped sets of logits; infinite when a pair is NaN.
+priv fn egt_max_diff(a: [Vec<f64>], b: [Vec<f64>]) -> f64 {
+    assert a.len() == b.len() && a.len() > 0
+    let worst: f64 = 0.0
+    for i in 0..a.len() {
+        assert a[i].len() == b[i].len() && a[i].len() > 0
+        for j in 0..a[i].len() {
+            let d = (a[i][j] - b[i][j]).abs()
+            if d.is_nan() { return std.f64.INFINITY }
+            worst = worst.max(d)
+        }
+    }
+    worst
+}
+
+/// The slot logits of question `qid` in a debug reply, one row per branch.
+priv fn egt_logits(r: DecisionReply, qid: str) -> Vec<Vec<f64>> fails { NotFound } {
+    let rows = r.meta.get("diagnostics")?.get(qid)?.get("slot_logits")?
+    let out: Vec<Vec<f64>> = []
+    for i in 0..rows.len() {
+        let row = rows.at(i)?
+        let cells: Vec<f64> = []
+        for j in 0..row.len() { cells.push(row.at(j)?.as_f64() ?? std.f64.NAN) }
+        out.push(cells)
+    }
+    out
+}
+
+priv fn egt_mass(r: DecisionReply, qid: str) -> f64 fails { NotFound } {
+    r.meta.get("diagnostics")?.get(qid)?.get("allowed_token_mass")?.as_f64() ?? std.f64.NAN
+}
+
+priv fn egt_ms(r: DecisionReply, key: str) -> str fails { NotFound } {
+    let s = r.meta.get("timing")?.get(key)?.as_f64() ?? std.f64.NAN
+    "${std.text.fmt_f64_fixed(s * 1000.0, 2)} ms"
+}
+
+priv fn egt_hit(r: DecisionReply) -> bool fails { NotFound } {
+    r.meta.get("prefix_cache_hit")?.as_bool() ?? false
+}
+
+priv fn egt_say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("  $line") }
+
+priv fn egt_sci(x: f64) -> str { std.text.fmt_f64_sci(x, 3) }
+
+/// `sample_text_request` about another state.
+priv fn egt_about(state: str) -> SystemOneRequest fails { SchemaError, std.json.Bad } {
+    let r = sample_text_request()?
+    r.state = std.json.Value.parse(state)?
+    r
+}
+
+priv fn egt_text(mut e: ElephantEngine)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError, SchemaError, NotFound } {
+    std.sys.Stdio.eprintln("[text] cold and warm")
+    let cold = e.decide(sample_text_request()?, 1, true)?
+    let warm = e.decide(sample_text_request()?, 1, true)?
+    assert !egt_hit(cold)? && egt_hit(warm)?
+    // Question, logits and mass of the Rust engine (v0.1.0, INT8, the same weights and prompt).
+    // Its kernels fuse multiply-adds and these do not, which moves a logit by up to 0.31.
+    let reference: Vec<(str, Vec<f64>, f64)> = [
+        ("refund_needed", [13.18914, 7.34271], 0.8630),
+        ("route", [15.48946, 6.50375, 5.89308, 5.57475], 0.9799),
+        ("urgency", [6.84742, 8.51112, 10.62611], 0.3268),
+    ]
+    let worst: f64 = 0.0
+    for (qid, rust_logits, rust_mass) in reference {
+        let mass = egt_mass(cold, qid)?
+        let logits = egt_logits(cold, qid)?
+        let off = egt_max_diff(logits, [rust_logits.clone()])
+        egt_say("$qid = ${std.json.encode(cold.response.answers.get(qid)?)}, allowed_token_mass = $mass")
+        egt_say("  vs Rust v0.1.0: max |logit difference| = ${egt_sci(off)}, allowed_token_mass $rust_mass")
+        assert off < 0.5
+        assert (mass - rust_mass).abs() < 0.06
+        worst = worst.max(egt_max_diff(logits, egt_logits(warm, qid)?))
+    }
+    egt_say("cold: forward ${egt_ms(cold, "forward_s")?}, render ${egt_ms(cold, "render_s")?}")
+    egt_say("warm: forward ${egt_ms(warm, "forward_s")?}, render ${egt_ms(warm, "render_s")?}")
+    egt_say("tokens = ${cold.response.usage.input_tokens}, cold vs warm max |logit difference| = ${egt_sci(worst)}")
+    assert worst == 0.0
+    assert cold.response.answers.get("refund_needed")? is .Noul { noul } && noul > 0.9
+    assert cold.response.answers.get("route")? is .Choice { choice, .. } && choice == "billing"
+    assert cold.response.answers.get("urgency")? is .Score { score, .. } && score > 1.5
+    assert cold.response.usage.output_tokens == 3
+
+    // Without debug output, and with 2 rotations.
+    let plain = e.decide(sample_text_request()?, 2, false)?
+    egt_say("debias 2, no debug: forward ${egt_ms(plain, "forward_s")?}, route = ${std.json.encode(plain.response.answers.get("route")?)}")
+    egt_say("meta = ${plain.meta.encode()}")
+    assert plain.meta.get("branches")?.as_u64() == .Some(6)
+    assert plain.meta.get_view("diagnostics") is .None
+    assert plain.response.answers.get("route")? is .Choice { choice, .. } && choice == "billing"
+}
+
+/// Branches together, in the micro-batches of `run_branches`, through cuBLASLt, and alone.
+priv fn egt_suffixes(mut e: ElephantEngine)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, tusk_gpu.CudaSys,
+    } fails { EngineError, SchemaError } {
+    std.sys.Stdio.eprintln("[suffixes] packed and solo")
+    let prep = e.prepare_request(sample_text_request()?, 1, false)?
+    let (prefix, _) = e.get_or_prefill_prefix(prep)?
+    let branches = prep.branches(prefix)
+    let lens: Vec<u64> = [b.suffix_ids.len() for b in branches]
+    assert lens.len() == 3
+    let packed = e.run_suffixes_batch(branches, true)?
+    let solo: Vec<Vec<f64>> = []
+    let solo_hidden: Vec<Vec<f32>> = []
+    for i in 0..3 {
+        let one = e.run_suffixes_batch(branches[i..i + 1], true)?
+        solo.push(one.logits[0].clone())
+        if one.hidden is .Some(rows) { solo_hidden.push(rows[0].clone()) }
+    }
+    let diff = egt_max_diff(packed.logits, solo)
+    egt_say("suffix lengths $lens: B=3 vs B=1 max |logit difference| = ${egt_sci(diff)}")
+    assert diff == 0.0
+    assert packed.hidden == .Some(solo_hidden)
+
+    let limit = e.max_batch_suffix_tokens
+    e.max_batch_suffix_tokens = lens[0] + lens[1]
+    let split = e.run_branches(branches, false)?
+    e.max_batch_suffix_tokens = limit
+    assert split.hidden is .None && egt_max_diff(split.logits, solo) == 0.0
+
+    e.set_force_blas(true)
+    let forced = try e.run_suffixes_batch(branches, false)
+    e.set_force_blas(false)
+    let forced = forced?
+    egt_say("cuBLASLt vs tusk GEMM max |logit difference| = ${egt_sci(egt_max_diff(forced.logits, solo))}")
+    assert egt_max_diff(forced.logits, solo) < 0.05
+    e.unpin_prefix(prefix)
+}
+
+/// Three prefixes in one pass, and one at a time; then the slab with no room.
+priv fn egt_prefixes(mut e: ElephantEngine)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, tusk_gpu.CudaSys,
+    } fails { EngineError, SchemaError, std.json.Bad } {
+    std.sys.Stdio.eprintln("[prefixes] ragged and solo prefill")
+    let preps: Vec<PreparedRequest> = []
+    for state in [
+        r#"{"id":"ragged_p0","msg":"Quick billing question about invoice #101."}"#,
+        r#"{"id":"ragged_p1","msg":"My package was supposed to arrive last Tuesday and the tracking link shows it stuck in Memphis for five days. Can someone check what happened?"}"#,
+        r#"{"id":"ragged_p2","msg":"API returns HTTP 500 when uploading a 4MB JSON payload with nested UTF-8 keys."}"#,
+    ] { preps.push(e.prepare_request(egt_about(state)?, 1, false)?) }
+    let lens: Vec<u64> = [p.prefix_ids.len() for p in preps]
+
+    let t0 = std.sys.Clock.now()
+    let .Ready { prefixes } = e.prefill_cold_prefixes(preps)? else {
+        assert false
+        return
+    }
+    assert prefixes.len() == 3
+    let ragged: Vec<Vec<f64>> = []
+    let all: Vec<SuffixBranch> = []
+    for i in 0..3 {
+        let out = e.run_branches(preps[i].branches(prefixes[i]), false)?
+        ragged.append_move(move out.logits)
+        all.append_move(preps[i].branches(prefixes[i]))
+    }
+    egt_say("ragged prefill of $lens tokens and 9 branches took ${std.text.fmt_f64_fixed(engine_elapsed(t0) * 1000.0, 2)} ms")
+    let across = e.run_suffixes_batch(all, false)?
+    let across_diff = egt_max_diff(across.logits, ragged)
+    egt_say("9 branches over 3 prefixes in one batch vs per prefix max |logit difference| = ${egt_sci(across_diff)}")
+    assert across_diff == 0.0
+    for p in prefixes { e.unpin_prefix(p) }
+    e.reset_cache()
+    assert e.cache_stats().entries == 0
+
+    let solo: Vec<Vec<f64>> = []
+    for p in preps {
+        assert e.try_get_cached_prefix(p.cache_key) is .None
+        let state = e.prefill_cold_prefix(p)?
+        let out = e.run_branches(p.branches(state), false)?
+        solo.append_move(move out.logits)
+        e.unpin_prefix(state)
+    }
+    let diff = egt_max_diff(ragged, solo)
+    egt_say("3 prefixes together vs one at a time max |logit difference| = ${egt_sci(diff)}")
+    assert diff <= 0.00001
+
+    // Leave room for one of the three.
+    e.reset_cache()
+    let whole = egt_whole_pool_tokens(e)
+    let held = e.prefix_cache.reserve(whole - 2 * lens[1])
+    let .Some((held_off, _)) = held else {
+        assert false
+        return
+    }
+    assert e.prefill_cold_prefixes(preps)? is .NeedSpace
+    assert e.prefix_cache.stats().entries == 0
+    e.prefix_cache.cancel_reservation(held_off)
+    assert egt_nothing_held(mut e)
+}
+
+/// The most tokens that one prefix could have if it took the whole slab.
+priv fn egt_whole_pool_tokens(e: ElephantEngine) -> u64 {
+    let layout = e.prefix_cache.layout()
+    let (lo, hi) = (0u64, e.prefix_cache.pool_bytes())
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if layout.bytes_for(mid) <= e.prefix_cache.pool_bytes() { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+/// Whether no pin and no reservation is left, so that one prefix could take the whole slab.
+priv fn egt_nothing_held(mut e: ElephantEngine) -> bool {
+    let whole = egt_whole_pool_tokens(e)
+    e.prefix_fits([0u8; 32], whole)
+}
+
+priv fn egt_image(mut e: ElephantEngine)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError, SchemaError, MediaError, NotFound } {
+    std.sys.Stdio.eprintln("[image] cold and warm")
+    let png = encode_solid_png_data_uri(64, 64, [220, 40, 40])?
+    let body = "{\"state\":{\"prompt\":\"Look at <image:1> and identify its color.\"},\"questions\":{\"is_red\":{\"type\":\"noul\",\"instructions\":\"Is the image predominantly red?\"},\"color\":{\"type\":\"choice\",\"instructions\":\"What color is the solid square shown in the image?\",\"criteria\":{\"red\":\"The image is predominantly red\",\"blue\":\"The image is predominantly blue\",\"green\":\"The image is predominantly green\"}}},\"media\":[{\"type\":\"image\",\"data\":\"$png\"}]}"
+    let cold = e.decide(SystemOneRequest.from_json(std.bytes.of_str(body))?, 1, true)?
+    let warm = e.decide(SystemOneRequest.from_json(std.bytes.of_str(body))?, 1, true)?
+    assert !egt_hit(cold)? && egt_hit(warm)?
+    let worst: f64 = 0.0
+    for qid in ["is_red", "color"] {
+        egt_say("$qid = ${std.json.encode(cold.response.answers.get(qid)?)}, allowed_token_mass = ${egt_mass(cold, qid)?}")
+        worst = worst.max(egt_max_diff(egt_logits(cold, qid)?, egt_logits(warm, qid)?))
+    }
+    egt_say("cold forward ${egt_ms(cold, "forward_s")?}, warm forward ${egt_ms(warm, "forward_s")?}, prefix_tokens = ${cold.meta.get("prefix_tokens")?.encode()}, media = ${cold.meta.get("media")?.encode()}")
+    egt_say("cold vs warm max |logit difference| = ${egt_sci(worst)}")
+    assert worst == 0.0
+    assert cold.response.answers.get("is_red")? is .Noul { noul } && noul > 0.9
+    assert cold.response.answers.get("color")? is .Choice { choice, confidence, .. } && choice == "red" && confidence > 0.8
+}
+
+/// An image prefix packed between two text prefixes.
+priv fn egt_mixed_prefill(mut e: ElephantEngine)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, tusk_gpu.CudaSys,
+    } fails { EngineError, SchemaError, MediaError, std.json.Bad } {
+    let png = encode_solid_png_data_uri(64, 64, [40, 40, 220])?
+    let body = "{\"state\":{\"prompt\":\"Look at <image:1>.\"},\"questions\":{\"blue\":{\"type\":\"noul\",\"instructions\":\"Is the image blue?\"}},\"media\":[{\"type\":\"image\",\"data\":\"$png\"}]}"
+    let preps: Vec<PreparedRequest> = [
+        e.prepare_request(egt_about("\"first\"")?, 1, false)?,
+        e.prepare_request(SystemOneRequest.from_json(std.bytes.of_str(body))?, 1, false)?,
+        e.prepare_request(egt_about("\"a somewhat longer third state\"")?, 1, false)?,
+    ]
+    let .Ready { prefixes } = e.prefill_cold_prefixes(preps)? else {
+        assert false
+        return
+    }
+    let worst: f64 = 0.0
+    for i in 0..3 {
+        let packed = e.run_branches(preps[i].branches(prefixes[i]), false)?
+        let state = e.prefill_cold_prefix(preps[i])?
+        let solo = e.run_branches(preps[i].branches(state), false)?
+        worst = worst.max(egt_max_diff(packed.logits, solo.logits))
+        e.unpin_prefix(state)
+        e.unpin_prefix(prefixes[i])
+    }
+    egt_say("text, image and text prefixes together vs alone max |logit difference| = ${egt_sci(worst)}")
+    assert worst <= 0.00001
+}
+
+/// Bad requests fail with a message and leave nothing behind.
+priv fn egt_refusals(mut e: ElephantEngine)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { SchemaError } {
+    let limit = e.max_branch_tokens
+    e.max_branch_tokens = 10
+    let long = try e.decide(sample_text_request()?, 1, false)
+    e.max_branch_tokens = limit
+    assert egt_failure(move long).contains("tokens, limit is 10")
+    let empty = SystemOneRequest.from_json(b"{\"state\":1,\"questions\":{}}")?
+    assert egt_failure(try e.decide(empty, 1, false)) != ""
+}
+
+priv fn egt_failure<T>(move r: Result<T, EngineError>) -> str {
+    match move r {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+}
+
+/// Why the engine does not load with `util` of the GPU; empty if it does.
+priv fn egt_refused_budget(util: f64) -> str
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Dns, tusk_gpu.CudaSys,
+    } {
+    let loaded = try ElephantEngine.load(EngineConfig { model_spec: EGT_MODEL, quant: .Int8, gpu_memory_utilization: util })
+    match move loaded {
+        .Ok(e) => {
+            e.close()
+            ""
+        }
+        .Err(e) => e.msg,
+    }
+}
+
+test "elephant-1 on the GPU" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tusk_gpu.CudaSys } {
+        // Holding the context open across the engine's life makes a leaked buffer show up below.
+        let watch = tusk_gpu.init_device(0)?
+        defer watch.close()
+        let (free_before, total) = watch.mem_info()?
+        // The engine refuses a budget above the free VRAM, and a desktop session holds some.
+        let free_share = (free_before.to_f64() / total.to_f64() * 100.0).floor() / 100.0 - 0.01
+        let util = free_share.min(0.90)
+        egt_say("free VRAM ${fmt_mib(free_before, 0)} of ${fmt_mib(total, 0)} MiB, so gpu_memory_utilization = $util")
+
+        assert egt_refused_budget(1.5).contains("must be in (0.0, 1.0], got 1.5")
+        if free_share + 0.02 < 0.90 {
+            let msg = egt_refused_budget(0.90)
+            egt_say("at 0.90: $msg")
+            assert msg.contains("exceeds free VRAM")
+        }
+
+        let t0 = std.sys.Clock.now()
+        let engine = ElephantEngine.load(EngineConfig {
+            model_spec: EGT_MODEL,
+            quant: .Int8,
+            gpu_memory_utilization: util,
+            load_vision: true,
+            fork_mode: .Auto,
+            max_branch_tokens: 4096,
+            max_batch_suffix_tokens: 4096,
+        })?
+        egt_say("load took ${std.text.fmt_f64_fixed(engine_elapsed(t0), 2)} s")
+        let failure = try {
+            egt_all(mut engine)?
+            ""
+        } catch {
+            EngineError { msg } => msg,
+            MediaError { msg, .. } => msg,
+            NotFound { .. } => "a reply lacks a field",
+            std.json.Bad { .. } => "a test state is not JSON",
+            SchemaError.Malformed { why } => "a test request is malformed: $why",
+            other => "a test request is refused: ${other.message()}",
+        }
+        engine.close()
+        assert failure == ""
+
+        let (free_after, _) = watch.mem_info()?
+        egt_say("free VRAM after close: ${fmt_mib(free_after, 0)} MiB (${fmt_mib(free_before, 0)} before load)")
+        assert free_after + 256 * ENGINE_MIB > free_before
+    }
+}
+
+priv fn egt_all(mut e: ElephantEngine)
+    needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks, tusk_gpu.CudaSys,
+    } fails { EngineError, SchemaError, MediaError, NotFound, std.json.Bad } {
+    assert e.rt.is_sealed()
+    let diff = e.info.fork_max_abs_diff ?? std.f64.INFINITY
+    egt_say("fork_mode = ${e.info.fork_mode}, fork_max_abs_diff = ${egt_sci(diff)}, cpu_embed = ${e.info.cpu_embed}, multimodal = ${e.info.multimodal}")
+    egt_say("prefill_batch_token_cap = ${e.prefill_batch_token_cap()}, max_prefill_batch_size = ${e.max_prefill_batch_size()}")
+    assert diff <= 0.000001 && !e.fork_sequential() && e.info.fork_mode == "batched"
+    assert e.info.multimodal && e.info.quant_mode == "int8_w8a8"
+    // The self-check leaves no trace.
+    let fresh = e.cache_stats()
+    assert fresh.hits == 0 && fresh.misses == 0 && fresh.entries == 0
+    assert egt_nothing_held(mut e)
+
+    egt_text(mut e)?
+    egt_suffixes(mut e)?
+    egt_prefixes(mut e)?
+    egt_image(mut e)?
+    egt_mixed_prefill(mut e)?
+    egt_refusals(mut e)?
+
+    let stats = e.cache_stats()
+    egt_say("cache: ${stats.hits} hits, ${stats.misses} misses, ${stats.entries} entries, ${fmt_mib(stats.used_bytes, 1)} of ${fmt_mib(stats.pool_bytes, 1)} MiB")
+    let (free, total) = e.gpu_mem_info_raw()
+    assert free > 0 && free < total
+    assert e.rt.is_sealed()
+    e.reset_cache()
+    assert egt_nothing_held(mut e)
+}

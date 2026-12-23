@@ -1,0 +1,873 @@
+namespace tusk_gpu
+
+/// A failed driver, BLAS or validation call, with a message that names it.
+pub struct GpuError {
+    pub msg: str
+}
+
+/// Kernel parameters one launch may take.
+pub const MAX_KERNEL_ARGS: u64 = 32
+
+// The launch scratch holds MAX_KERNEL_ARGS parameter values, then the pointer to each of them.
+priv const ARG_VALUES_BYTES: u64 = 256
+priv const ARG_SCRATCH_BYTES: u64 = 512
+
+/// Fails with `what` and the driver's own text unless `code` is `CUDA_SUCCESS`.
+priv fn cu_check(code: i32, what: str) needs { CudaSys } fails { GpuError } {
+    if code != 0 {
+        let text: u64 = 0
+        let _ = CudaSys.cuGetErrorString(code, mut text)
+        let detail = c_text(text)
+        fail GpuError { msg: "$what: CUDA error $code ($detail)" }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Device addresses, views and launch dimensions
+// ---------------------------------------------------------------------------------------------
+
+/// A raw device address passed to a kernel's pointer parameter, distinct from integer scalars.
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct DevPtr {
+    pub raw: u64
+}
+
+/// The null device address, which kernels read as "absent".
+pub const NULL: DevPtr = DevPtr { raw: 0 }
+
+/// The address `bytes` past `p`.
+pub fn DevPtr.offset_bytes(p: DevPtr, bytes: u64) -> DevPtr {
+    DevPtr { raw: p.raw + bytes }
+}
+
+/// Launch grid or block dimensions.
+@derive(Copy, Eq)
+pub struct Dim3 {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+pub fn d1(x: u32) -> Dim3 {
+    Dim3 { x, y: 1, z: 1 }
+}
+
+pub fn d2(x: u32, y: u32) -> Dim3 {
+    Dim3 { x, y, z: 1 }
+}
+
+pub fn d3(x: u32, y: u32, z: u32) -> Dim3 {
+    Dim3 { x, y, z }
+}
+
+// Each `arg_*` packs one kernel parameter into its 8-byte launch slot. x86-64 is little-endian, so
+// a 4-byte parameter reads the slot's low half.
+
+pub fn arg_ptr(p: DevPtr) -> u64 {
+    p.raw
+}
+
+pub fn arg_view(v: DeviceView) -> u64 {
+    v.ptr
+}
+
+pub fn arg_i32(x: i32) -> u64 {
+    x.to_u32().to_u64()
+}
+
+pub fn arg_u32(x: u32) -> u64 {
+    x.to_u64()
+}
+
+pub fn arg_i64(x: i64) -> u64 {
+    x.to_u64()
+}
+
+pub fn arg_f32(x: f32) -> u64 {
+    x.to_bits().to_u64()
+}
+
+/// A borrowed range of device memory. It does not keep its buffer alive: free the buffer only
+/// after the last use of every view of it.
+@derive(Copy)
+pub struct DeviceView {
+    pub ptr: u64
+    pub bytes: u64
+}
+
+pub fn DeviceView.empty() -> DeviceView {
+    DeviceView { ptr: 0, bytes: 0 }
+}
+
+pub fn DeviceView.dev_ptr(v: DeviceView) -> DevPtr {
+    DevPtr { raw: v.ptr }
+}
+
+/// Whole elements of `elem_size` bytes in `v`.
+pub fn DeviceView.len_of(v: DeviceView, elem_size: u64) -> u64 {
+    v.bytes / elem_size
+}
+
+/// `bytes` bytes of `v` from `byte_off`.
+pub fn DeviceView.slice_bytes(v: DeviceView, byte_off: u64, bytes: u64) -> DeviceView fails { GpuError } {
+    if byte_off > v.bytes || bytes > v.bytes - byte_off {
+        fail GpuError { msg: "device view of $bytes bytes at $byte_off exceeds ${v.bytes} bytes" }
+    }
+    DeviceView { ptr: v.ptr + byte_off, bytes }
+}
+
+/// `count` elements of `elem_size` bytes from element `from`.
+pub fn DeviceView.slice_elems(v: DeviceView, elem_size: u64, from: u64, count: u64) -> DeviceView fails { GpuError } {
+    let have = v.bytes / elem_size
+    if from > have || count > have - from {
+        fail GpuError { msg: "device view of $count elements at $from exceeds $have elements" }
+    }
+    DeviceView { ptr: v.ptr + from * elem_size, bytes: count * elem_size }
+}
+
+/// Everything in `v` from `byte_off` on.
+pub fn DeviceView.tail_bytes(v: DeviceView, byte_off: u64) -> DeviceView fails { GpuError } {
+    if byte_off > v.bytes {
+        fail GpuError { msg: "device view offset $byte_off exceeds ${v.bytes} bytes" }
+    }
+    DeviceView { ptr: v.ptr + byte_off, bytes: v.bytes - byte_off }
+}
+
+/// `.Some(view)` as a device pointer, `.None` as null.
+pub fn opt_ptr(v: Option<DeviceView>) -> DevPtr {
+    match v {
+        .Some(view_of) => DevPtr { raw: view_of.ptr },
+        .None => NULL,
+    }
+}
+
+/// Fails unless `v` holds at least `need` elements of `elem_size` bytes.
+pub fn check_len(what: str, v: DeviceView, elem_size: u64, need: u64) fails { GpuError } {
+    let have = v.bytes / elem_size
+    if have < need {
+        fail GpuError { msg: "$what: device buffer has $have elements, needs $need" }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Runtime
+// ---------------------------------------------------------------------------------------------
+
+/// What `init_device` learned about the GPU.
+pub struct GpuInfo {
+    pub device_id: i32
+    /// `"sm_86"`, `"sm_89"`, `"sm_120"`.
+    pub arch: str
+    /// `86`, `89`, `120`.
+    pub arch_code: i32
+    pub sm_count: i32
+    pub free_bytes: u64
+    pub total_bytes: u64
+}
+
+pub fn GpuInfo.supports_native_fp8(info: GpuInfo) -> bool {
+    info.arch_code >= 89
+}
+
+/// One CUDA device: its retained primary context and the VRAM seal. Borrow it from any thread;
+/// `close` it once, after everything allocated from it.
+pub struct GpuRuntime {
+    pub info: GpuInfo
+    priv dev: i32
+    priv ctx: u64
+    priv sealed: std.sync.Atomic<u64>
+}
+
+/// Opens CUDA device `device_id` and binds its primary context to the calling thread. Fails when
+/// this thread is already bound to another device.
+pub fn init_device(device_id: i32) -> GpuRuntime needs { CudaSys } fails { GpuError } {
+    cu_check(CudaSys.cuInit(0), "cuInit")?
+    let dev: i32 = 0
+    cu_check(CudaSys.cuDeviceGet(mut dev, device_id), "cuDeviceGet")?
+    let current: u64 = 0
+    cu_check(CudaSys.cuCtxGetCurrent(mut current), "cuCtxGetCurrent")?
+    if current != 0 {
+        let bound: i32 = 0
+        cu_check(CudaSys.cuCtxGetDevice(mut bound), "cuCtxGetDevice")?
+        if bound != dev {
+            fail GpuError { msg: "CUDA already initialised on device $bound, cannot switch to $device_id" }
+        }
+    }
+    let major = device_attribute(dev, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?
+    let minor = device_attribute(dev, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?
+    let sm_count = device_attribute(dev, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?
+    let ctx: u64 = 0
+    cu_check(CudaSys.cuDevicePrimaryCtxRetain(mut ctx, dev), "cuDevicePrimaryCtxRetain")?
+    errdefer release_ctx(dev)
+    cu_check(CudaSys.cuCtxSetCurrent(ctx), "cuCtxSetCurrent")?
+    let (free_bytes, total_bytes) = trimmed_mem_info(dev)?
+    let arch_code = major * 10 + minor
+    GpuRuntime {
+        info: GpuInfo {
+            device_id,
+            arch: "sm_$arch_code",
+            arch_code,
+            sm_count,
+            free_bytes,
+            total_bytes,
+        },
+        dev,
+        ctx,
+        sealed: std.sync.Atomic.new(0),
+    }
+}
+
+priv fn release_ctx(dev: i32) needs { CudaSys } {
+    let _ = CudaSys.cuDevicePrimaryCtxRelease(dev)
+}
+
+priv fn device_attribute(dev: i32, attribute: i32) -> i32 needs { CudaSys } fails { GpuError } {
+    let value: i32 = 0
+    cu_check(CudaSys.cuDeviceGetAttribute(mut value, attribute, dev), "cuDeviceGetAttribute")?
+    value
+}
+
+priv fn trimmed_mem_info(dev: i32) -> (u64, u64) needs { CudaSys } fails { GpuError } {
+    let pool: u64 = 0
+    cu_check(CudaSys.cuDeviceGetDefaultMemPool(mut pool, dev), "cuDeviceGetDefaultMemPool")?
+    cu_check(CudaSys.cuMemPoolTrimTo(pool, 0), "cuMemPoolTrimTo")?
+    bound_mem_info()?
+}
+
+priv fn bound_mem_info() -> (u64, u64) needs { CudaSys } fails { GpuError } {
+    let free_bytes: u64 = 0
+    let total_bytes: u64 = 0
+    cu_check(CudaSys.cuMemGetInfo(mut free_bytes, mut total_bytes), "cuMemGetInfo")?
+    (free_bytes, total_bytes)
+}
+
+/// Releases the primary context. Close streams and free buffers first.
+pub fn GpuRuntime.close(move rt: GpuRuntime) needs { CudaSys } {
+    release_ctx(rt.dev)
+}
+
+/// Binds the context to the calling thread. The helpers here do this themselves; call it before
+/// using `CudaSys` directly.
+pub fn GpuRuntime.bind(rt: GpuRuntime) needs { CudaSys } fails { GpuError } {
+    cu_check(CudaSys.cuCtxSetCurrent(rt.ctx), "cuCtxSetCurrent")?
+}
+
+/// Forbids device and pinned allocations until the matching `unseal`. Seals nest. The engine seals
+/// at the end of loading, so a request that would allocate fails instead.
+pub fn GpuRuntime.seal(rt: GpuRuntime) {
+    let _ = rt.sealed.fetch_add(1, .Release)
+}
+
+/// Ends one `seal`. Traps without one.
+pub fn GpuRuntime.unseal(rt: GpuRuntime) {
+    let before = rt.sealed.fetch_sub(1, .Release)
+    assert before > 0
+}
+
+pub fn GpuRuntime.is_sealed(rt: GpuRuntime) -> bool {
+    rt.sealed.load(.Acquire) > 0
+}
+
+/// Fails while the runtime is sealed.
+pub fn GpuRuntime.check_unsealed(rt: GpuRuntime, what: str) fails { GpuError } {
+    if rt.is_sealed() {
+        fail GpuError { msg: "$what: GPU allocation attempted after engine VRAM seal" }
+    }
+}
+
+/// `(free, total)` device bytes after returning the default pool's unused memory to the device.
+pub fn GpuRuntime.mem_info(rt: GpuRuntime) -> (u64, u64) needs { CudaSys } fails { GpuError } {
+    rt.bind()?
+    trimmed_mem_info(rt.dev)?
+}
+
+/// `(free, total)` device bytes as the driver reports them.
+pub fn GpuRuntime.mem_info_raw(rt: GpuRuntime) -> (u64, u64) needs { CudaSys } fails { GpuError } {
+    rt.bind()?
+    bound_mem_info()?
+}
+
+/// The device's name and the driver's CUDA version (`13020` for 13.2).
+pub fn GpuRuntime.device_identity(rt: GpuRuntime) -> (str, i32) needs { CudaSys } fails { GpuError } {
+    let name: [u8; 256] = [0; 256]
+    cu_check(CudaSys.cuDeviceGetName(mut name, 256, rt.dev), "cuDeviceGetName")?
+    let len: u64 = 0
+    while len < 255 && name[len] != 0 {
+        len += 1
+    }
+    let version: i32 = 0
+    cu_check(CudaSys.cuDriverGetVersion(mut version), "cuDriverGetVersion")?
+    (std.text.from_utf8_lossy(name[0..len]), version)
+}
+
+/// Waits for all work in the context, on every stream.
+pub fn GpuRuntime.synchronize(rt: GpuRuntime) needs { CudaSys } fails { GpuError } {
+    rt.bind()?
+    cu_check(CudaSys.cuCtxSynchronize(), "cuCtxSynchronize")?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------------------------
+
+/// A CUDA stream, with the host scratch its launches write parameters to. Launch on one stream
+/// from one thread at a time, because launches share that scratch.
+pub struct Stream {
+    pub raw: u64
+    priv ctx: u64
+    priv arg_scratch: u64
+}
+
+pub fn GpuRuntime.new_stream(rt: GpuRuntime) -> Stream needs { CudaSys } fails { GpuError } {
+    rt.bind()?
+    let scratch = CudaSys.malloc(ARG_SCRATCH_BYTES)
+    if scratch == 0 {
+        fail GpuError { msg: "new_stream: out of host memory" }
+    }
+    errdefer CudaSys.free(scratch)
+    // Parameter slot i never moves, so its pointer is written once here.
+    let slots: [u64; 32] = [0; 32]
+    for i in 0..MAX_KERNEL_ARGS {
+        slots[i] = scratch + 8 * i
+    }
+    let _ = CudaSys.store_u64(scratch + ARG_VALUES_BYTES, slots, ARG_VALUES_BYTES)
+    let raw: u64 = 0
+    cu_check(CudaSys.cuStreamCreate(mut raw, CU_STREAM_NON_BLOCKING), "cuStreamCreate")?
+    Stream { raw, ctx: rt.ctx, arg_scratch: scratch }
+}
+
+/// Binds the stream's context to the calling thread.
+pub fn Stream.bind(s: Stream) needs { CudaSys } fails { GpuError } {
+    cu_check(CudaSys.cuCtxSetCurrent(s.ctx), "cuCtxSetCurrent")?
+}
+
+/// Waits for everything queued on `s`.
+pub fn Stream.synchronize(s: Stream) needs { CudaSys } fails { GpuError } {
+    s.bind()?
+    cu_check(CudaSys.cuStreamSynchronize(s.raw), "cuStreamSynchronize")?
+}
+
+/// Destroys the stream. Work already queued still completes.
+pub fn Stream.close(move s: Stream) needs { CudaSys } {
+    let _ = CudaSys.cuCtxSetCurrent(s.ctx)
+    let _ = CudaSys.cuStreamDestroy(s.raw)
+    CudaSys.free(s.arg_scratch)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Device buffers
+// ---------------------------------------------------------------------------------------------
+
+/// Owned device memory. Release it with `free_buf`; dropping it leaks until the runtime closes.
+pub struct DeviceBuf {
+    pub ptr: u64
+    pub bytes: u64
+}
+
+/// A buffer that holds nothing, for `grow` to fill in later.
+pub fn alloc_empty() -> DeviceBuf {
+    DeviceBuf { ptr: 0, bytes: 0 }
+}
+
+pub fn DeviceBuf.view_all(b: DeviceBuf) -> DeviceView {
+    DeviceView { ptr: b.ptr, bytes: b.bytes }
+}
+
+pub fn DeviceBuf.dev_ptr(b: DeviceBuf) -> DevPtr {
+    DevPtr { raw: b.ptr }
+}
+
+pub fn DeviceBuf.slice_bytes(b: DeviceBuf, byte_off: u64, bytes: u64) -> DeviceView fails { GpuError } {
+    b.view_all().slice_bytes(byte_off, bytes)?
+}
+
+pub fn DeviceBuf.slice_elems(b: DeviceBuf, elem_size: u64, from: u64, count: u64) -> DeviceView fails { GpuError } {
+    b.view_all().slice_elems(elem_size, from, count)?
+}
+
+priv fn alloc_uninit(rt: GpuRuntime, bytes: u64) -> DeviceBuf needs { CudaSys } fails { GpuError } {
+    rt.check_unsealed("tusk_gpu.alloc")?
+    if bytes == 0 {
+        return alloc_empty()
+    }
+    rt.bind()?
+    let ptr: u64 = 0
+    let code = CudaSys.cuMemAlloc(mut ptr, bytes)
+    if code != 0 {
+        cu_check(code, "cuMemAlloc of $bytes bytes")?
+    }
+    DeviceBuf { ptr, bytes }
+}
+
+/// `bytes` zeroed bytes, zeroed in `stream` order.
+pub fn alloc_zeros(rt: GpuRuntime, stream: Stream, bytes: u64) -> DeviceBuf needs { CudaSys } fails { GpuError } {
+    let buf = alloc_uninit(rt, bytes)?
+    let all = buf.view_all()
+    errdefer free_raw(all.ptr)
+    zero_bytes(stream, all)?
+    buf
+}
+
+priv fn free_raw(ptr: u64) needs { CudaSys } {
+    if ptr != 0 {
+        let _ = CudaSys.cuCtxSynchronize()
+        let _ = CudaSys.cuMemFree(ptr)
+    }
+}
+
+/// Frees `buf` after waiting for all queued work, on any stream, that may still use it.
+pub fn free_buf(rt: GpuRuntime, move buf: DeviceBuf) needs { CudaSys } {
+    let _ = CudaSys.cuCtxSetCurrent(rt.ctx)
+    free_raw(buf.ptr)
+}
+
+/// Makes `buf` hold at least `bytes` bytes. Contents are not kept. The old allocation goes first,
+/// so growing never needs both at once, and a failure leaves `buf` empty.
+pub fn grow(rt: GpuRuntime, stream: Stream, mut buf: DeviceBuf, bytes: u64) needs { CudaSys } fails { GpuError } {
+    if bytes <= buf.bytes {
+        return
+    }
+    free_buf(rt, std.mem.replace(mut buf, alloc_empty()))
+    buf = alloc_zeros(rt, stream, bytes)?
+}
+
+/// Zeroes `dst` in stream order.
+pub fn zero_bytes(stream: Stream, dst: DeviceView) needs { CudaSys } fails { GpuError } {
+    if dst.bytes > 0 {
+        stream.bind()?
+        cu_check(CudaSys.cuMemsetD8Async(dst.ptr, 0, dst.bytes, stream.raw), "cuMemsetD8Async")?
+    }
+}
+
+/// Copies all of `src` to the start of `dst` in stream order.
+pub fn copy_bytes(stream: Stream, src: DeviceView, dst: DeviceView) needs { CudaSys } fails { GpuError } {
+    if src.bytes > dst.bytes {
+        fail GpuError { msg: "device copy of ${src.bytes} bytes into ${dst.bytes}" }
+    }
+    if src.bytes > 0 {
+        stream.bind()?
+        cu_check(CudaSys.cuMemcpyDtoDAsync(dst.ptr, src.ptr, src.bytes, stream.raw), "cuMemcpyDtoDAsync")?
+    }
+}
+
+// Host-to-device copies put `data` at the start of `dst` in stream order. The driver stages
+// pageable host memory before it returns, so `data` is free to change afterwards.
+
+priv fn begin_host_copy(stream: Stream, way: str, count: u64, elem_size: u64, room: u64) needs { CudaSys } fails { GpuError } {
+    let have = room / elem_size
+    if count > have {
+        fail GpuError { msg: "$way copy of $count elements, device view holds $have" }
+    }
+    stream.bind()?
+}
+
+pub fn write_bytes(stream: Stream, data: [u8], dst: DeviceView) needs { CudaSys } fails { GpuError } {
+    begin_host_copy(stream, "host-to-device", data.len(), 1, dst.bytes)?
+    if data.len() > 0 {
+        cu_check(CudaSys.htod_u8(dst.ptr, data, data.len(), stream.raw), "cuMemcpyHtoDAsync")?
+    }
+}
+
+pub fn write_u16(stream: Stream, data: [u16], dst: DeviceView) needs { CudaSys } fails { GpuError } {
+    begin_host_copy(stream, "host-to-device", data.len(), 2, dst.bytes)?
+    if data.len() > 0 {
+        cu_check(CudaSys.htod_u16(dst.ptr, data, data.len() * 2, stream.raw), "cuMemcpyHtoDAsync")?
+    }
+}
+
+pub fn write_u32(stream: Stream, data: [u32], dst: DeviceView) needs { CudaSys } fails { GpuError } {
+    begin_host_copy(stream, "host-to-device", data.len(), 4, dst.bytes)?
+    if data.len() > 0 {
+        cu_check(CudaSys.htod_u32(dst.ptr, data, data.len() * 4, stream.raw), "cuMemcpyHtoDAsync")?
+    }
+}
+
+pub fn write_i32(stream: Stream, data: [i32], dst: DeviceView) needs { CudaSys } fails { GpuError } {
+    begin_host_copy(stream, "host-to-device", data.len(), 4, dst.bytes)?
+    if data.len() > 0 {
+        cu_check(CudaSys.htod_i32(dst.ptr, data, data.len() * 4, stream.raw), "cuMemcpyHtoDAsync")?
+    }
+}
+
+pub fn write_f32(stream: Stream, data: [f32], dst: DeviceView) needs { CudaSys } fails { GpuError } {
+    begin_host_copy(stream, "host-to-device", data.len(), 4, dst.bytes)?
+    if data.len() > 0 {
+        cu_check(CudaSys.htod_f32(dst.ptr, data, data.len() * 4, stream.raw), "cuMemcpyHtoDAsync")?
+    }
+}
+
+pub fn write_u64(stream: Stream, data: [u64], dst: DeviceView) needs { CudaSys } fails { GpuError } {
+    begin_host_copy(stream, "host-to-device", data.len(), 8, dst.bytes)?
+    if data.len() > 0 {
+        cu_check(CudaSys.htod_u64(dst.ptr, data, data.len() * 8, stream.raw), "cuMemcpyHtoDAsync")?
+    }
+}
+
+// Each `upload_*` returns a new device copy of `data`, complete when it returns.
+
+pub fn upload_bytes(rt: GpuRuntime, stream: Stream, data: [u8]) -> DeviceBuf needs { CudaSys } fails { GpuError } {
+    let buf = alloc_uninit(rt, data.len())?
+    let all = buf.view_all()
+    errdefer free_raw(all.ptr)
+    write_bytes(stream, data, all)?
+    stream.synchronize()?
+    buf
+}
+
+pub fn upload_u16(rt: GpuRuntime, stream: Stream, data: [u16]) -> DeviceBuf needs { CudaSys } fails { GpuError } {
+    let buf = alloc_uninit(rt, data.len() * 2)?
+    let all = buf.view_all()
+    errdefer free_raw(all.ptr)
+    write_u16(stream, data, all)?
+    stream.synchronize()?
+    buf
+}
+
+pub fn upload_u32(rt: GpuRuntime, stream: Stream, data: [u32]) -> DeviceBuf needs { CudaSys } fails { GpuError } {
+    let buf = alloc_uninit(rt, data.len() * 4)?
+    let all = buf.view_all()
+    errdefer free_raw(all.ptr)
+    write_u32(stream, data, all)?
+    stream.synchronize()?
+    buf
+}
+
+pub fn upload_i32(rt: GpuRuntime, stream: Stream, data: [i32]) -> DeviceBuf needs { CudaSys } fails { GpuError } {
+    let buf = alloc_uninit(rt, data.len() * 4)?
+    let all = buf.view_all()
+    errdefer free_raw(all.ptr)
+    write_i32(stream, data, all)?
+    stream.synchronize()?
+    buf
+}
+
+pub fn upload_f32(rt: GpuRuntime, stream: Stream, data: [f32]) -> DeviceBuf needs { CudaSys } fails { GpuError } {
+    let buf = alloc_uninit(rt, data.len() * 4)?
+    let all = buf.view_all()
+    errdefer free_raw(all.ptr)
+    write_f32(stream, data, all)?
+    stream.synchronize()?
+    buf
+}
+
+pub fn upload_u64(rt: GpuRuntime, stream: Stream, data: [u64]) -> DeviceBuf needs { CudaSys } fails { GpuError } {
+    let buf = alloc_uninit(rt, data.len() * 8)?
+    let all = buf.view_all()
+    errdefer free_raw(all.ptr)
+    write_u64(stream, data, all)?
+    stream.synchronize()?
+    buf
+}
+
+// Device-to-host reads fill `dst` from the start of `src`, then wait for the stream, so work
+// queued before the read is included.
+
+pub fn read_bytes(stream: Stream, src: DeviceView, mut dst: [u8]) needs { CudaSys } fails { GpuError } {
+    begin_host_copy(stream, "device-to-host", dst.len(), 1, src.bytes)?
+    if dst.len() > 0 {
+        cu_check(CudaSys.dtoh_u8(mut dst, src.ptr, dst.len(), stream.raw), "cuMemcpyDtoHAsync")?
+        stream.synchronize()?
+    }
+}
+
+pub fn read_u16(stream: Stream, src: DeviceView, mut dst: [u16]) needs { CudaSys } fails { GpuError } {
+    begin_host_copy(stream, "device-to-host", dst.len(), 2, src.bytes)?
+    if dst.len() > 0 {
+        cu_check(CudaSys.dtoh_u16(mut dst, src.ptr, dst.len() * 2, stream.raw), "cuMemcpyDtoHAsync")?
+        stream.synchronize()?
+    }
+}
+
+pub fn read_i32(stream: Stream, src: DeviceView, mut dst: [i32]) needs { CudaSys } fails { GpuError } {
+    begin_host_copy(stream, "device-to-host", dst.len(), 4, src.bytes)?
+    if dst.len() > 0 {
+        cu_check(CudaSys.dtoh_i32(mut dst, src.ptr, dst.len() * 4, stream.raw), "cuMemcpyDtoHAsync")?
+        stream.synchronize()?
+    }
+}
+
+pub fn read_f32(stream: Stream, src: DeviceView, mut dst: [f32]) needs { CudaSys } fails { GpuError } {
+    begin_host_copy(stream, "device-to-host", dst.len(), 4, src.bytes)?
+    if dst.len() > 0 {
+        cu_check(CudaSys.dtoh_f32(mut dst, src.ptr, dst.len() * 4, stream.raw), "cuMemcpyDtoHAsync")?
+        stream.synchronize()?
+    }
+}
+
+pub fn download_bytes(stream: Stream, src: DeviceView, len: u64) -> Vec<u8> needs { CudaSys } fails { GpuError } {
+    let out: Vec<u8> = Vec.filled(len, 0)
+    read_bytes(stream, src, mut out)?
+    out
+}
+
+pub fn download_u16(stream: Stream, src: DeviceView, len: u64) -> Vec<u16> needs { CudaSys } fails { GpuError } {
+    let out: Vec<u16> = Vec.filled(len, 0)
+    read_u16(stream, src, mut out)?
+    out
+}
+
+pub fn download_i32(stream: Stream, src: DeviceView, len: u64) -> Vec<i32> needs { CudaSys } fails { GpuError } {
+    let out: Vec<i32> = Vec.filled(len, 0)
+    read_i32(stream, src, mut out)?
+    out
+}
+
+pub fn download_f32(stream: Stream, src: DeviceView, len: u64) -> Vec<f32> needs { CudaSys } fails { GpuError } {
+    let out: Vec<f32> = Vec.filled(len, 0.0)
+    read_f32(stream, src, mut out)?
+    out
+}
+
+/// One device allocation that hands out bounds- and alignment-checked views.
+pub struct ByteSlab {
+    priv buf: DeviceBuf
+}
+
+pub fn ByteSlab.alloc(rt: GpuRuntime, stream: Stream, bytes: u64) -> ByteSlab needs { CudaSys } fails { GpuError } {
+    ByteSlab { buf: alloc_zeros(rt, stream, bytes)? }
+}
+
+pub fn ByteSlab.len_bytes(s: ByteSlab) -> u64 {
+    s.buf.bytes
+}
+
+/// `elems` elements of `elem_size` bytes from `byte_off`, which must be a multiple of `elem_size`.
+pub fn ByteSlab.view_elems(s: ByteSlab, byte_off: u64, elems: u64, elem_size: u64) -> DeviceView fails { GpuError } {
+    if elem_size == 0 || elems > std.u64.MAX / elem_size {
+        fail GpuError { msg: "ByteSlab.view_elems: size overflow ($elems elements of $elem_size bytes)" }
+    }
+    let bytes = elems * elem_size
+    if byte_off > std.u64.MAX - bytes {
+        fail GpuError { msg: "ByteSlab.view_elems: offset overflow ($byte_off + $bytes)" }
+    }
+    if byte_off % elem_size != 0 {
+        fail GpuError { msg: "ByteSlab.view_elems: offset $byte_off is not $elem_size-byte aligned" }
+    }
+    let end = byte_off + bytes
+    if end > s.buf.bytes {
+        fail GpuError { msg: "ByteSlab.view_elems: $byte_off..$end exceeds slab size ${s.buf.bytes}" }
+    }
+    DeviceView { ptr: s.buf.ptr + byte_off, bytes }
+}
+
+/// The whole slab, cut to whole elements of `elem_size` bytes.
+pub fn ByteSlab.view_all(s: ByteSlab, elem_size: u64) -> DeviceView {
+    DeviceView { ptr: s.buf.ptr, bytes: s.buf.bytes / elem_size * elem_size }
+}
+
+pub fn ByteSlab.close(move s: ByteSlab, rt: GpuRuntime) needs { CudaSys } {
+    free_buf(rt, move s.buf)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pinned host memory
+// ---------------------------------------------------------------------------------------------
+
+/// Page-locked, write-combined host memory: fast to fill and upload, slow to read on the host.
+pub struct PinnedBuf {
+    pub host: u64
+    pub bytes: u64
+}
+
+/// A buffer that holds nothing, for `grow_pinned` to fill in later.
+pub fn PinnedBuf.empty() -> PinnedBuf {
+    PinnedBuf { host: 0, bytes: 0 }
+}
+
+pub fn alloc_pinned(rt: GpuRuntime, bytes: u64) -> PinnedBuf needs { CudaSys } fails { GpuError } {
+    rt.check_unsealed("tusk_gpu.alloc_pinned")?
+    if bytes == 0 {
+        return PinnedBuf.empty()
+    }
+    rt.bind()?
+    let host: u64 = 0
+    cu_check(CudaSys.cuMemHostAlloc(mut host, bytes, CU_MEMHOSTALLOC_WRITECOMBINED), "cuMemHostAlloc")?
+    PinnedBuf { host, bytes }
+}
+
+/// Frees `p` after waiting for copies that may still read it.
+pub fn free_pinned(rt: GpuRuntime, move p: PinnedBuf) needs { CudaSys } {
+    if p.host != 0 {
+        let _ = CudaSys.cuCtxSetCurrent(rt.ctx)
+        let _ = CudaSys.cuCtxSynchronize()
+        let _ = CudaSys.cuMemFreeHost(p.host)
+    }
+}
+
+/// Makes `p` hold at least `bytes` bytes. Contents are not kept; a sealed runtime refuses.
+pub fn grow_pinned(rt: GpuRuntime, mut p: PinnedBuf, bytes: u64) needs { CudaSys } fails { GpuError } {
+    if bytes <= p.bytes {
+        return
+    }
+    rt.check_unsealed("tusk_gpu.grow_pinned")?
+    free_pinned(rt, std.mem.replace(mut p, PinnedBuf.empty()))
+    p = alloc_pinned(rt, bytes)?
+}
+
+// The `write_from_*` calls fill host memory at once. Synchronize the stream of an earlier
+// `copy_to_device_async` first, or that copy may see the new contents.
+
+priv fn check_pinned(p: PinnedBuf, byte_off: u64, count: u64, elem_size: u64) fails { GpuError } {
+    if byte_off > p.bytes || count > (p.bytes - byte_off) / elem_size {
+        fail GpuError { msg: "pinned write of $count elements at byte $byte_off exceeds ${p.bytes} bytes" }
+    }
+}
+
+pub fn PinnedBuf.write_from_u8(mut p: PinnedBuf, byte_off: u64, data: [u8]) needs { CudaSys } fails { GpuError } {
+    check_pinned(p, byte_off, data.len(), 1)?
+    if data.len() > 0 {
+        let _ = CudaSys.store_u8(p.host + byte_off, data, data.len())
+    }
+}
+
+pub fn PinnedBuf.write_from_u16(mut p: PinnedBuf, byte_off: u64, data: [u16]) needs { CudaSys } fails { GpuError } {
+    check_pinned(p, byte_off, data.len(), 2)?
+    if data.len() > 0 {
+        let _ = CudaSys.store_u16(p.host + byte_off, data, data.len() * 2)
+    }
+}
+
+pub fn PinnedBuf.write_from_i32(mut p: PinnedBuf, byte_off: u64, data: [i32]) needs { CudaSys } fails { GpuError } {
+    check_pinned(p, byte_off, data.len(), 4)?
+    if data.len() > 0 {
+        let _ = CudaSys.store_i32(p.host + byte_off, data, data.len() * 4)
+    }
+}
+
+pub fn PinnedBuf.write_from_f32(mut p: PinnedBuf, byte_off: u64, data: [f32]) needs { CudaSys } fails { GpuError } {
+    check_pinned(p, byte_off, data.len(), 4)?
+    if data.len() > 0 {
+        let _ = CudaSys.store_f32(p.host + byte_off, data, data.len() * 4)
+    }
+}
+
+/// Queues a copy of the first `bytes` bytes to the start of `dst`. Leave `p` alone until `stream`
+/// has passed the copy.
+pub fn PinnedBuf.copy_to_device_async(p: PinnedBuf, stream: Stream, dst: DeviceView, bytes: u64) needs { CudaSys } fails { GpuError } {
+    if bytes > p.bytes || bytes > dst.bytes {
+        fail GpuError { msg: "pinned copy of $bytes bytes from ${p.bytes} into ${dst.bytes}" }
+    }
+    if bytes > 0 {
+        stream.bind()?
+        cu_check(CudaSys.htod_host(dst.ptr, p.host, bytes, stream.raw), "cuMemcpyHtoDAsync")?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Modules and kernels
+// ---------------------------------------------------------------------------------------------
+
+/// A loaded fatbin, cubin or PTX image. Its kernels are invalid once it is closed.
+pub struct Module {
+    pub raw: u64
+    priv ctx: u64
+}
+
+/// Loads a fatbin or cubin. PTX text goes through `load_ptx`, which terminates it.
+pub fn load_module(rt: GpuRuntime, image: [u8]) -> Module needs { CudaSys } fails { GpuError } {
+    if image.len() == 0 {
+        fail GpuError { msg: "load_module: empty image" }
+    }
+    rt.bind()?
+    let raw: u64 = 0
+    cu_check(CudaSys.cuModuleLoadImage(mut raw, image), "cuModuleLoadData")?
+    Module { raw, ctx: rt.ctx }
+}
+
+/// Compiles and loads PTX source.
+pub fn load_ptx(rt: GpuRuntime, ptx: str) -> Module needs { CudaSys } fails { GpuError } {
+    rt.bind()?
+    let raw: u64 = 0
+    let code = provide { std.mem.Arena } {
+        try {
+            CudaSys.cuModuleLoadPtx(mut raw, std.ffi.CStr.from_str(ptx)?)
+        } catch {
+            std.Malformed { at } => fail GpuError { msg: "load_ptx: NUL byte at $at" },
+        }
+    }
+    cu_check(code, "cuModuleLoadData")?
+    Module { raw, ctx: rt.ctx }
+}
+
+pub fn Module.close(move m: Module) needs { CudaSys } {
+    let _ = CudaSys.cuCtxSetCurrent(m.ctx)
+    let _ = CudaSys.cuModuleUnload(m.raw)
+}
+
+/// A kernel entry point and the largest dynamic shared memory it has been opted in to.
+pub struct Kernel {
+    pub name: str
+    priv raw: u64
+    priv max_smem: std.sync.Atomic<u32>
+    priv smem_busy: std.sync.Atomic<u32>
+}
+
+/// Looks up entry point `name`. Do this once at load time and keep the `Kernel`.
+pub fn Module.kernel(m: Module, name: str) -> Kernel needs { CudaSys } fails { GpuError } {
+    cu_check(CudaSys.cuCtxSetCurrent(m.ctx), "cuCtxSetCurrent")?
+    let raw: u64 = 0
+    let code = provide { std.mem.Arena } {
+        try {
+            CudaSys.cuModuleGetFunction(mut raw, m.raw, std.ffi.CStr.from_str(name)?)
+        } catch {
+            std.Malformed { at } => fail GpuError { msg: "kernel name has a NUL byte at $at" },
+        }
+    }
+    if code != 0 {
+        cu_check(code, "kernel $name not found in the module")?
+    }
+    Kernel {
+        name: name.clone(),
+        raw,
+        max_smem: std.sync.Atomic.new(0),
+        smem_busy: std.sync.Atomic.new(0),
+    }
+}
+
+/// Raises the kernel's dynamic shared memory limit to `bytes`. One thread at a time, so a smaller
+/// request can never overwrite a larger one.
+priv fn ensure_dynamic_smem(k: Kernel, bytes: u32) needs { CudaSys } fails { GpuError } {
+    if bytes <= k.max_smem.load(.Acquire) {
+        return
+    }
+    while k.smem_busy.swap(1, .Acquire) != 0 {}
+    defer k.smem_busy.store(0, .Release)
+    if bytes > k.max_smem.load(.Relaxed) {
+        let code = CudaSys.cuFuncSetAttribute(k.raw, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes.to_i32())
+        if code != 0 {
+            cu_check(code, "${k.name}: dynamic shared memory opt-in of $bytes bytes")?
+        }
+        k.max_smem.store(bytes, .Release)
+    }
+}
+
+/// Queues the kernel on `stream`. `args[i]` is the raw little-endian value of parameter `i` (see
+/// `arg_ptr`, `arg_i32`, ...) and must match the kernel's own parameter list, which the driver
+/// does not check. A launch that succeeds allocates nothing.
+pub fn Kernel.launch(k: Kernel, grid: Dim3, block: Dim3, smem: u32, stream: Stream, args: [u64]) needs { CudaSys } fails { GpuError } {
+    if args.len() > MAX_KERNEL_ARGS {
+        fail GpuError { msg: "launching ${k.name}: ${args.len()} arguments, at most $MAX_KERNEL_ARGS" }
+    }
+    stream.bind()?
+    ensure_dynamic_smem(k, smem)?
+    if args.len() > 0 {
+        let _ = CudaSys.store_u64(stream.arg_scratch, args, args.len() * 8)
+    }
+    let code = CudaSys.cuLaunchKernel(
+        k.raw,
+        grid.x,
+        grid.y,
+        grid.z,
+        block.x,
+        block.y,
+        block.z,
+        smem,
+        stream.raw,
+        stream.arg_scratch + ARG_VALUES_BYTES,
+        0,
+    )
+    if code != 0 {
+        cu_check(code, "launching ${k.name}")?
+    }
+}

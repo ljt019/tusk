@@ -1,0 +1,474 @@
+/// Per-device tuning of the W8A8 GEMM selection (`tusk tune-gemm`).
+///
+/// The fused GEMM's tile configurations all compute the same bits, and so does cuBLASLt for INT8, but
+/// which is fastest depends on the GPU. The built-in tables were measured on a few GPUs. Tuning times
+/// every option on this one, with weights streamed from DRAM as in a forward pass, and saves the winner
+/// of each (mode, shape, M bucket). It checks that the options agree bit for bit before it trusts a
+/// timing, and gives up if they do not, so a tuned table changes speed and never outputs.
+///
+/// Tables live in `$XDG_CACHE_HOME/tusk` (`~/.cache/tusk` by default), named after the GPU, its compute
+/// capability and the driver version, and stamped with the tusk version. A table made for anything else
+/// is ignored.
+namespace tusk
+
+/// Bump when the layout or meaning of `TuneFile` changes, so that older files are ignored.
+pub const TUNE_FORMAT: u32 = 2
+
+/// INT8 uses the fused kernel only when its time is under this fraction of cuBLASLt's, to stay clear of
+/// timing noise.
+priv const FUSED_MARGIN: f64 = 0.97
+
+/// The part of its peak throughput that the prefill cap must reach.
+priv const KNEE_EFFICIENCY: f64 = 0.90
+
+priv const TUNE_WARMUPS: u64 = 2
+priv const TUNE_ITERS: u64 = 10
+/// Weights rotated through while timing: more than any L2, so each GEMM reads its weights from DRAM.
+priv const TUNE_WEIGHT_BYTES: u64 = 268_435_456
+
+pub struct TuneError {
+    pub msg: str
+}
+
+@derive(std.Json, Eq)
+pub struct TuneFile {
+    pub format: u32
+    pub gpu: str
+    pub sm: i32
+    pub driver: i32
+    pub tusk_version: str
+    /// `[shape][bucket]`: a fused configuration, or -1 for cuBLASLt.
+    pub int8: Vec<Vec<i32>>
+    /// `[shape][bucket]`: a fused configuration. Only for GPUs with FP8 tensor cores.
+    pub fp8: Option<Vec<Vec<i32>>>
+    /// `choose_prefill_cap` of the winning INT8 timings.
+    pub prefill_cap_int8: Option<u64>
+    pub prefill_cap_fp8: Option<u64>
+}
+
+/// What a tuning table depends on.
+@derive(Eq)
+pub struct DeviceId {
+    pub name: str
+    pub sm: i32
+    pub driver: i32
+}
+
+priv fn tune_gpu<T>(move r: Result<T, tusk_gpu.GpuError>, what: str) -> T fails { TuneError } {
+    match move r {
+        .Ok(x) => x,
+        .Err(e) => fail TuneError { msg: "$what: ${e.msg}" },
+    }
+}
+
+pub fn tune_device_id(rt: tusk_gpu.GpuRuntime) -> DeviceId needs { tusk_gpu.CudaSys } fails { TuneError } {
+    let (name, driver) = tune_gpu(try rt.device_identity(), "device identity")?
+    DeviceId { name, sm: rt.info.arch_code, driver }
+}
+
+/// Where the tuning table of `id` lives.
+pub fn tune_cache_path(id: DeviceId) -> str needs { std.sys.Env } {
+    let base = if std.sys.Env.var("XDG_CACHE_HOME") is .Some(dir) {
+        dir
+    } else if std.sys.Env.var("HOME") is .Some(home) {
+        std.path.join(home, ".cache")
+    } else {
+        "."
+    }
+    let slug = ""
+    for c in id.name.chars() {
+        let digit = c >= 48 && c <= 57
+        let lower = c >= 97 && c <= 122
+        let upper = c >= 65 && c <= 90
+        slug.push_char(std.text.Char(if digit || lower { c } else if upper { c + 32 } else { 45 }))
+    }
+    std.path.join(std.path.join(base, "tusk"), "gemm-$slug-sm${id.sm}-driver${id.driver}.json")
+}
+
+/// Applies the saved table of this GPU to `selector` and returns its path, or `.None` when there is no
+/// table or it is out of date. An out-of-date table gets a warning on standard error.
+pub fn load_and_apply_tuning(
+    mut selector: GemmSelector, rt: tusk_gpu.GpuRuntime,
+) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, tusk_gpu.CudaSys } fails { TuneError } {
+    let id = tune_device_id(rt)?
+    let path = tune_cache_path(id)
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail TuneError { msg: "failed to read GEMM tuning file $path: $kind" }
+        std.Malformed { .. } => fail TuneError { msg: "failed to read GEMM tuning file $path: not UTF-8" }
+    }
+    let file = match move (try std.json.decode<TuneFile>(text)) {
+        .Ok(f) => f,
+        .Err(e) => fail TuneError { msg: "failed to parse GEMM tuning file $path: ${e.format()}" },
+    }
+    let made_for = DeviceId { name: file.gpu.clone(), sm: file.sm, driver: file.driver }
+    if file.format != TUNE_FORMAT || made_for != id || file.tusk_version != TUSK_VERSION {
+        std.sys.Stdio.eprintln(
+            "warning: ignoring GEMM tuning file $path (made for ${file.gpu} sm_${file.sm} driver ${file.driver} by tusk ${file.tusk_version}); re-run `tusk tune-gemm`",
+        )
+        return .None
+    }
+    apply_tuning(mut selector, file)?
+    .Some(path)
+}
+
+/// Overrides the tables of `selector` with those of `file`.
+pub fn apply_tuning(mut selector: GemmSelector, file: TuneFile) fails { TuneError } {
+    apply_tuned_table(mut selector, false, file.int8)?
+    if file.fp8 is .Some(table) { apply_tuned_table(mut selector, true, table)? }
+    if file.prefill_cap_int8 is .Some(cap) {
+        tune_gpu(try selector.set_prefill_cap(false, cap), "set INT8 prefill cap")?
+    }
+    if file.prefill_cap_fp8 is .Some(cap) {
+        tune_gpu(try selector.set_prefill_cap(true, cap), "set FP8 prefill cap")?
+    }
+}
+
+priv fn apply_tuned_table(mut selector: GemmSelector, fp8: bool, table: [Vec<i32>]) fails { TuneError } {
+    let sized = table.len() == NUM_GEMM_SHAPES
+    for row in table { sized = sized && row.len() == NUM_GEMM_BUCKETS }
+    if !sized { fail TuneError { msg: "GEMM tuning table has the wrong dimensions" } }
+    for s in 0..NUM_GEMM_SHAPES {
+        for b in 0..NUM_GEMM_BUCKETS {
+            let cell = table[s][b]
+            let config: Option<u64> = if cell >= 0 { .Some(cell.to_u64()) } else { .None }
+            tune_gpu(try selector.set_tuned(fp8, s, b, config), "set GEMM tuning")?
+        }
+    }
+}
+
+/// The prefill token cap for the winning GEMM times `timings[shape][bucket]`, where `ms` holds each
+/// bucket's M: the smallest M whose token throughput, relative to the peak and averaged over model
+/// families, reaches 90%, snapped to 512, 1024, 2048 or 4096.
+pub fn choose_prefill_cap(ms: [u64], timings: [Vec<f64>]) -> u64 {
+    if ms.is_empty() || timings.is_empty() { return 2048 }
+    // `w8a8_shapes` lists five shapes per model family. Any other number counts as one family.
+    let family = if timings.len() % 5 == 0 { 5u64 } else { timings.len() }
+    let efficiency: Vec<f64> = Vec.filled(ms.len(), 0.0)
+    let families: u64 = 0
+    for f in 0..timings.len() / family {
+        let tps: Vec<f64> = Vec.filled(ms.len(), 0.0)
+        let peak: f64 = 0.0
+        for b in 0..ms.len() {
+            let total: f64 = 0.0
+            for s in f * family..(f + 1) * family { total += timings[s][b] }
+            if total > 0.0 {
+                tps[b] = ms[b].to_f64() / total
+                peak = std.num.max(peak, tps[b])
+            }
+        }
+        if peak > 0.0 {
+            for b in 0..ms.len() { efficiency[b] += tps[b] / peak }
+            families += 1
+        }
+    }
+    if families == 0 { return 2048 }
+    let knee: u64 = 0
+    while knee < ms.len() - 1 && efficiency[knee] / families.to_f64() < KNEE_EFFICIENCY { knee += 1 }
+    let m = ms[knee]
+    if m <= 512 { 512 } else if m <= 1024 { 1024 } else if m <= 2200 { 2048 } else { 4096 }
+}
+
+/// Repeatable pseudo-random BF16 values in `[-scale, scale)`.
+@overflow(wrap)
+priv fn tune_bf16(len: u64, seed: u64, scale: f32) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(len)
+    let s = seed + 0x9e37_79b9_7f4a_7c15u64
+    for _ in 0..len {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        let unit = (s >> 40).to_f32() / 16777216.0f32
+        out.push(tusk_gpu.bf16_from_f32((unit * 2.0f32 - 1.0f32) * scale))
+    }
+    out
+}
+
+/// The queue and BLAS library that tuning runs on, and the buffers of the shape being tuned.
+priv struct TuneBench {
+    stream: tusk_gpu.Stream
+    blas: tusk_gpu.BlasContext
+    /// Freed together once the shape is done.
+    made: Vec<tusk_gpu.DeviceBuf>
+}
+
+/// One GEMM to time.
+priv struct TuneCase {
+    fp8: bool
+    m: u64
+    n: u64
+    k: u64
+    x: tusk_gpu.DeviceView
+    sx: tusk_gpu.DeviceView
+    sw: tusk_gpu.DeviceView
+    y: tusk_gpu.DeviceView
+}
+
+priv fn TuneBench.alloc(
+    mut b: TuneBench, rt: tusk_gpu.GpuRuntime, bytes: u64,
+) -> tusk_gpu.DeviceView needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let buf = tusk_gpu.alloc_zeros(rt, b.stream, bytes)?
+    let view = buf.view_all()
+    b.made.push(move buf)
+    view
+}
+
+/// Quantizes `[rows, k]` random BF16 values as the engine does, and returns the bytes and the scales.
+priv fn TuneBench.quantized(
+    mut b: TuneBench, rt: tusk_gpu.GpuRuntime, kernels: Kernels, fp8: bool, activations: bool, rows: u64, k: u64,
+) -> (tusk_gpu.DeviceView, tusk_gpu.DeviceView)
+    needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let q = b.alloc(rt, rows * k)?
+    let scales = b.alloc(rt, rows * F32_BYTES)?
+    let values = if activations { tune_bf16(rows * k, 2, 1.0) } else { tune_bf16(rows * k, 1, 0.05) }
+    let raw = tusk_gpu.upload_u16(rt, b.stream, values)?
+    defer tusk_gpu.free_buf(rt, move raw)
+    let x = raw.view_all()
+    if fp8 && activations {
+        quantize_tokens_fp8(kernels, x, q, scales, rows, rows, k, b.stream)?
+    } else if fp8 {
+        quantize_rows_fp8(kernels, x, q, scales, rows, k, b.stream)?
+    } else {
+        hadamard_quantize_rows_int8(kernels, x, q, scales, rows, rows, k, b.stream)?
+    }
+    b.stream.synchronize()?
+    (q, scales)
+}
+
+/// Queues `c` with weights `w` on a fused configuration, or on cuBLASLt when `config` is `.None`.
+/// Returns `false` when the shape does not fit the configuration.
+priv fn TuneBench.launch(
+    mut b: TuneBench, rt: tusk_gpu.GpuRuntime, kernels: Kernels, c: TuneCase, w: tusk_gpu.DeviceView, config: Option<u64>,
+) -> bool needs { tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    if config is .Some(i) {
+        return gemm_w8a8_config(kernels, c.fp8, i, c.x, c.sx, w, c.sw, c.y, c.m, c.n, c.k, b.stream)?
+    }
+    let mode: QuantMode = if c.fp8 { .Fp8 } else { .Int8 }
+    gemm_w8a8_dispatch(
+        rt, mut b.blas, GemmSelector.new(), kernels, mode, c.x, c.sx, w, c.sw, c.y, c.m, c.m, c.n, c.k,
+        b.stream,
+    )?
+    true
+}
+
+/// Mean microseconds of one `launch`, which takes its weights from each of `copies` in turn.
+priv fn TuneBench.time_us(
+    mut b: TuneBench,
+    rt: tusk_gpu.GpuRuntime,
+    kernels: Kernels,
+    c: TuneCase,
+    copies: [tusk_gpu.DeviceView],
+    mut next: u64,
+    config: Option<u64>,
+) -> f64 needs { std.sys.Clock, tusk_gpu.CudaSys } fails { tusk_gpu.GpuError } {
+    let start: u64 = 0
+    for i in 0..TUNE_WARMUPS + TUNE_ITERS {
+        if i == TUNE_WARMUPS {
+            b.stream.synchronize()?
+            start = std.sys.Clock.now()
+        }
+        let _ = b.launch(rt, kernels, c, copies[next % copies.len()], config)?
+        next += 1
+    }
+    b.stream.synchronize()?
+    (std.sys.Clock.now() - start).to_f64() / TUNE_ITERS.to_f64() / 1000.0
+}
+
+/// `s` with spaces in front, `width` characters long.
+priv fn pad_left(s: str, width: u64) -> str {
+    let out = ""
+    for _ in s.len()..std.num.max(width, s.len()) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+priv fn pad_int(x: i64, width: u64) -> str { pad_left("$x", width) }
+
+priv fn pad_us(us: f64) -> str { pad_left(std.text.fmt_f64_fixed(us, 1), 8) }
+
+/// The winners and their times for one weight shape, one of each per M in `ms`.
+priv struct TunedRow {
+    cells: Vec<i32>
+    us: Vec<f64>
+}
+
+priv fn TuneBench.tune_case(
+    mut b: TuneBench,
+    rt: tusk_gpu.GpuRuntime,
+    kernels: Kernels,
+    c: TuneCase,
+    copies: [tusk_gpu.DeviceView],
+    mut next: u64,
+    progress: str -> (),
+) -> (i32, f64) needs { std.sys.Clock, tusk_gpu.CudaSys } fails { TuneError } {
+    let shape = "M=${c.m} N=${c.n} K=${c.k}"
+    let reference: Option<Vec<u16>> = .None
+    let (best, best_us) = (-1i32, std.f64.INFINITY)
+    for i in 0..NUM_GEMM_CONFIGS {
+        let what = "fused configuration $i ($shape)"
+        if !tune_gpu(try b.launch(rt, kernels, c, copies[0], .Some(i)), what)? { continue }
+        let out = tune_gpu(try tusk_gpu.download_u16(b.stream, c.y, c.m * c.n), what)?
+        if reference is .Some(r) {
+            if r != out {
+                fail TuneError {
+                    msg: "configuration $i is not bit-identical to the others (fp8=${c.fp8} $shape); refusing to tune"
+                }
+            }
+        } else {
+            reference = .Some(move out)
+        }
+        let us = tune_gpu(try b.time_us(rt, kernels, c, copies, mut next, .Some(i)), what)?
+        if us < best_us {
+            best = i.to_i32()
+            best_us = us
+        }
+    }
+    let label = if c.fp8 { "fp8 " } else { "int8" }
+    let line = "$label N=${pad_int(c.n.to_i64(), 5)} K=${pad_int(c.k.to_i64(), 5)} M=${pad_int(c.m.to_i64(), 4)}: fused cfg ${pad_int(best.to_i64(), 2)} ${pad_us(best_us)} us"
+    if c.fp8 {
+        progress(line)
+        return (best, best_us)
+    }
+    let what = "cuBLASLt INT8 GEMM ($shape)"
+    let _ = tune_gpu(try b.launch(rt, kernels, c, copies[0], .None), what)?
+    let out = tune_gpu(try tusk_gpu.download_u16(b.stream, c.y, c.m * c.n), what)?
+    let same = if reference is .Some(r) { r == out } else { false }
+    if !same {
+        fail TuneError {
+            msg: "cuBLASLt INT8 is not bit-identical to the fused kernel ($shape); refusing to tune"
+        }
+    }
+    let lt_us = tune_gpu(try b.time_us(rt, kernels, c, copies, mut next, .None), what)?
+    progress("$line, cuBLASLt ${pad_us(lt_us)} us")
+    if best_us < lt_us * FUSED_MARGIN { (best, best_us) } else { (-1, lt_us) }
+}
+
+priv fn TuneBench.tune_shape(
+    mut b: TuneBench,
+    rt: tusk_gpu.GpuRuntime,
+    kernels: Kernels,
+    fp8: bool,
+    n: u64,
+    k: u64,
+    ms: [u64],
+    progress: str -> (),
+) -> TunedRow needs { std.sys.Clock, tusk_gpu.CudaSys } fails { TuneError } {
+    let (w, sw) = tune_gpu(try b.quantized(rt, kernels, fp8, false, n, k), "quantize tuning weights")?
+    let copies: Vec<tusk_gpu.DeviceView> = []
+    for _ in 0..std.num.max(TUNE_WEIGHT_BYTES / (n * k), 2) {
+        let copy = tune_gpu(try b.alloc(rt, n * k), "copy tuning weights")?
+        tune_gpu(try tusk_gpu.copy_bytes(b.stream, w, copy), "copy tuning weights")?
+        copies.push(copy)
+    }
+    let next: u64 = 0
+    let row = TunedRow { cells: [], us: [] }
+    for m in ms {
+        let (x, sx) = tune_gpu(try b.quantized(rt, kernels, fp8, true, m, k), "quantize tuning activations")?
+        let y = tune_gpu(try b.alloc(rt, m * n * BF16_BYTES), "tuning output")?
+        let (cell, us) = b.tune_case(rt, kernels, TuneCase { fp8, m, n, k, x, sx, sw, y }, copies, mut next, progress)?
+        row.cells.push(cell)
+        row.us.push(us)
+    }
+    row
+}
+
+/// Tunes one shape and frees its buffers, whether or not that worked.
+priv fn TuneBench.tune_shape_and_free(
+    mut b: TuneBench,
+    rt: tusk_gpu.GpuRuntime,
+    kernels: Kernels,
+    fp8: bool,
+    n: u64,
+    k: u64,
+    ms: [u64],
+    progress: str -> (),
+) -> TunedRow needs { std.sys.Clock, tusk_gpu.CudaSys } fails { TuneError } {
+    let r = try b.tune_shape(rt, kernels, fp8, n, k, ms, progress)
+    let idle = try b.stream.synchronize()
+    free_all(rt, std.mem.replace(mut b.made, []))
+    let row = r?
+    tune_gpu(move idle, "tuning N=$n K=$k")?
+    row
+}
+
+priv fn TuneBench.open(rt: tusk_gpu.GpuRuntime) -> TuneBench needs { tusk_gpu.CudaSys } fails { TuneError } {
+    let stream = tune_gpu(try rt.new_stream(), "tuning stream")?
+    errdefer stream.close()
+    let blas = tune_gpu(try tusk_gpu.BlasContext.new(rt), "tuning BLAS context")?
+    blas.force_blas = true
+    TuneBench { stream, blas, made: [] }
+}
+
+priv fn TuneBench.close(move b: TuneBench, rt: tusk_gpu.GpuRuntime) needs { tusk_gpu.CudaSys } {
+    let TuneBench { stream, blas, made } = move b
+    free_all(rt, move made)
+    blas.destroy(rt)
+    stream.close()
+}
+
+/// Times every option for every (mode, shape, M bucket) on this GPU and returns the winners, which
+/// takes minutes. `progress` gets one line per case. `rt` must not be sealed.
+pub fn run_tune_gemm(
+    rt: tusk_gpu.GpuRuntime, kernels: Kernels, progress: str -> (),
+) -> TuneFile needs { std.sys.Clock, tusk_gpu.CudaSys } fails { TuneError } {
+    run_tune_shapes(rt, kernels, w8a8_shapes(), w8a8_bucket_ms(), progress)?
+}
+
+/// `run_tune_gemm` over chosen shapes and Ms. `apply_tuning` takes the result only when they are the
+/// full `w8a8_shapes()` and `w8a8_bucket_ms()`.
+priv fn run_tune_shapes(
+    rt: tusk_gpu.GpuRuntime, kernels: Kernels, shapes: [(u64, u64)], ms: [u64], progress: str -> (),
+) -> TuneFile needs { std.sys.Clock, tusk_gpu.CudaSys } fails { TuneError } {
+    let id = tune_device_id(rt)?
+    let b = TuneBench.open(rt)?
+    defer b.close(rt)
+    let (int8, int8_us) = b.tune_mode(rt, kernels, false, shapes, ms, progress)?
+    let file = TuneFile {
+        format: TUNE_FORMAT,
+        gpu: id.name.clone(),
+        sm: id.sm,
+        driver: id.driver,
+        tusk_version: TUSK_VERSION,
+        int8,
+        fp8: .None,
+        prefill_cap_int8: .Some(choose_prefill_cap(ms, int8_us)),
+        prefill_cap_fp8: .None,
+    }
+    if rt.info.supports_native_fp8() {
+        let (fp8, fp8_us) = b.tune_mode(rt, kernels, true, shapes, ms, progress)?
+        file.fp8 = .Some(fp8)
+        file.prefill_cap_fp8 = .Some(choose_prefill_cap(ms, fp8_us))
+    }
+    progress("prefill_batch_token_cap: int8=${show_cap(file.prefill_cap_int8)}, fp8=${show_cap(file.prefill_cap_fp8)}")
+    file
+}
+
+priv fn show_cap(cap: Option<u64>) -> str { if cap is .Some(c) { "$c" } else { "none" } }
+
+/// The `[shape][m]` winners and their times in microseconds.
+priv fn TuneBench.tune_mode(
+    mut b: TuneBench, rt: tusk_gpu.GpuRuntime, kernels: Kernels, fp8: bool, shapes: [(u64, u64)], ms: [u64], progress: str -> (),
+) -> (Vec<Vec<i32>>, Vec<Vec<f64>>) needs { std.sys.Clock, tusk_gpu.CudaSys } fails { TuneError } {
+    let cells: Vec<Vec<i32>> = []
+    let times: Vec<Vec<f64>> = []
+    for (n, k) in shapes {
+        let row = b.tune_shape_and_free(rt, kernels, fp8, n, k, ms, progress)?
+        let TunedRow { cells: row_cells, us } = move row
+        cells.push(move row_cells)
+        times.push(move us)
+    }
+    (cells, times)
+}
+
+/// Writes `file` to `path` as JSON, making its directory first.
+pub fn save_tune_file(file: TuneFile, path: str) needs { std.sys.Fs } fails { TuneError } {
+    if (try std.path.parent(path)) is .Ok(dir) {
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            std.sys.IoError { kind, .. } => fail TuneError { msg: "failed to create $dir: $kind" }
+        }
+    }
+    try { std.sys.write_text(path, std.json.encode_pretty(file))? } catch {
+        std.sys.IoError { kind, .. } => fail TuneError { msg: "failed to write $path: $kind" }
+    }
+}

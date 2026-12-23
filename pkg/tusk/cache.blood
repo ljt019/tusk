@@ -1,0 +1,293 @@
+/// The GPU prefix cache: one slab allocated at startup that holds every live and cached prefix, with
+/// typed views of the state inside it. Offsets and leases come from cache_alloc.blood.
+namespace tusk
+
+/// Why the prefix pool refused a request.
+pub struct CacheError {
+    pub msg: str
+}
+
+/// Per-layer pointer tables from `PrefixPool.pack_reserved_ptrs`, one entry per reservation in each.
+pub struct PrefillPtrSlots {
+    pub k_slots: Vec<tusk_gpu.PtrSlot>
+    pub v_slots: Vec<tusk_gpu.PtrSlot>
+    pub rec_slots: Vec<tusk_gpu.PtrSlot>
+    pub conv_slots: Vec<tusk_gpu.PtrSlot>
+}
+
+/// The slab and the allocator over it. Nothing allocates device memory after `new`. Give the slab
+/// back with `close`; dropping the pool leaks it until the runtime closes.
+pub struct PrefixPool {
+    priv slab: tusk_gpu.ByteSlab
+    priv layout: PrefixLayout
+    priv alloc: SpanAllocator
+}
+
+/// Allocates a zeroed slab of `pool_bytes`, rounded down to whole layout units. `retain_max_bytes`
+/// caps how much may stay cached between batches; live prefixes still lease from the whole slab.
+pub fn PrefixPool.new(
+    rt: tusk_gpu.GpuRuntime,
+    stream: tusk_gpu.Stream,
+    config: TextConfig,
+    pool_bytes: u64,
+    retain_max_bytes: Option<u64>,
+) -> PrefixPool needs { tusk_gpu.CudaSys } fails { CacheError } {
+    let layout = PrefixLayout.from_dims(
+        config.num_linear_attention_layers(),
+        config.num_full_attention_layers(),
+        config.linear_num_value_heads,
+        config.gdn_conv_dim(),
+        config.num_key_value_heads,
+        config.head_dim,
+    )
+    let total_units = pool_bytes / layout.unit_bytes
+    if total_units == 0 {
+        fail CacheError {
+            msg: "prefix pool ($pool_bytes B) is smaller than one ${layout.unit_bytes} B slab unit"
+        }
+    }
+    let retain_max_units = match retain_max_bytes {
+        .Some(b) => b / layout.unit_bytes,
+        .None => total_units,
+    }
+    let slab = try {
+        tusk_gpu.ByteSlab.alloc(rt, stream, total_units * layout.unit_bytes)?
+    } catch {
+        tusk_gpu.GpuError { msg } => fail CacheError { msg: "allocating the prefix pool: $msg" },
+    }
+    PrefixPool { slab, layout, alloc: SpanAllocator.new(total_units, retain_max_units) }
+}
+
+/// Frees the slab after waiting for queued work that may still use it.
+pub fn PrefixPool.close(move pool: PrefixPool, rt: tusk_gpu.GpuRuntime) needs { tusk_gpu.CudaSys } {
+    tusk_gpu.ByteSlab.close(move pool.slab, rt)
+}
+
+/// Cache key of a prefix: its token ids and the content hashes of its images.
+pub fn PrefixPool.compute_key(prefix_ids: [u32], image_hashes: [[u8; 32]]) -> [u8; 32] {
+    compute_prefix_key(prefix_ids, image_hashes)
+}
+
+pub fn PrefixPool.layout(pool: PrefixPool) -> PrefixLayout { pool.layout.clone() }
+
+/// Bytes actually allocated for the slab.
+pub fn PrefixPool.pool_bytes(pool: PrefixPool) -> u64 { pool.slab.len_bytes() }
+
+// ---------------------------------------------------------------------------------------------
+// Leases
+// ---------------------------------------------------------------------------------------------
+
+/// Looks `key` up, counting a hit or a miss. `pin` the result before the next call that may evict it.
+pub fn PrefixPool.get(mut pool: PrefixPool, key: [u8; 32]) -> Option<PrefixState> { pool.alloc.get(key) }
+
+/// Protects the committed prefix at `unit_off` until a matching `unpin`. Pins nest. `false` when no
+/// committed prefix starts there.
+pub fn PrefixPool.pin(mut pool: PrefixPool, unit_off: u64) -> bool { pool.alloc.pin(unit_off) }
+
+/// Drops one pin. `false` when nothing at `unit_off` is pinned.
+pub fn PrefixPool.unpin(mut pool: PrefixPool, unit_off: u64) -> bool { pool.alloc.unpin(unit_off) }
+
+/// Whether `key` is cached or a `p_len`-token prefix could be reserved right now.
+pub fn PrefixPool.can_fit(mut pool: PrefixPool, key: [u8; 32], p_len: u64) -> bool {
+    pool.alloc.can_reserve(key, pool.layout.units_for(p_len))
+}
+
+/// Reserves room for a `p_len`-token prefix, evicting unpinned entries if it must, and returns
+/// `(unit_off, units)`. End it with `commit` or `cancel_reservation`.
+pub fn PrefixPool.reserve(mut pool: PrefixPool, p_len: u64) -> Option<(u64, u64)> {
+    let units = pool.layout.units_for(p_len)
+    let unit_off = pool.alloc.reserve(units)?
+    .Some((unit_off, units))
+}
+
+/// Frees the reservation at `unit_off`; does nothing if there is none.
+pub fn PrefixPool.cancel_reservation(mut pool: PrefixPool, unit_off: u64) {
+    pool.alloc.cancel_reservation(unit_off)
+}
+
+/// Turns the reservation at `unit_off` into a readable prefix cached under `key`. Fails unless the
+/// reservation has exactly the units that `p_len` tokens take. The result starts unpinned.
+pub fn PrefixPool.commit(
+    mut pool: PrefixPool,
+    key: [u8; 32],
+    unit_off: u64,
+    p_len: u64,
+    rope_delta: i32,
+) -> PrefixState fails { CacheError } {
+    let units = pool.layout.units_for(p_len)
+    if !pool.alloc.is_reserved(unit_off, units) { fail not_reserved(unit_off, units) }
+    try { pool.alloc.commit(key, unit_off, p_len, rope_delta)? } catch {
+        NoReservation { unit_off: at } => fail not_reserved(at, units),
+    }
+}
+
+priv fn not_reserved(unit_off: u64, units: u64) -> CacheError {
+    CacheError { msg: "span ($unit_off, $units) is not an active reservation" }
+}
+
+/// Drops every unpinned entry and zeroes the counters.
+pub fn PrefixPool.reset(mut pool: PrefixPool) { pool.alloc.reset() }
+
+pub fn PrefixPool.stats(pool: PrefixPool) -> CacheStats { pool.alloc.stats(pool.layout.unit_bytes) }
+
+// ---------------------------------------------------------------------------------------------
+// Typed views into the slab
+// ---------------------------------------------------------------------------------------------
+
+/// Checked view of `elems` elements at `byte_off`, for layer `layer` of `layers`. The layer check
+/// matters: one past the last layer is still inside the slab, in someone else's state.
+priv fn layer_view(
+    pool: PrefixPool, layer: u64, layers: u64, byte_off: u64, elems: u64, elem_size: u64,
+) -> tusk_gpu.DeviceView fails { CacheError } {
+    if layer >= layers { fail CacheError { msg: "layer $layer out of range 0..$layers" } }
+    try { pool.slab.view_elems(byte_off, elems, elem_size)? } catch {
+        tusk_gpu.GpuError { msg } => fail CacheError { msg },
+    }
+}
+
+/// `f32` recurrent state of linear-attention layer `gdn_layer`.
+pub fn PrefixPool.gdn_recurrent_view(
+    pool: PrefixPool, state: PrefixState, gdn_layer: u64,
+) -> tusk_gpu.DeviceView fails { CacheError } {
+    pool.gdn_recurrent_view_at(state.unit_off, gdn_layer)?
+}
+
+pub fn PrefixPool.gdn_recurrent_view_at(
+    pool: PrefixPool, unit_off: u64, gdn_layer: u64,
+) -> tusk_gpu.DeviceView fails { CacheError } {
+    let l = pool.layout
+    layer_view(pool, gdn_layer, l.n_gdn, l.rec_byte_off(unit_off, gdn_layer), l.rec_elems, CACHE_F32_BYTES)?
+}
+
+/// BF16 convolution state of linear-attention layer `gdn_layer`.
+pub fn PrefixPool.gdn_conv_view(
+    pool: PrefixPool, state: PrefixState, gdn_layer: u64,
+) -> tusk_gpu.DeviceView fails { CacheError } {
+    pool.gdn_conv_view_at(state.unit_off, gdn_layer)?
+}
+
+pub fn PrefixPool.gdn_conv_view_at(
+    pool: PrefixPool, unit_off: u64, gdn_layer: u64,
+) -> tusk_gpu.DeviceView fails { CacheError } {
+    let l = pool.layout
+    layer_view(pool, gdn_layer, l.n_gdn, l.conv_byte_off(unit_off, gdn_layer), l.conv_elems, CACHE_BF16_BYTES)?
+}
+
+/// BF16 keys of full-attention layer `full_layer`.
+pub fn PrefixPool.full_k_view(
+    pool: PrefixPool, state: PrefixState, full_layer: u64,
+) -> tusk_gpu.DeviceView fails { CacheError } {
+    pool.full_k_view_at(state.unit_off, state.prefix_len, full_layer)?
+}
+
+/// BF16 values of full-attention layer `full_layer`.
+pub fn PrefixPool.full_v_view(
+    pool: PrefixPool, state: PrefixState, full_layer: u64,
+) -> tusk_gpu.DeviceView fails { CacheError } {
+    pool.full_v_view_at(state.unit_off, state.prefix_len, full_layer)?
+}
+
+pub fn PrefixPool.full_k_view_at(
+    pool: PrefixPool, unit_off: u64, p_len: u64, full_layer: u64,
+) -> tusk_gpu.DeviceView fails { CacheError } {
+    let l = pool.layout
+    let (k_off, _) = l.kv_byte_offs(unit_off, p_len, full_layer)
+    layer_view(pool, full_layer, l.n_full, k_off, l.kv_elems_per_tok * p_len, CACHE_BF16_BYTES)?
+}
+
+pub fn PrefixPool.full_v_view_at(
+    pool: PrefixPool, unit_off: u64, p_len: u64, full_layer: u64,
+) -> tusk_gpu.DeviceView fails { CacheError } {
+    let l = pool.layout
+    let (_, v_off) = l.kv_byte_offs(unit_off, p_len, full_layer)
+    layer_view(pool, full_layer, l.n_full, v_off, l.kv_elems_per_tok * p_len, CACHE_BF16_BYTES)?
+}
+
+// Byte ranges are `(start, end)` in the slab, so also in `slab_view_bf16` and `slab_view_f32`.
+
+pub fn PrefixPool.gdn_conv_byte_range(pool: PrefixPool, unit_off: u64, gdn_layer: u64) -> (u64, u64) {
+    let start = pool.layout.conv_byte_off(unit_off, gdn_layer)
+    (start, start + pool.layout.conv_elems * CACHE_BF16_BYTES)
+}
+
+pub fn PrefixPool.gdn_rec_byte_range(pool: PrefixPool, unit_off: u64, gdn_layer: u64) -> (u64, u64) {
+    let start = pool.layout.rec_byte_off(unit_off, gdn_layer)
+    (start, start + pool.layout.rec_elems * CACHE_F32_BYTES)
+}
+
+/// The key range, then the value range.
+pub fn PrefixPool.full_kv_byte_ranges(
+    pool: PrefixPool, unit_off: u64, p_len: u64, full_layer: u64,
+) -> ((u64, u64), (u64, u64)) {
+    let (k_off, v_off) = pool.layout.kv_byte_offs(unit_off, p_len, full_layer)
+    let bytes = pool.layout.kv_elems_per_tok * p_len * CACHE_BF16_BYTES
+    ((k_off, k_off + bytes), (v_off, v_off + bytes))
+}
+
+/// The whole slab as BF16 elements.
+pub fn PrefixPool.slab_view_bf16(pool: PrefixPool) -> tusk_gpu.DeviceView { pool.slab.view_all(CACHE_BF16_BYTES) }
+
+/// The whole slab as `f32` elements.
+pub fn PrefixPool.slab_view_f32(pool: PrefixPool) -> tusk_gpu.DeviceView { pool.slab.view_all(CACHE_F32_BYTES) }
+
+// ---------------------------------------------------------------------------------------------
+// Prefill pointer tables
+// ---------------------------------------------------------------------------------------------
+
+/// Packs the device address of every layer's state, for every reservation `(unit_off, units, p_len)`,
+/// into `dst` in one stream-ordered copy. Reservations must be distinct, active and sized for their
+/// `p_len`, so the kernels that write through these tables can touch nothing else. Keep them
+/// reserved until those kernels finish.
+pub fn PrefixPool.pack_reserved_ptrs(
+    pool: PrefixPool,
+    reservations: [(u64, u64, u64)],
+    prefix_lens: tusk_gpu.PrefixLens,
+    stream: tusk_gpu.Stream,
+    dst: tusk_gpu.DeviceBuf,
+) -> (tusk_gpu.PackedPtrs, PrefillPtrSlots) needs { tusk_gpu.CudaSys } fails { CacheError } {
+    check_reservations(pool, reservations)?
+    let l = pool.layout
+    let packer = tusk_gpu.PtrPacker.with_capacity(2 * (l.n_full + l.n_gdn) * reservations.len())
+    let slots = PrefillPtrSlots { k_slots: [], v_slots: [], rec_slots: [], conv_slots: [] }
+    let views: Vec<tusk_gpu.DeviceView> = Vec.with_capacity(reservations.len())
+    try {
+        for layer in 0..l.n_full {
+            views.clear()
+            for r in reservations { views.push(pool.full_k_view_at(r.0, r.2, layer)?) }
+            slots.k_slots.push(packer.push_scaled(views, CACHE_BF16_BYTES, prefix_lens, l.kv_elems_per_tok)?)
+        }
+        for layer in 0..l.n_full {
+            views.clear()
+            for r in reservations { views.push(pool.full_v_view_at(r.0, r.2, layer)?) }
+            slots.v_slots.push(packer.push_scaled(views, CACHE_BF16_BYTES, prefix_lens, l.kv_elems_per_tok)?)
+        }
+        for layer in 0..l.n_gdn {
+            views.clear()
+            for r in reservations { views.push(pool.gdn_recurrent_view_at(r.0, layer)?) }
+            slots.rec_slots.push(packer.push_fixed(views, CACHE_F32_BYTES, l.rec_elems)?)
+        }
+        for layer in 0..l.n_gdn {
+            views.clear()
+            for r in reservations { views.push(pool.gdn_conv_view_at(r.0, layer)?) }
+            slots.conv_slots.push(packer.push_fixed(views, CACHE_BF16_BYTES, l.conv_elems)?)
+        }
+        (packer.write_into(stream, dst)?, slots)
+    } catch {
+        tusk_gpu.GpuError { msg } => fail CacheError { msg },
+        CacheError { msg } => fail CacheError { msg },
+    }
+}
+
+priv fn check_reservations(pool: PrefixPool, reservations: [(u64, u64, u64)]) fails { CacheError } {
+    let seen: Set<u64> = Set.new()
+    for (unit_off, units, p_len) in reservations {
+        if !seen.insert(unit_off) { fail CacheError { msg: "duplicate reserved span unit_off $unit_off" } }
+        let expected = pool.layout.units_for(p_len)
+        if units != expected {
+            fail CacheError {
+                msg: "reserved span units $units != layout units $expected for p_len=$p_len"
+            }
+        }
+        if !pool.alloc.is_reserved(unit_off, units) { fail not_reserved(unit_off, units) }
+    }
+}

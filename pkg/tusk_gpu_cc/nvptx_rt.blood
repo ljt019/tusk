@@ -1,0 +1,138 @@
+/// The CUDA definition of every device operation, as NVPTX LLVM IR.
+namespace tusk_gpu_cc
+
+/// Two instructions, because LLVM 21 emits `trap` alone and `ptxas` then assumes it can return.
+const NVPTX_TRAP: str = """
+    define internal void @__tusk_trap() alwaysinline cold noreturn nounwind {
+      call void @llvm.trap()
+      call void asm sideeffect "exit;", ""()
+      unreachable
+    }
+    """
+
+/// The IR for the operations in `ops` (full symbols) and everything they refer to. Without `fp8`
+/// the target has no E4M3 instructions, and reaching one traps.
+pub fn nvptx_runtime(ops: Vec<str>, fp8: bool) -> str fails { CcError } {
+    let out = "$NVPTX_TRAP\n"
+    for symbol in ops {
+        let op = symbol[OP_PREFIX.len()..]
+        let .Some(def) = nvptx_op(op, fp8) else { fail CcError { msg: "tusk_gpu_cc has no CUDA definition of $op" } }
+        out.push(def)
+    }
+    // libdevice picks its subnormal handling with `__nvvm_reflect("__CUDA_FTZ")`.
+    out.push("!llvm.module.flags = !{!100000}\n!100000 = !{i32 4, !\"nvvm-reflect-ftz\", i32 0}\n")
+    out
+}
+
+/// The operation `proto` as one intrinsic call.
+priv fn intrinsic(proto: str, call: str) -> Option<str> {
+    let ret = Proto.parse(proto).ret
+    if ret == "void" {
+        return .Some(op_def(proto, "  call void @$call"))
+    }
+    .Some(op_def(proto, "  %r = call $ret @$call\n  ret $ret %r"))
+}
+
+/// The operation `proto` as one PTX instruction that only computes.
+priv fn ptx_value(proto: str, ptx: str, constraints: str) -> Option<str> {
+    let p = Proto.parse(proto)
+    let call = "call ${p.ret} asm \"$ptx\", \"$constraints\"(${p.params}) nounwind memory(none)"
+    .Some(op_def(proto, "  %r = $call\n  ret ${p.ret} %r"))
+}
+
+/// An `ldmatrix` of `n` registers from the 32-bit shared address `%at`.
+priv fn ldmatrix(op: str, params: str, prepare: str, n: u64, flavor: str) -> Option<str> {
+    let regs = std.text.join(["$$$i" for i in 0..n], ", ")
+    let outs = std.text.join(["=r" for _ in 0..n], ",")
+    let ty = result_type(n, "i32")
+    let ptx = "ldmatrix.sync.aligned.m8n8.x$n$flavor.shared.b16 {$regs}, [$$$n];"
+    let call = "  %r = call $ty asm \"$ptx\", \"$outs,r\"(i32 %at) convergent nounwind memory(read)\n"
+    .Some(op_def("void $op($params)", "$prepare$call${store_result("%out", n, "i32")}"))
+}
+
+/// `c += a @ b` on the tensor cores, with `acc` the accumulator's LLVM type.
+priv fn mma(op: str, kind: str, acc: str) -> Option<str> {
+    let reg = if acc == "float" { "f" } else { "r" }
+    let loads = "${load_fields("a", "%pa", 4, "i32")}${load_fields("b", "%pb", 2, "i32")}${load_fields("c", "%pc", 4, acc)}"
+    let ty = result_type(4, acc)
+    let ptx = "mma.sync.aligned.$kind {$$0, $$1, $$2, $$3}, {$$4, $$5, $$6, $$7}, {$$8, $$9}, {$$10, $$11, $$12, $$13};"
+    let constraints = "=$reg,=$reg,=$reg,=$reg,r,r,r,r,r,r,$reg,$reg,$reg,$reg"
+    let args = "i32 %a0, i32 %a1, i32 %a2, i32 %a3, i32 %b0, i32 %b1, $acc %c0, $acc %c1, $acc %c2, $acc %c3"
+    let call = "  %r = call $ty asm \"$ptx\", \"$constraints\"($args) convergent nounwind memory(none)\n"
+    .Some(op_def("void $op(ptr %pc, ptr %pa, ptr %pb)", "$loads$call${store_result("%pc", 4, acc)}"))
+}
+
+/// An E4M3 operation on a target without the instruction.
+priv fn fp8_trap(proto: str) -> Option<str> {
+    let ret = Proto.parse(proto).ret
+    let tail = if ret == "void" { "" } else { "\n  ret $ret poison" }
+    .Some(op_def(proto, "  call void @__tusk_trap()$tail"))
+}
+
+/// `cp.async.wait_group` takes an immediate, so the count selects one of eight instructions.
+priv fn wait_group() -> str {
+    let cases = "  switch i32 %n, label %other [\n"
+    let blocks = ""
+    for i in 0u64..8 {
+        cases.push("    i32 $i, label %w$i\n")
+        blocks.push("w$i:\n  call void asm sideeffect \"cp.async.wait_group $i;\", \"~{memory}\"() nounwind\n  ret void\n")
+    }
+    op_def("void cp_async_wait_group(i32 %n)", "$cases  ]\n${blocks}other:\n  call void @__tusk_trap()")
+}
+
+/// The definition of `op`, without the `__tusk_gpu_` prefix.
+priv fn nvptx_op(op: str, fp8: bool) -> Option<str> {
+    if mem_op(op, false) is .Some(def) {
+        return .Some(def.clone())
+    }
+    match op {
+        "tid" => intrinsic("i32 $op()", "llvm.nvvm.read.ptx.sreg.tid.x()"),
+        "ntid" => intrinsic("i32 $op()", "llvm.nvvm.read.ptx.sreg.ntid.x()"),
+        "bid_x" => intrinsic("i32 $op()", "llvm.nvvm.read.ptx.sreg.ctaid.x()"),
+        "bid_y" => intrinsic("i32 $op()", "llvm.nvvm.read.ptx.sreg.ctaid.y()"),
+        "bid_z" => intrinsic("i32 $op()", "llvm.nvvm.read.ptx.sreg.ctaid.z()"),
+        "nbid_x" => intrinsic("i32 $op()", "llvm.nvvm.read.ptx.sreg.nctaid.x()"),
+        "nbid_y" => intrinsic("i32 $op()", "llvm.nvvm.read.ptx.sreg.nctaid.y()"),
+        "sync" => intrinsic("void $op()", "llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)"),
+        "trap" => intrinsic("void $op()", "__tusk_trap()"),
+
+        "smem_to_u32" => .Some(op_def("i32 $op(i64 %a)", "  %r = trunc i64 %a to i32\n  ret i32 %r")),
+        "f32_from_bits" => .Some(op_def("float $op(i32 %x)", "  %r = bitcast i32 %x to float\n  ret float %r")),
+        "f32_to_bits" => .Some(op_def("i32 $op(float %x)", "  %r = bitcast float %x to i32\n  ret i32 %r")),
+        "f32_abs" => intrinsic("float $op(float %x)", "llvm.fabs.f32(float %x)"),
+        "fmaxf" => intrinsic("float $op(float %a, float %b)", "llvm.maxnum.f32(float %a, float %b)"),
+        "fminf" => intrinsic("float $op(float %a, float %b)", "llvm.minnum.f32(float %a, float %b)"),
+
+        "to_bf" => ptx_value("i16 $op(float %x)", "cvt.rn.bf16.f32 $$0, $$1;", "=h,f"),
+        // The first source is the high half.
+        "pack_bf2" => ptx_value("i32 $op(float %lo, float %hi)", "cvt.rn.bf16x2.f32 $$0, $$2, $$1;", "=r,f,f"),
+        "f2i_rn" => ptx_value("i32 $op(float %x)", "cvt.rni.s32.f32 $$0, $$1;", "=r,f"),
+        "to_e4m3x2" if fp8 => ptx_value("i16 $op(float %lo, float %hi)", "cvt.rn.satfinite.e4m3x2.f32 $$0, $$2, $$1;", "=h,f,f"),
+        "to_e4m3x2" => fp8_trap("i16 $op(float %lo, float %hi)"),
+
+        "rsqrtf" => intrinsic("float $op(float %x)", "llvm.nvvm.rsqrt.approx.f(float %x)"),
+        "sqrtf" => intrinsic("float $op(float %x)", "llvm.sqrt.f32(float %x)"),
+        "sin_approx" => intrinsic("float $op(float %x)", "llvm.nvvm.sin.approx.f(float %x)"),
+        "cos_approx" => intrinsic("float $op(float %x)", "llvm.nvvm.cos.approx.f(float %x)"),
+        "expf" => intrinsic("float $op(float %x)", "__nv_expf(float %x)"),
+        "ln_1pf" => intrinsic("float $op(float %x)", "__nv_log1pf(float %x)"),
+        "erff" => intrinsic("float $op(float %x)", "__nv_erff(float %x)"),
+        "tanhf" => intrinsic("float $op(float %x)", "__nv_tanhf(float %x)"),
+
+        "shuffle_xor_f32" => intrinsic("float $op(float %v, i32 %m)", "llvm.nvvm.shfl.sync.bfly.f32(i32 -1, float %v, i32 %m, i32 31)"),
+        "shuffle_xor_u32" => intrinsic("i32 $op(i32 %v, i32 %m)", "llvm.nvvm.shfl.sync.bfly.i32(i32 -1, i32 %v, i32 %m, i32 31)"),
+
+        "ldmatrix_x2" => ldmatrix(op, "i64 %a, ptr %out", "  %at = trunc i64 %a to i32\n", 2, ""),
+        "ldmatrix_x2_trans" => ldmatrix(op, "i64 %a, ptr %out", "  %at = trunc i64 %a to i32\n", 2, ".trans"),
+        "ldmatrix_x4_shared_u32" => ldmatrix(op, "i32 %at, ptr %out", "", 4, ""),
+        "mma_m16n8k16_f32_bf16" => mma(op, "m16n8k16.row.col.f32.bf16.bf16.f32", "float"),
+        "mma_m16n8k32_s32_s8" => mma(op, "m16n8k32.row.col.s32.s8.s8.s32", "i32"),
+        "mma_m16n8k32_f32_e4m3" if fp8 => mma(op, "m16n8k32.row.col.f32.e4m3.e4m3.f32", "float"),
+        "mma_m16n8k32_f32_e4m3" => fp8_trap("void $op(ptr %pc, ptr %pa, ptr %pb)"),
+
+        "cp_async16" => .Some(op_def("void $op(i32 %s, i64 %g, i32 %n)", "  call void asm sideeffect \"cp.async.cg.shared.global [$$0], [$$1], 16, $$2;\", \"r,l,r,~{memory}\"(i32 %s, i64 %g, i32 %n) nounwind")),
+        "cp_async_commit_group" => .Some(op_def("void $op()", "  call void asm sideeffect \"cp.async.commit_group;\", \"~{memory}\"() nounwind")),
+        "cp_async_wait_group" => .Some(wait_group()),
+        _ => .None,
+    }
+}

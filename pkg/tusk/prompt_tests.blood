@@ -1,0 +1,162 @@
+/// Offline unit tests for prompt rendering, media placeholder expansion, and BPE tokenization.
+/// Checkpoint-backed `elephant-1` parity tests live in `prompt_model_tests.blood`.
+namespace tusk
+
+priv fn prt_noul(instructions: str) -> Question {
+    .Noul { instructions: .Some(.Str(instructions.clone())), criteria: .None }
+}
+
+/// The message rendering `state`, `suffix` and `media` is refused with, or "".
+priv fn prt_refusal(state: str, suffix: str, media: [MediaItem]) -> str {
+    try {
+        let _ = render_chat_prompt(.Str(state.clone()), suffix, media)?
+        ""
+    } catch { PromptError { why } => why }
+}
+
+priv fn prt_image() -> MediaItem { .Image { path: .None, url: .None, data: .Some("abc") } }
+
+test "video block matches qwen3vl processor" {
+    // transformers replaces only <|video_pad|>, so the template's start and end tokens wrap the
+    // per-patch blocks; qev's (and training's) prompts look exactly like this.
+    assert video_block(5, 2.0)
+        == "<|vision_start|><0.2 seconds><|vision_start|><|video_pad|><|vision_end|><1.2 seconds><|vision_start|><|video_pad|><|vision_end|><2.0 seconds><|vision_start|><|video_pad|><|vision_end|><|vision_end|>"
+}
+
+test "seconds round half to even on the exact value" {
+    let cases: Vec<(f64, str)> = [
+        (0.0, "0.0"), (0.05, "0.1"), (0.15, "0.1"), (0.25, "0.2"), (0.35, "0.3"), (0.75, "0.8"),
+        (0.95, "0.9"), (0.96, "1.0"), (1.25, "1.2"), (9.999, "10.0"), (12_345.67, "12345.7"),
+    ]
+    for (x, want) in cases {
+        assert format_seconds_1f(x) == want
+    }
+}
+
+test "video frame rate defaults and refusals" {
+    assert prompt_video_fps(.None)? == 1.0
+    assert prompt_video_fps(.Some(0.0))? == 1.0
+    assert prompt_video_fps(.Some(29.97))? == 29.97
+    let video: MediaItem = .Video { frames: [], fps: .Some(-1.0) }
+    assert prt_refusal("<video:1>", "", [video]) == "video fps must be a positive number, got -1"
+}
+
+test "slot labels exact 256" {
+    let labels = slot_labels()
+    assert labels.len() == 256
+    assert labels[0] == "A"
+    assert labels[25] == "Z"
+    assert labels[26] == "AA"
+    assert labels[255] == "JU"
+    for bad in NOT_ONE_TOKEN { assert !labels.contains(bad) }
+}
+
+test "render question matches qev" {
+    let r = render_question("refund", prt_noul("Is the customer asking for a refund?"))?
+    assert r.suffix
+        == "Question: Is the customer asking for a refund?\n\nOptions:\nA. yes: the statement is true / the answer is yes\nB. no: the statement is false / the answer is no\n\nAnswer with one letter: A, B."
+
+    let choice: Question = .Choice {
+        instructions: .Some(.Str("Which team?"))
+        criteria: [("billing", .Str("Charges, refunds")), ("fraud", .Str(""))]
+    }
+    assert render_question("team", choice)?.suffix
+        == "Question: Which team?\n\nOptions:\nA. billing: Charges, refunds\nB. fraud\n\nAnswer with one letter: A, B."
+
+    let score: Question = .Score {
+        instructions: .Some(.Str("How urgent?")), criteria: [.Str("Can wait"), .Str("Now")]
+    }
+    assert render_question("urg", score)?.suffix
+        == "Rate the state: How urgent?\n\nOptions:\nA. level 0: Can wait\nB. level 1: Now\n\nAnswer with one letter: A, B."
+}
+
+test "option order and label wording" {
+    let choice: Question = .Choice {
+        instructions: .None
+        criteria: [("a", .Null), ("b", .Str(" padded ")), ("c", .Null)]
+    }
+    let r = render_question("q", choice, .Some([2, 1]))?
+    assert r.labels == ["c", "b"]
+    assert r.n_slots == 2
+    assert r.suffix
+        == "Question: Which option applies to the state?\n\nOptions:\nA. c\nB. b: padded\n\nAnswer with one letter: A, B."
+
+    let many: Question = .Score { instructions: .None, criteria: [.Null for _ in 0..27] }
+    assert render_question("q", many)?.suffix.ends_with("\n\nAnswer with one label: ${
+        std.text.join([l.clone() for l in slot_labels().view_of()[..27]], ", ")
+    }.")
+}
+
+test "chat prompt has empty think block" {
+    let r = render_question("t", prt_noul("Test?"))?
+    let p = render_chat_prompt(.Str("hello"), r.suffix, [])?
+    assert p.starts_with("<|im_start|>system\nApply the question to the state.")
+    assert p.contains("<state>\nhello\n</state>\n\nQuestion: Test?")
+    assert p.ends_with("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+}
+
+test "media placeholder expansion" {
+    assert expand_media_placeholders("Look at <image:1> carefully.", [prt_image()])?
+        == "Look at <|vision_start|><|image_pad|><|vision_end|> carefully."
+    // Without media the text is left alone.
+    assert expand_media_placeholders("See <image:1>.", [])? == "See <image:1>."
+}
+
+test "media placeholders must name every item once, in order" {
+    let two = [prt_image(), prt_image()]
+    assert prt_refusal("<image:1><image:2>", "", two) == ""
+    for state in ["", "<image:1>", "<image:2><image:1>", "<image:1><image:1>", "<image:0>", "<image:3>", "<video:1><image:2>"] {
+        assert prt_refusal(state, "", two) != ""
+    }
+    assert prt_refusal("<image:1><image:2>", "<image:1>", two)
+        == "media placeholders belong in the state, not in a question"
+}
+
+/// A tokenizer.json with the 256 byte tokens (id = byte), the merges `a b` and `ab c` and one
+/// added token, so these rules are tested without a model.
+priv fn prt_small_tokenizer() -> BpeTokenizer fails { BpeError } {
+    let vocab: Map<str, u32> = Map.new()
+    let letters = bytes_to_unicode()
+    for i in 0..letters.len() {
+        let c = ""
+        c.push_scalar(letters[i])
+        vocab.insert(c, i.to_u32())
+    }
+    vocab.insert("ab", 256)
+    vocab.insert("abc", 257)
+    let split = std.json.encode(r"\p{N}|[\p{L}\p{M}]+|[^\s\p{L}\p{M}\p{N}]+|\s+(?!\S)|\s+")
+    let json = """
+        {
+          "added_tokens": [
+            {"id": 258, "content": "<x>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+          ],
+          "normalizer": {"type": "NFC"},
+          "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": $split}, "behavior": "Isolated", "invert": false},
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}
+          ]},
+          "decoder": {"type": "ByteLevel"},
+          "model": {"type": "BPE", "vocab": ${std.json.encode(vocab)}, "merges": [["a", "b"], ["ab", "c"]]}
+        }
+        """
+    BpeTokenizer.from_json(std.bytes.of_str(json))?
+}
+
+test "bpe merges by rank, matches added tokens and composes" {
+    let t = prt_small_tokenizer()?
+    assert t.encode("abcab<x>a<x")? == [257, 256, 258, 97, 60, 120]
+    assert t.token_to_id("<x>") == .Some(258)
+    // e + U+0301 becomes U+00E9.
+    assert t.encode("e\u{301}")? == [0xc3, 0xa9]
+    assert t.decode([257, 258, 0xc3, 0xa9]) == "abc<x>\u{e9}"
+    assert t.encode("")?.is_empty()
+}
+
+test "bpe refuses a file it cannot follow" {
+    for bad in ["", "{}", "[1]", "{\"model\":{\"type\":\"WordPiece\",\"vocab\":{},\"merges\":[]}}"] {
+        let refused = try { let _ = BpeTokenizer.from_json(std.bytes.of_str(bad))?; false } catch {
+            BpeError { .. } => true
+        }
+        assert refused
+    }
+}

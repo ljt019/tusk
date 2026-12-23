@@ -1,0 +1,19 @@
+/// tusk's GPU host layer: the CUDA driver, cuBLAS and cuBLASLt behind bounds-checked handles.
+///
+/// Everything lives in this one namespace, so callers write `tusk_gpu.init_device(0)?` and
+/// `tusk_gpu.BlasContext.new(rt)?` whichever file declares it:
+///
+///   sys.blood     the C ABI (`CudaSys`) and the header constants it needs
+///   driver.blood  runtime, streams, buffers, pinned memory, modules and kernel launches
+///   tables.blood  index and pointer tables checked on the host before a kernel reads them
+///   blas.blood    GEMMs with cached plans and one shared algorithm per shape
+///
+/// A process, or a test, wires the C calls once with `provide { tusk_gpu.CudaSys } { .. }`.
+/// `CudaSys` is `shareable`, so scoped workers inherit it; every helper here binds the CUDA context
+/// to the calling thread before its first driver call.
+namespace tusk_gpu
+
+/// The package's name and version, for logs and cache keys.
+pub fn gpu_version_tag() -> str {
+    "tusk_gpu-0.4.0"
+}

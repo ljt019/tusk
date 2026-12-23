@@ -1,0 +1,377 @@
+/// The HTTP API: `/health`, `/v1/models`, `/v1/systemone` and `/metrics`, answered from a
+/// `DecisionBackend`.
+namespace tusk
+
+/// Largest request body accepted; a longer one is answered 413.
+pub const MAX_BODY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Connections held at once. Each has at most one request running, so a worker queue this long
+/// never sheds a request.
+priv const MAX_CONNECTIONS: u64 = 10_000
+
+priv const REQUEST_ID_HEADER: str = "x-typesafe-request-id"
+priv const MODEL_RELEASE_DATE: str = "2026-10-21"
+
+pub struct ServerConfig {
+    /// IPv4 address to listen on.
+    pub host: str
+    /// Port to listen on; 0 lets the system pick one.
+    pub port: u16
+    pub model_name: str
+    /// Other names requests may use for the model; see `build_model_aliases`.
+    pub aliases: Set<str>
+    /// Used when a request has no `debias` parameter.
+    pub default_debias: u64
+    pub tusk_version: str
+}
+
+/// Why the server could not start, or stopped.
+@derive(Eq, Show)
+pub struct ServeError {
+    pub msg: str
+}
+
+priv fn json_response(status: u16, move w: std.json.Writer) -> http.Response {
+    http.Response.text(status, w.finish()).with_content_type("application/json")
+}
+
+/// `{"detail": [{"loc": ["body"], "msg": .., "type": ..}]}`, as FastAPI reports a bad body.
+priv fn body_error(status: u16, msg: str, kind: str) -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("detail")
+    w.begin_array()
+    w.begin_object()
+    w.key("loc")
+    w.begin_array()
+    w.str("body")
+    w.end_array()
+    w.field_str("msg", msg)
+    w.field_str("type", kind)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    json_response(status, move w)
+}
+
+/// `x` rounded to `1 / scale`.
+priv fn round_to(x: f64, scale: f64) -> f64 { (x * scale).round() / scale }
+
+priv fn gib(bytes: u64) -> f64 { round_to(bytes.to_f64() / 1_073_741_824.0, 1000.0) }
+
+priv fn health_response(config: ServerConfig) -> http.Response needs { DecisionBackend } {
+    let w = std.json.Writer.new()
+    let stats = match move (try DecisionBackend.worker_stats()) {
+        .Ok(stats) => stats,
+        .Err(e) => {
+            w.begin_object()
+            w.field_str("status", "unavailable")
+            w.field_str("error", e.msg)
+            w.end_object()
+            return json_response(503, move w)
+        }
+    }
+    let info = DecisionBackend.engine_info()
+    let cache = stats.cache
+    let lookups = cache.hits + cache.misses
+    let hit_rate = if lookups > 0 { cache.hits.to_f64() / lookups.to_f64() } else { 0.0 }
+    let mib: u64 = 1024 * 1024
+    w.begin_object()
+    w.field_str("status", "ok")
+    w.field_str("engine", "tusk")
+    w.field_str("model", config.model_name)
+    w.field_str("prompt_version", PROMPT_VERSION)
+    w.field_str("gpu_arch", info.gpu_arch)
+    w.field_str("quant_mode", info.quant_mode)
+    w.field_bool("fp8_outer_vec", info.fp8_outer_vec)
+    w.field_bool("cpu_embed", info.cpu_embed)
+    w.field_bool("multimodal", info.multimodal)
+    w.field_str("attention", info.attention)
+    w.field_str("readout", info.readout)
+    w.field_str("fork_mode", info.fork_mode)
+    w.field("fork_max_abs_diff", info.fork_max_abs_diff)
+    w.field_str("calibration", info.calibration)
+    w.field_f64("resident_vram_gib", gib(info.resident_vram_bytes))
+    w.field_f64("vram_budget_gib", gib(info.vram_budget_bytes))
+    w.field_f64("gpu_memory_utilization", info.gpu_memory_utilization)
+    w.key("prefix_cache")
+    w.begin_object()
+    w.field_u64("entries", cache.entries)
+    w.field_u64("used_mb", cache.used_bytes / mib)
+    w.field_u64("max_mb", cache.max_bytes / mib)
+    w.field_u64("pool_mb", cache.pool_bytes / mib)
+    w.field_u64("hits", cache.hits)
+    w.field_u64("misses", cache.misses)
+    w.field_u64("evictions", cache.evictions)
+    w.field_f64("hit_rate", round_to(hit_rate, 10_000.0))
+    w.end_object()
+    w.end_object()
+    json_response(200, move w)
+}
+
+priv fn sorted_aliases(config: ServerConfig) -> Vec<str> {
+    let names = config.aliases.items()
+    names.sort()
+    names
+}
+
+priv fn models_response(config: ServerConfig) -> http.Response needs { DecisionBackend } {
+    let info = DecisionBackend.engine_info()
+    let name = config.model_name
+    let models: Vec<ModelMetadata> = [ModelMetadata {
+        name: name.clone(),
+        description: "tusk $name decision model (${info.model_type}, ${info.quant_mode}, ${info.attention})",
+        release_date: MODEL_RELEASE_DATE,
+    }]
+    for alias in move sorted_aliases(config) {
+        if alias == name { continue }
+        models.push(ModelMetadata {
+            name: alias,
+            description: "alias for $name",
+            release_date: MODEL_RELEASE_DATE,
+        })
+    }
+    http.Response.json(200, ModelMetadataList { models })
+}
+
+priv fn metrics_response(config: ServerConfig, metrics: Mutex<MetricsRecorder>) -> http.Response needs { DecisionBackend, std.sys.Fs } {
+    let info = DecisionBackend.engine_info()
+    let queue_depth = DecisionBackend.queue_depth()
+    let snapshot = MetricsSnapshotInfo {
+        model_name: config.model_name.clone(),
+        version: config.tusk_version.clone(),
+        quant_mode: info.quant_mode.clone(),
+        attention: info.attention.clone(),
+        fork_mode: info.fork_mode.clone(),
+        gpu_arch: info.gpu_arch.clone(),
+        queue_depth,
+        resident_vram_bytes: info.resident_vram_bytes,
+        vram_budget_bytes: info.vram_budget_bytes,
+        prefix_pool_bytes: info.prefix_pool_bytes,
+        worker: (try DecisionBackend.worker_stats()).ok(),
+    }
+    let process = process_stats()
+    let text = metrics.with { mut m => render_prometheus(m, snapshot, process) }
+    http.Response.text(200, text).with_content_type("text/plain; version=0.0.4; charset=utf-8")
+}
+
+@derive(Copy)
+priv struct DecideParams {
+    debug: bool
+    debias: Option<u64>
+}
+
+/// The `debug` and `debias` parameters of a query string. Others are ignored.
+priv fn read_decide_params(query: str) -> DecideParams fails { http.QueryError } {
+    let debug: Option<bool> = .None
+    let debias: Option<u64> = .None
+    for pair in http.parse_query_pairs(query)? {
+        let (key, value) = (pair.0.clone(), pair.1.clone())
+        match key {
+            "debug" => {
+                if debug is .Some(_) { fail http.QueryError.DuplicateField { name: key } }
+                debug = .Some(!value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false"))
+            }
+            "debias" => {
+                if debias is .Some(_) { fail http.QueryError.DuplicateField { name: key } }
+                debias = .Some(std.num.parse_u64(value) ?? {
+                    fail http.QueryError.InvalidField { name: key, detail: "expected a whole number" }
+                })
+            }
+            _ => {}
+        }
+    }
+    DecideParams { debug: debug ?? false, debias }
+}
+
+/// The client's request id when it sent a printable one, or a new `tusk-<16 hex digits>`.
+priv fn request_id(req: http.Request) -> str needs { std.sys.Clock, std.sys.Random } {
+    if req.header(REQUEST_ID_HEADER) is .Some(id) {
+        let bytes: [u8] = id
+        if bytes.all({ c => c == '\t' || (c >= ' ' && c <= '~') }) { return id }
+    }
+    let raw = std.sys.Random.bytes(8) ?? {
+        // No system randomness: the clock still tells requests apart.
+        let clock = std.bytes.Bytes.new()
+        clock.push_u64_be(std.sys.Clock.now())
+        clock.into_vec()
+    }
+    "tusk-${std.enc.hex_str(raw)}"
+}
+
+/// Whether an engine failure is the request's fault.
+priv fn is_request_fault(msg: str) -> bool {
+    msg.contains("limit is") || msg.contains("placeholder") || msg.contains("media") || msg.contains("options exceed")
+}
+
+priv fn decide_response(req: http.Request, params: DecideParams, config: ServerConfig) -> http.Response needs { DecisionBackend } {
+    let parsed = match move (try SystemOneRequest.from_json(req.body_bytes())) {
+        .Ok(parsed) => parsed,
+        .Err(e) => return body_error(422, e.message(), "json_invalid"),
+    }
+    if (try parsed.validate()) is .Err(e) { return body_error(422, e.message(), "value_error") }
+
+    let requested = if parsed.model.is_empty() { "jev-latest" } else { parsed.model.clone() }
+    if requested != config.model_name && !config.aliases.contains(requested) {
+        let allowed = std.text.join([std.json.encode(a) for a in sorted_aliases(config)], ", ")
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str(
+            "detail",
+            "model ${std.json.encode(requested)} is not served; available: ${config.model_name} plus aliases [$allowed]",
+        )
+        w.end_object()
+        return json_response(404, move w)
+    }
+
+    let debias = std.num.max<u64>(params.debias ?? config.default_debias, 1)
+    match move (try DecisionBackend.decide(parsed, debias, params.debug)) {
+        .Ok(reply) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("model", config.model_name)
+            w.field("answers", reply.response.answers)
+            w.field("usage", reply.response.usage)
+            w.field("qev", reply.meta)
+            w.end_object()
+            json_response(200, move w)
+        }
+        .Err(e) => body_error(if is_request_fault(e.msg) { 422 } else { 500 }, e.msg, "value_error"),
+    }
+}
+
+priv fn systemone_response(req: http.Request, config: ServerConfig) -> http.Response needs { DecisionBackend, std.sys.Clock, std.sys.Random } {
+    let start = std.sys.Clock.now()
+    // The parser admits only ASCII request targets, so the query is always text.
+    let query = std.bytes.to_str(req.query()) ?? ""
+    let params = match (try read_decide_params(query)) {
+        .Ok(params) => params,
+        .Err(e) => return http.Response.text(400, "Failed to deserialize query string: ${e.describe()}"),
+    }
+    let id = request_id(req)
+    let response = decide_response(req, params, config)
+    let ms = std.text.fmt_f64_fixed((std.sys.Clock.now() - start).to_f64() / 1_000_000.0, 2)
+    response
+        .with_header(REQUEST_ID_HEADER, id)
+        .with_header("x-tusk-server-time-ms", ms)
+        .with_header("x-qev-server-time-ms", ms)
+}
+
+priv fn route_request(req: http.Request, path: str, config: ServerConfig, metrics: Mutex<MetricsRecorder>) -> http.Response needs { DecisionBackend, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let is_post = path == "/v1/systemone"
+    if !is_post && path != "/health" && path != "/v1/models" && path != "/metrics" { return http.Response.empty(404) }
+    let method = req.method()
+    let allowed = if is_post { method is .Post } else { method is .Get | .Head }
+    if !allowed { return http.Response.empty(405).with_header("Allow", if is_post { "POST" } else { "GET,HEAD" }) }
+    if req.body_bytes().len() > MAX_BODY_BYTES { return http.Response.empty(413) }
+    match path {
+        "/health" => health_response(config),
+        "/v1/models" => models_response(config),
+        "/metrics" => metrics_response(config, metrics),
+        _ => systemone_response(req, config),
+    }
+}
+
+priv fn finish_request(metrics: Mutex<MetricsRecorder>, path: str) {
+    metrics.with { mut m => m.request_finished(path) }
+}
+
+/// Answers `req`, whose head arrived when the clock read `arrived_ns`, and records it in `metrics`.
+priv fn handle_arrived(req: http.Request, config: ServerConfig, metrics: Mutex<MetricsRecorder>, arrived_ns: u64) -> http.Response needs { DecisionBackend, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let path = std.bytes.to_str(req.path()) ?? ""
+    metrics.with { mut m => m.request_started(path) }
+    defer finish_request(metrics, path)
+    let response = route_request(req, path, config, metrics)
+    let elapsed = std.u64.saturating_sub(std.sys.Clock.now(), arrived_ns)
+    let seconds = elapsed.to_f64() / 1_000_000_000.0
+    metrics.with { mut m => m.observe(path, http.method_name(req.method()), response.status, seconds) }
+    response
+}
+
+/// Answers one request and records it in `metrics`. Blocks while the backend works.
+///
+/// `metrics` sits in a `Mutex` because worker threads share it and a `linear` struct is not
+/// `Shareable` by itself. It is locked only to count a request or render a scrape.
+pub fn handle_http_request(req: http.Request, config: ServerConfig, metrics: Mutex<MetricsRecorder>) -> http.Response needs { DecisionBackend, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    handle_arrived(req, config, metrics, std.sys.Clock.now())
+}
+
+/// Runs routed requests on the worker pool, so a slow decision holds up no other connection.
+priv layer ServerWorker(config: ServerConfig, metrics: Mutex<MetricsRecorder>): http.WorkerHandler needs { DecisionBackend, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(handle_arrived(req, config, metrics, meta.start_ns))
+    }
+}
+
+/// Routes requests to the workers. What matches no route is answered here, on the reactor.
+priv layer ServerExchange(config: ServerConfig, metrics: Mutex<MetricsRecorder>): http.Exchange needs { DecisionBackend, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let plan = http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY_BYTES) }
+        b.add_with_plan(.Get, "/health", 0, plan)?
+        b.add_with_plan(.Get, "/v1/models", 1, plan)?
+        b.add_with_plan(.Post, "/v1/systemone", 2, plan)?
+        b.add_with_plan(.Get, "/metrics", 3, plan)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(handle_http_request(req, config, metrics))
+    }
+}
+
+/// Listens on `host:port`. Port 0 picks a free port, which the handle reports; the handle also
+/// stops the server. Pass the server to `serve_bound`.
+pub fn bind_http(host: str, port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { ServeError } {
+    let addr = std.sys.Ipv4Addr.parse(host) ?? { fail ServeError { msg: "invalid bind address $host:$port" } }
+    try {
+        http.BoundServer.bind(http.ServerConfig {
+            addr: addr.bits(),
+            port,
+            config: http.Config { max_body: MAX_BODY_BYTES, queue_at_cap: true },
+            max_conns: MAX_CONNECTIONS,
+        })?
+    } catch { e => fail ServeError { msg: "failed to bind $host:$port: ${std.text.show(e)}" } }
+}
+
+/// Serves requests on `server` until its handle is told to shut down, then finishes the ones
+/// running. As many run at once as the `Tasks` layer has threads to spare; others wait their turn.
+pub fn serve_bound(move server: http.BoundServer, config: ServerConfig, metrics: Mutex<MetricsRecorder>) needs { DecisionBackend, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { ServeError } {
+    let options = http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: MAX_CONNECTIONS },
+        workers: http.WorkerPool.max_workers(),
+        max_response_bytes: MAX_BODY_BYTES,
+    }
+    let pool = http.WorkerPool.new(options) ?? {
+        server.close()
+        fail ServeError { msg: "failed to start the request workers" }
+    }
+    defer pool.release()
+    let served = provide { http.SseHub.None, ServerWorker(config, metrics) } {
+        scope {
+            let workers = fork { pool.run() }
+            let served = provide { http.WorkerLane.FromPool(pool), http.PipeLane.None, http.Ticker.None, ServerExchange(config, metrics) } {
+                try {
+                    try { server.run()? } catch {
+                        std.sys.IoError { kind, path } => fail ServeError { msg: "server failed: ${std.text.show(std.sys.IoError { kind, path })}" },
+                        _ => ?,
+                    }
+                    ""
+                } catch {
+                    ServeError { msg } => msg.clone(),
+                    e => "server failed: ${std.text.show(e)}",
+                }
+            }
+            pool.close()
+            std.tasks.Task.join_ok(move workers)
+            served
+        }
+    }
+    if !served.is_empty() { fail ServeError { msg: served } }
+}
+
+/// Listens on `config.host:config.port` and serves requests until the process ends.
+pub fn serve_http(config: ServerConfig, metrics: Mutex<MetricsRecorder>) needs { DecisionBackend, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
+    let (server, handle) = bind_http(config.host, config.port)?
+    defer handle.release()
+    std.sys.Stdio.eprintln("tusk listening on http://${config.host}:${handle.port()} (/v1/systemone, /v1/models, /health)")
+    serve_bound(move server, config, metrics)?
+}

@@ -1,0 +1,313 @@
+/// Attention QKV preparation (zero-centered RMSNorm + interleaved 3D M-RoPE) and the vision tower's
+/// position embedding and 2D RoPE. The host fills a small device buffer with the inverse frequencies.
+namespace tusk_kernels
+
+/// How one token's head vectors are normalized and rotated.
+@derive(Copy)
+priv struct HeadRope {
+    p_inv_freq: u64
+    /// The token's temporal, height and width positions.
+    pos_t: i32
+    pos_h: i32
+    pos_w: i32
+    head_dim: i32
+    /// Leading elements that are rotated; the rest pass through.
+    rotary_dim: i32
+    sec1: i32
+    sec2: i32
+    eps: f32
+}
+
+/// Zero-centered RMSNorm of the head vector at `p_src`, then partial interleaved M-RoPE; thread `d`
+/// returns element `d` of the result. It has barriers and uses shared arrays 0 to 3, so every thread
+/// of the block must call it.
+@overflow(wrap)
+priv fn norm_and_mrope_head(p_src: u64, p_norm_w: u64, r: HeadRope) -> f32 needs { GpuDev } {
+    let red = smem_alloc(0, 32 * 4)
+    let s_head = smem_alloc(1, 256 * 4)
+    let s_cos = smem_alloc(2, 64 * 4)
+    let s_sin = smem_alloc(3, 64 * 4)
+    let d = tid()
+    let at = d.to_u64()
+
+    let v = bf(ld_u16(p_src, at))
+    let inv_rms = rsqrtf(block_sum(v * v, red) / r.head_dim.to_f32() + r.eps)
+    let normed = round_bf((v * inv_rms) * (1.0 + bf(ld_u16(p_norm_w, at))))
+    st_f32(s_head, at, normed)
+
+    let half = r.rotary_dim >> 1
+    if d < half {
+        let pos = if d % 3 == 1 && d < r.sec1 * 3 {
+            r.pos_h
+        } else if d % 3 == 2 && d < r.sec2 * 3 {
+            r.pos_w
+        } else {
+            r.pos_t
+        }
+        let angle = pos.to_f32() * ld_f32(r.p_inv_freq, at)
+        // Qwen3_5TextRotaryEmbedding casts cos/sin to bf16 before apply_rotary_pos_emb.
+        st_f32(s_cos, at, round_bf(cos_approx(angle)))
+        st_f32(s_sin, at, round_bf(sin_approx(angle)))
+    }
+    sync()
+
+    if d >= r.rotary_dim {
+        return normed
+    }
+    let j = (if d < half { d } else { d - half }).to_u64()
+    let partner = if d < half { -ld_f32(s_head, (d + half).to_u64()) } else { ld_f32(s_head, j) }
+    normed * ld_f32(s_cos, j) + partner * ld_f32(s_sin, j)
+}
+
+/// Splits `qkv_raw` rows `[q_heads * (q, gate) | kv_heads * k | kv_heads * v]` into normalized and
+/// rotated Q and K, gate and V. K and V are `[kv_heads, T, D]` when `kv_head_major != 0` and
+/// `[T, kv_heads, D]` otherwise. Grid (T, q_heads + kv_heads), block head_dim (at most 256).
+@overflow(wrap)
+pub fn attn_qkv_prep_kernel(
+    p_qkv_raw: u64,
+    p_q_norm_w: u64,
+    p_k_norm_w: u64,
+    p_inv_freq: u64,
+    p_pos_t: u64,
+    p_pos_h: u64,
+    p_pos_w: u64,
+    p_q_out: u64,
+    p_gate_out: u64,
+    p_k_out: u64,
+    p_v_out: u64,
+    t_count: i32,
+    num_q_heads: i32,
+    num_kv_heads: i32,
+    head_dim: i32,
+    rotary_dim: i32,
+    sec1: i32,
+    sec2: i32,
+    eps: f32,
+    kv_head_major: i32,
+) needs { GpuDev } {
+    let t = bid_x()
+    let h = bid_y()
+    let d = tid()
+    if t >= t_count || d >= head_dim {
+        return
+    }
+    let tok = t.to_u64()
+    let dim = head_dim.to_u64()
+    let q_stride = num_q_heads * 2 * head_dim
+    let kv_stride = num_kv_heads * head_dim
+    let row = p_qkv_raw + tok * (q_stride + 2 * kv_stride).to_u64() * 2
+    let rope = HeadRope {
+        p_inv_freq,
+        pos_t: ld_i32(p_pos_t, tok),
+        pos_h: ld_i32(p_pos_h, tok),
+        pos_w: ld_i32(p_pos_w, tok),
+        head_dim,
+        rotary_dim,
+        sec1,
+        sec2,
+        eps,
+    }
+
+    if h < num_q_heads {
+        let q_src = row + (h * 2 * head_dim).to_u64() * 2
+        let dst = (tok * num_q_heads.to_u64() + h.to_u64()) * dim + d.to_u64()
+        st_u16(p_gate_out, dst, ld_u16(q_src, dim + d.to_u64()))
+        st_u16(p_q_out, dst, to_bf(norm_and_mrope_head(q_src, p_q_norm_w, rope)))
+        return
+    }
+    let kh = h - num_q_heads
+    if kh >= num_kv_heads {
+        return
+    }
+    let k_src = row + (q_stride + kh * head_dim).to_u64() * 2
+    let v_src = row + (q_stride + kv_stride + kh * head_dim).to_u64() * 2
+    let head = kh.to_u64()
+    let slot = if kv_head_major != 0 {
+        head * t_count.to_u64() + tok
+    } else {
+        tok * num_kv_heads.to_u64() + head
+    }
+    let dst = slot * dim + d.to_u64()
+    st_u16(p_k_out, dst, to_bf(norm_and_mrope_head(k_src, p_k_norm_w, rope)))
+    st_u16(p_v_out, dst, ld_u16(v_src, d.to_u64()))
+}
+
+/// `attn_qkv_prep_kernel` for several prefixes of different lengths at once. Q and gate are
+/// contiguous, `[total_t, q_heads, D]`; K and V of prefix `b` go to the buffers `p_k_ptrs[b]` and
+/// `p_v_ptrs[b]`, `[kv_heads, P_b, D]`. Grid (total_t, q_heads + kv_heads), block head_dim (at most
+/// 256).
+@overflow(wrap)
+pub fn attn_qkv_prep_ragged_kernel(
+    p_qkv_raw: u64,
+    p_q_norm_w: u64,
+    p_k_norm_w: u64,
+    p_inv_freq: u64,
+    p_pos_t: u64,
+    p_pos_h: u64,
+    p_pos_w: u64,
+    p_cu_seqlens: u64,
+    p_token_to_branch: u64,
+    p_q_out: u64,
+    p_gate_out: u64,
+    p_k_ptrs: u64,
+    p_v_ptrs: u64,
+    total_t: i32,
+    num_q_heads: i32,
+    num_kv_heads: i32,
+    head_dim: i32,
+    rotary_dim: i32,
+    sec1: i32,
+    sec2: i32,
+    eps: f32,
+) needs { GpuDev } {
+    let t = bid_x()
+    let h = bid_y()
+    let d = tid()
+    if t >= total_t || d >= head_dim {
+        return
+    }
+    let tok = t.to_u64()
+    let dim = head_dim.to_u64()
+    let q_stride = num_q_heads * 2 * head_dim
+    let kv_stride = num_kv_heads * head_dim
+    let row = p_qkv_raw + tok * (q_stride + 2 * kv_stride).to_u64() * 2
+    let rope = HeadRope {
+        p_inv_freq,
+        pos_t: ld_i32(p_pos_t, tok),
+        pos_h: ld_i32(p_pos_h, tok),
+        pos_w: ld_i32(p_pos_w, tok),
+        head_dim,
+        rotary_dim,
+        sec1,
+        sec2,
+        eps,
+    }
+
+    if h < num_q_heads {
+        let q_src = row + (h * 2 * head_dim).to_u64() * 2
+        let dst = (tok * num_q_heads.to_u64() + h.to_u64()) * dim + d.to_u64()
+        st_u16(p_gate_out, dst, ld_u16(q_src, dim + d.to_u64()))
+        st_u16(p_q_out, dst, to_bf(norm_and_mrope_head(q_src, p_q_norm_w, rope)))
+        return
+    }
+    let kh = h - num_q_heads
+    if kh >= num_kv_heads {
+        return
+    }
+    let b = ld_i32(p_token_to_branch, tok).to_u64()
+    let b_start = ld_i32(p_cu_seqlens, b)
+    let b_len = ld_i32(p_cu_seqlens, b + 1) - b_start
+    let k_src = row + (q_stride + kh * head_dim).to_u64() * 2
+    let v_src = row + (q_stride + kv_stride + kh * head_dim).to_u64() * 2
+    let dst = (kh.to_u64() * b_len.to_u64() + (t - b_start).to_u64()) * dim + d.to_u64()
+    st_u16(ld_u64(p_k_ptrs, b), dst, to_bf(norm_and_mrope_head(k_src, p_k_norm_w, rope)))
+    st_u16(ld_u64(p_v_ptrs, b), dst, ld_u16(v_src, d.to_u64()))
+}
+
+/// hidden[p, d] += sum_k weights[p, k] * pos_embed[indices[p, k], d]. Grid N, block 256.
+@overflow(wrap)
+pub fn vision_pos_embed_add_kernel(
+    p_hidden: u64,
+    p_pos_embed: u64,
+    p_indices: u64,
+    p_weights: u64,
+    n: i32,
+    h: i32,
+) needs { GpuDev } {
+    let p = bid_x()
+    if p >= n {
+        return
+    }
+    let p4 = p.to_u64() * 4
+    let width = h.to_u64()
+    let rows: [u64; 4] = [0; 4]
+    let w: [f32; 4] = [0.0; 4]
+    for k in 0u64..4 {
+        unroll()
+        rows[k] = p_pos_embed + ld_i32(p_indices, p4 + k).to_u64() * width * 2
+        w[k] = ld_f32(p_weights, p4 + k)
+    }
+    let h_row = p_hidden + p.to_u64() * width * 2
+    let d = tid()
+    while d < h {
+        let at = d.to_u64()
+        let pe = w[0] * bf(ld_u16(rows[0], at))
+            + w[1] * bf(ld_u16(rows[1], at))
+            + w[2] * bf(ld_u16(rows[2], at))
+            + w[3] * bf(ld_u16(rows[3], at))
+        st_u16(h_row, at, to_bf(bf(ld_u16(h_row, at)) + round_bf(pe)))
+        d += ntid()
+    }
+}
+
+/// Vision QKV split and 2D axial RoPE. Grid (N, num_heads), block head_dim (at most 128) rounded up
+/// to a warp.
+@overflow(wrap)
+pub fn vision_qkv_rope_kernel(
+    p_qkv: u64,
+    p_pos_hw: u64,
+    p_inv_freq: u64,
+    p_q_out: u64,
+    p_k_out: u64,
+    p_v_out: u64,
+    n: i32,
+    num_heads: i32,
+    head_dim: i32,
+) needs { GpuDev } {
+    let p = bid_x()
+    let h = bid_y()
+    let d = tid()
+    if p >= n || h >= num_heads {
+        return
+    }
+    let s_q = smem_alloc(0, 128 * 4)
+    let s_k = smem_alloc(1, 128 * 4)
+    let s_cos = smem_alloc(2, 64 * 4)
+    let s_sin = smem_alloc(3, 64 * 4)
+    let patch = p.to_u64()
+    let dim = (num_heads * head_dim).to_u64()
+    let base = p_qkv + patch * 3 * dim * 2
+    let half = head_dim >> 1
+    let quarter = head_dim >> 2
+
+    let q: f32 = 0.0
+    let k: f32 = 0.0
+    let v: u16 = 0
+    if d < head_dim {
+        let off = (h * head_dim + d).to_u64()
+        q = bf(ld_u16(base, off))
+        k = bf(ld_u16(base, dim + off))
+        v = ld_u16(base, 2 * dim + off)
+        st_f32(s_q, d.to_u64(), q)
+        st_f32(s_k, d.to_u64(), k)
+    }
+    if d < half {
+        // The first quarter rotates with the height position, the second with the width position.
+        let axis: u64 = if d < quarter { 0 } else { 1 }
+        let freq = if d < quarter { d } else { d - quarter }
+        let angle = ld_i32(p_pos_hw, patch * 2 + axis).to_f32() * ld_f32(p_inv_freq, freq.to_u64())
+        st_f32(s_cos, d.to_u64(), cos_approx(angle))
+        st_f32(s_sin, d.to_u64(), sin_approx(angle))
+    }
+    sync()
+
+    if d < head_dim {
+        let j = (if d < half { d } else { d - half }).to_u64()
+        let c = ld_f32(s_cos, j)
+        let s = ld_f32(s_sin, j)
+        let q_partner: f32 = 0.0
+        let k_partner: f32 = 0.0
+        if d < half {
+            let upper = (d + half).to_u64()
+            q_partner = -ld_f32(s_q, upper)
+            k_partner = -ld_f32(s_k, upper)
+        } else {
+            q_partner = ld_f32(s_q, j)
+            k_partner = ld_f32(s_k, j)
+        }
+        let dst = (patch * num_heads.to_u64() + h.to_u64()) * head_dim.to_u64() + d.to_u64()
+        st_u16(p_q_out, dst, to_bf(q * c + q_partner * s))
+        st_u16(p_k_out, dst, to_bf(k * c + k_partner * s))
+        st_u16(p_v_out, dst, v)
+    }
+}

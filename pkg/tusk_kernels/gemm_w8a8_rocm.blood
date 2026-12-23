@@ -1,0 +1,273 @@
+/// The INT8 W8A8 GEMM with fused dequantization for RDNA 3.5 (`gfx1151`, wave32):
+///
+///   y[m, n] = bf16(f32(sum_k x[m, k] * w[n, k]) * sx[m] * sw[n])
+///
+/// Two LDS stages alternate: while the WMMAs consume one tile of K, the next is already on its way
+/// from global memory into registers, and goes to the other stage afterwards. The int32 sums are
+/// exact, so every configuration gives bit-identical results, whatever M is.
+namespace tusk_kernels
+
+/// The piece of a stage that this thread's transfer `r` moves.
+@inline(always)
+@overflow(wrap)
+priv fn chunk_at(c: GemmTile, r: u64) -> GemmChunk needs { GpuDev } {
+    gemm_chunk(c, tid().to_u32() + r.to_u32() * gemm_threads(c))
+}
+
+/// The 16 bytes at `chunk` of global row `row`, `k0` bytes into K; zeros from row `limit` on.
+@inline(always)
+@overflow(wrap)
+priv fn load_chunk(p_src: u64, row: u32, limit: u32, k: u64, k0: u32, chunk: u32) -> U32x4 needs { GpuDev } {
+    if row < limit { ld4_u8(p_src, row.to_u64() * k + (k0 + chunk * 16).to_u64()) } else { U32X4_ZERO }
+}
+
+/// The kernel behind every configuration. `mi` = `wm / 16` and `ni` = `wn / 16` are the WMMA tiles
+/// of a warp, `ai` and `bi` the chunks each thread moves per stage of `x` and of `w`; only that
+/// many entries of the arrays are used, and the loops break there (see `gemm_w8a8_cuda`).
+@inline(always)
+@overflow(wrap)
+priv fn gemm_w8a8_rocm(c: GemmTile, p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(gemm_threads(c).to_i32(), 1)
+    let k_tiles = k.to_u32() / c.bks
+    if k_tiles == 0 {
+        return
+    }
+    let steps = c.bks / 16
+    let mi = (c.wm / 16).to_u64()
+    let ni = (c.wn / 16).to_u64()
+    let ai = (c.bm * steps / gemm_threads(c)).to_u64()
+    let bi = (c.bn * steps / gemm_threads(c)).to_u64()
+    let lane = tid().to_u32() & 31
+    let l16 = lane & 15
+    let warp = tid().to_u32() >> 5
+    let warps_n = c.bn / c.wn
+    // Blocks count along M first, so the ones that run together share a tile of weights.
+    let m0 = bid_x().to_u32() * c.bm
+    let n0 = bid_y().to_u32() * c.bn
+    let row0 = warp / warps_n * c.wm
+    let col0 = warp % warps_n * c.wn
+    let k_bytes = k.to_u64()
+    let m_rows = m.to_u32()
+    let n_rows = n.to_u32()
+    let a_stage = c.bm * c.bks
+    let b_stage = c.bn * c.bks
+    let a_base = smem_dynamic()
+    let b_base = a_base + (2 * a_stage).to_u64()
+
+    let acc: [[I32x8; 4]; 4] = [[I32X8_ZERO; 4]; 4]
+
+    for r in 0u64..4 {
+        unroll()
+        if r == ai {
+            break
+        }
+        let at = chunk_at(c, r)
+        st4_u8(a_base, gemm_swizzle(c, at.row, at.chunk).to_u64(), load_chunk(p_x, m0 + at.row, m_rows, k_bytes, 0, at.chunk))
+    }
+    for r in 0u64..8 {
+        unroll()
+        if r == bi {
+            break
+        }
+        let at = chunk_at(c, r)
+        st4_u8(b_base, gemm_swizzle(c, at.row, at.chunk).to_u64(), load_chunk(p_w, n0 + at.row, n_rows, k_bytes, 0, at.chunk))
+    }
+    sync()
+
+    let kt: u32 = 0
+    while kt < k_tiles {
+        let cur = kt & 1
+        let a_at = a_base + (cur * a_stage).to_u64()
+        let b_at = b_base + (cur * b_stage).to_u64()
+
+        // Start loading the next tile before computing on this one.
+        let a_next: [U32x4; 4] = [U32X4_ZERO; 4]
+        let b_next: [U32x4; 8] = [U32X4_ZERO; 8]
+        let has_next = kt + 1 < k_tiles
+        if has_next {
+            let k0 = (kt + 1) * c.bks
+            for r in 0u64..4 {
+                unroll()
+                if r == ai {
+                    break
+                }
+                let at = chunk_at(c, r)
+                a_next[r] = load_chunk(p_x, m0 + at.row, m_rows, k_bytes, k0, at.chunk)
+            }
+            for r in 0u64..8 {
+                unroll()
+                if r == bi {
+                    break
+                }
+                let at = chunk_at(c, r)
+                b_next[r] = load_chunk(p_w, n0 + at.row, n_rows, k_bytes, k0, at.chunk)
+            }
+        }
+
+        let step: u32 = 0
+        while step < steps {
+            let b: [U32x4; 4] = [U32X4_ZERO; 4]
+            for j in 0u64..4 {
+                unroll()
+                if j == ni {
+                    break
+                }
+                b[j] = ld4_u8(b_at, gemm_swizzle(c, col0 + j.to_u32() * 16 + l16, step).to_u64())
+            }
+            for i in 0u64..4 {
+                unroll()
+                if i == mi {
+                    break
+                }
+                let a = ld4_u8(a_at, gemm_swizzle(c, row0 + i.to_u32() * 16 + l16, step).to_u64())
+                for j in 0u64..4 {
+                    unroll()
+                    if j == ni {
+                        break
+                    }
+                    acc[i][j] = wmma_i32_i8(a, b[j], acc[i][j])
+                }
+            }
+            step += 1
+        }
+
+        if has_next {
+            let a_to = a_base + ((cur ^ 1) * a_stage).to_u64()
+            let b_to = b_base + ((cur ^ 1) * b_stage).to_u64()
+            for r in 0u64..4 {
+                unroll()
+                if r == ai {
+                    break
+                }
+                let at = chunk_at(c, r)
+                st4_u8(a_to, gemm_swizzle(c, at.row, at.chunk).to_u64(), a_next[r])
+            }
+            for r in 0u64..8 {
+                unroll()
+                if r == bi {
+                    break
+                }
+                let at = chunk_at(c, r)
+                st4_u8(b_to, gemm_swizzle(c, at.row, at.chunk).to_u64(), b_next[r])
+            }
+            sync()
+        }
+        kt += 1
+    }
+
+    // A lane holds one column of each 16x16 tile and every other row of it, from row `lane >> 4`.
+    for j in 0u64..4 {
+        unroll()
+        if j == ni {
+            break
+        }
+        let col = n0 + col0 + j.to_u32() * 16 + l16
+        if col < n_rows {
+            let w = ld_f32(p_sw, col.to_u64())
+            for i in 0u64..4 {
+                unroll()
+                if i == mi {
+                    break
+                }
+                for e in 0u64..8 {
+                    unroll()
+                    let row = m0 + row0 + i.to_u32() * 16 + (lane >> 4) + e.to_u32() * 2
+                    if row < m_rows {
+                        let s = ld_f32(p_sx, row.to_u64())
+                        st_u16(p_y, row.to_u64() * n.to_u64() + col.to_u64(), to_bf(acc[i][j].v[e].to_f32() * s * w))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Configurations
+// ---------------------------------------------------------------------------------------------
+
+// Keep in step with the host's ROCm table: it sizes the grid, the block and the shared memory.
+const ROCM_C0: GemmTile = GemmTile { bm: 64, bn: 128, wm: 32, wn: 64, stages: 2, bks: 64 }
+const ROCM_C1: GemmTile = GemmTile { bm: 128, bn: 128, wm: 64, wn: 32, stages: 2, bks: 64 }
+const ROCM_C2: GemmTile = GemmTile { bm: 128, bn: 128, wm: 32, wn: 64, stages: 2, bks: 64 }
+const ROCM_C3: GemmTile = GemmTile { bm: 128, bn: 256, wm: 64, wn: 64, stages: 2, bks: 64 }
+const ROCM_C4: GemmTile = GemmTile { bm: 128, bn: 128, wm: 64, wn: 64, stages: 2, bks: 64 }
+const ROCM_C5: GemmTile = GemmTile { bm: 64, bn: 64, wm: 32, wn: 32, stages: 2, bks: 64 }
+const ROCM_C6: GemmTile = GemmTile { bm: 32, bn: 64, wm: 16, wn: 32, stages: 2, bks: 64 }
+const ROCM_C7: GemmTile = GemmTile { bm: 64, bn: 256, wm: 32, wn: 64, stages: 2, bks: 64 }
+const ROCM_C8: GemmTile = GemmTile { bm: 32, bn: 128, wm: 16, wn: 64, stages: 2, bks: 64 }
+const ROCM_C9: GemmTile = GemmTile { bm: 64, bn: 128, wm: 32, wn: 64, stages: 2, bks: 128 }
+const ROCM_C10: GemmTile = GemmTile { bm: 32, bn: 64, wm: 16, wn: 32, stages: 2, bks: 128 }
+const ROCM_C11: GemmTile = GemmTile { bm: 16, bn: 128, wm: 16, wn: 32, stages: 2, bks: 128 }
+const ROCM_C12: GemmTile = GemmTile { bm: 16, bn: 64, wm: 16, wn: 16, stages: 2, bks: 128 }
+const ROCM_C13: GemmTile = GemmTile { bm: 128, bn: 64, wm: 64, wn: 32, stages: 2, bks: 64 }
+
+@overflow(wrap)
+pub fn rocm_gemm_w8a8_i8_c0(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_rocm(ROCM_C0, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn rocm_gemm_w8a8_i8_c1(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_rocm(ROCM_C1, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn rocm_gemm_w8a8_i8_c2(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_rocm(ROCM_C2, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn rocm_gemm_w8a8_i8_c3(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_rocm(ROCM_C3, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn rocm_gemm_w8a8_i8_c4(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_rocm(ROCM_C4, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn rocm_gemm_w8a8_i8_c5(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_rocm(ROCM_C5, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn rocm_gemm_w8a8_i8_c6(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_rocm(ROCM_C6, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn rocm_gemm_w8a8_i8_c7(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_rocm(ROCM_C7, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn rocm_gemm_w8a8_i8_c8(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_rocm(ROCM_C8, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn rocm_gemm_w8a8_i8_c9(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_rocm(ROCM_C9, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn rocm_gemm_w8a8_i8_c10(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_rocm(ROCM_C10, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn rocm_gemm_w8a8_i8_c11(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_rocm(ROCM_C11, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn rocm_gemm_w8a8_i8_c12(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_rocm(ROCM_C12, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn rocm_gemm_w8a8_i8_c13(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_rocm(ROCM_C13, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}

@@ -1,0 +1,488 @@
+/// Gated DeltaNet kernels (Qwen3.5's `GatedDeltaNet`): the a/b gate projections, the causal
+/// depthwise conv1d for prefixes and for ragged branches, and the exact f32 gated-delta recurrence.
+namespace tusk_kernels
+
+/// out_a[t, v] = x[t] . wa[v] and out_b[t, v] = x[t] . wb[v], reduced in f32 in a fixed order.
+/// Grid (T, V), block 128.
+@overflow(wrap)
+pub fn gdn_ab_proj_bf16_kernel(p_x: u64, p_wa: u64, p_wb: u64, p_out_a: u64, p_out_b: u64, t_count: i32, v: i32, h: i32) needs { GpuDev } {
+    let t = bid_x()
+    let vh = bid_y()
+    if t >= t_count || vh >= v {
+        return
+    }
+    let s_a = smem_alloc(0, 4 * 4)
+    let s_b = smem_alloc(1, 4 * 4)
+    let row_bytes = h.to_u64() * 2
+    let x_row = p_x + t.to_u64() * row_bytes
+    let wa_row = p_wa + vh.to_u64() * row_bytes
+    let wb_row = p_wb + vh.to_u64() * row_bytes
+
+    let acc_a: f32 = 0.0
+    let acc_b: f32 = 0.0
+    let i = tid()
+    if h & 7 == 0 {
+        while i < h >> 3 {
+            let at = i.to_u64() * 8
+            let xv = ld4_u16(x_row, at)
+            let av = ld4_u16(wa_row, at)
+            let bv = ld4_u16(wb_row, at)
+            let xs: [u32; 4] = [xv.a, xv.b, xv.c, xv.d]
+            let wa: [u32; 4] = [av.a, av.b, av.c, av.d]
+            let wb: [u32; 4] = [bv.a, bv.b, bv.c, bv.d]
+            for p in 0u64..4 {
+                unroll()
+                acc_a += lo_bf(xs[p]) * lo_bf(wa[p]) + hi_bf(xs[p]) * hi_bf(wa[p])
+                acc_b += lo_bf(xs[p]) * lo_bf(wb[p]) + hi_bf(xs[p]) * hi_bf(wb[p])
+            }
+            i += ntid()
+        }
+    } else {
+        while i < h {
+            let at = i.to_u64()
+            let x = bf(ld_u16(x_row, at))
+            acc_a += x * bf(ld_u16(wa_row, at))
+            acc_b += x * bf(ld_u16(wb_row, at))
+            i += ntid()
+        }
+    }
+
+    acc_a = warp_sum(acc_a)
+    acc_b = warp_sum(acc_b)
+    if tid() & 31 == 0 {
+        let wid = (tid() >> 5).to_u64()
+        st_f32(s_a, wid, acc_a)
+        st_f32(s_b, wid, acc_b)
+    }
+    sync()
+    if tid() == 0 {
+        let at = t.to_u64() * v.to_u64() + vh.to_u64()
+        st_u16(p_out_a, at, to_bf(sum4(s_a, 0, 1)))
+        st_u16(p_out_b, at, to_bf(sum4(s_b, 0, 1)))
+    }
+}
+
+/// `(s[at] + s[at + step]) + (s[at + 2 * step] + s[at + 3 * step])`: one value per warp, always
+/// added in this order.
+@inline(always)
+@overflow(wrap)
+priv fn sum4(s: u64, at: u64, step: u64) -> f32 needs { GpuDev } {
+    (ld_f32(s, at) + ld_f32(s, at + step)) + (ld_f32(s, at + 2 * step) + ld_f32(s, at + 3 * step))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Causal depthwise conv1d (kernel 4) + SiLU + QKV split
+// ---------------------------------------------------------------------------------------------
+
+// A row of `qkvz` is q, k [key_dim], v, z [value_dim]. The conv runs over the q, k and v channels
+// and z passes through. Grid (T, channel tiles), block 256.
+
+/// Where channel `c` of the conv's output goes.
+@derive(Copy)
+priv struct QkvOut {
+    p_q: u64
+    p_k: u64
+    p_v: u64
+    key_dim: i32
+    value_dim: i32
+}
+
+/// Convolves `x0..x3` (oldest first) with channel `c`'s weights and stores the result for token `t`.
+@inline(always)
+@overflow(wrap)
+priv fn conv_store(p_conv_w: u64, x0: f32, x1: f32, x2: f32, x3: f32, t: i32, c: i32, out: QkvOut) needs { GpuDev } {
+    let w = c.to_u64() * 4
+    let w0 = bf(ld_u16(p_conv_w, w))
+    let w1 = bf(ld_u16(p_conv_w, w + 1))
+    let w2 = bf(ld_u16(p_conv_w, w + 2))
+    let w3 = bf(ld_u16(p_conv_w, w + 3))
+    let y = to_bf(silu(x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3))
+    let key_row = t.to_u64() * out.key_dim.to_u64()
+    if c < out.key_dim {
+        st_u16(out.p_q, key_row + c.to_u64(), y)
+    } else if c < 2 * out.key_dim {
+        st_u16(out.p_k, key_row + (c - out.key_dim).to_u64(), y)
+    } else {
+        st_u16(out.p_v, t.to_u64() * out.value_dim.to_u64() + (c - 2 * out.key_dim).to_u64(), y)
+    }
+}
+
+/// The bf16 input at row `row` of a sequence whose channel starts at `p_col`; +0 before its start.
+@inline(always)
+@overflow(wrap)
+priv fn conv_input(p_col: u64, row: i32, stride: i32) -> u16 needs { GpuDev } {
+    if row >= 0 { ld_u16(p_col, row.to_u64() * stride.to_u64()) } else { 0 }
+}
+
+/// Saves channel `c`'s last 3 inputs of a sequence of `len` tokens, as `[conv_dim, 3]`.
+@inline(always)
+@overflow(wrap)
+priv fn save_conv_state(p_state: u64, c: i32, p_col: u64, len: i32, stride: i32) needs { GpuDev } {
+    let at = c.to_u64() * 3
+    st_u16(p_state, at, conv_input(p_col, len - 3, stride))
+    st_u16(p_state, at + 1, conv_input(p_col, len - 2, stride))
+    st_u16(p_state, at + 2, conv_input(p_col, len - 1, stride))
+}
+
+/// Copies channel `c` of token `t` to z if it is one of z's.
+@inline(always)
+@overflow(wrap)
+priv fn copy_z(p_qkvz: u64, p_z_out: u64, t: i32, c: i32, conv_dim: i32, value_dim: i32) needs { GpuDev } {
+    let stride = conv_dim + value_dim
+    if c < stride {
+        let z = ld_u16(p_qkvz, t.to_u64() * stride.to_u64() + c.to_u64())
+        st_u16(p_z_out, t.to_u64() * value_dim.to_u64() + (c - conv_dim).to_u64(), z)
+    }
+}
+
+/// One prefix. Its last 3 inputs go to `p_conv_state_out` unless that is null.
+@overflow(wrap)
+pub fn gdn_conv1d_prefix_kernel(
+    p_qkvz: u64,
+    p_conv_w: u64,
+    p_conv_state_out: u64,
+    p_q_out: u64,
+    p_k_out: u64,
+    p_v_out: u64,
+    p_z_out: u64,
+    t_count: i32,
+    key_dim: i32,
+    value_dim: i32,
+) needs { GpuDev } {
+    let conv_dim = 2 * key_dim + value_dim
+    let t = bid_x()
+    let c = bid_y() * ntid() + tid()
+    if t >= t_count {
+        return
+    }
+    if c >= conv_dim {
+        copy_z(p_qkvz, p_z_out, t, c, conv_dim, value_dim)
+        return
+    }
+    let stride = conv_dim + value_dim
+    let col = p_qkvz + c.to_u64() * 2
+    let x0 = bf(conv_input(col, t - 3, stride))
+    let x1 = bf(conv_input(col, t - 2, stride))
+    let x2 = bf(conv_input(col, t - 1, stride))
+    let x3 = bf(conv_input(col, t, stride))
+    conv_store(p_conv_w, x0, x1, x2, x3, t, c, QkvOut { p_q: p_q_out, p_k: p_k_out, p_v: p_v_out, key_dim, value_dim })
+    if p_conv_state_out != 0 && t == t_count - 1 {
+        save_conv_state(p_conv_state_out, c, col, t_count, stride)
+    }
+}
+
+/// Prefixes packed back to back: prefix `b` is tokens `cu_seqlens[b]..cu_seqlens[b + 1]`. Each
+/// starts with no history and saves its last 3 inputs to `conv_state_ptrs[b]`; the table and its
+/// entries may be null.
+@overflow(wrap)
+pub fn gdn_conv1d_prefix_ragged_kernel(
+    p_qkvz: u64,
+    p_conv_w: u64,
+    p_cu_seqlens: u64,
+    p_token_to_branch: u64,
+    p_conv_state_ptrs: u64,
+    p_q_out: u64,
+    p_k_out: u64,
+    p_v_out: u64,
+    p_z_out: u64,
+    total_t: i32,
+    key_dim: i32,
+    value_dim: i32,
+) needs { GpuDev } {
+    let conv_dim = 2 * key_dim + value_dim
+    let t = bid_x()
+    let c = bid_y() * ntid() + tid()
+    if t >= total_t {
+        return
+    }
+    if c >= conv_dim {
+        copy_z(p_qkvz, p_z_out, t, c, conv_dim, value_dim)
+        return
+    }
+    let stride = conv_dim + value_dim
+    let b = ld_i32(p_token_to_branch, t.to_u64()).to_u64()
+    let start = ld_i32(p_cu_seqlens, b)
+    let len = ld_i32(p_cu_seqlens, b + 1) - start
+    let t_loc = t - start
+    let col = p_qkvz + (start.to_u64() * stride.to_u64() + c.to_u64()) * 2
+    let x0 = bf(conv_input(col, t_loc - 3, stride))
+    let x1 = bf(conv_input(col, t_loc - 2, stride))
+    let x2 = bf(conv_input(col, t_loc - 1, stride))
+    let x3 = bf(conv_input(col, t_loc, stride))
+    conv_store(p_conv_w, x0, x1, x2, x3, t, c, QkvOut { p_q: p_q_out, p_k: p_k_out, p_v: p_v_out, key_dim, value_dim })
+    if p_conv_state_ptrs != 0 && t_loc == len - 1 {
+        let state = ld_u64(p_conv_state_ptrs, b)
+        if state != 0 {
+            save_conv_state(state, c, col, len, stride)
+        }
+    }
+}
+
+/// The input `back` tokens before token `t_loc` of a branch: from the branch itself, or from the
+/// prefix's saved state (`[conv_dim, 3]`, null for none) before its start.
+@inline(always)
+@overflow(wrap)
+priv fn suffix_input(p_col: u64, p_state: u64, c: i32, t_loc: i32, back: i32, stride: i32) -> f32 needs { GpuDev } {
+    let row = t_loc - back
+    if row >= 0 {
+        bf(ld_u16(p_col, row.to_u64() * stride.to_u64()))
+    } else if p_state != 0 {
+        bf(ld_u16(p_state, (c * 3 + 3 + row).to_u64()))
+    } else {
+        0.0
+    }
+}
+
+/// Branches packed back to back, each continuing the prefix whose conv state is
+/// `prefix_conv_ptrs[b]` (null for no history).
+@overflow(wrap)
+pub fn gdn_conv1d_suffix_ragged_kernel(
+    p_qkvz: u64,
+    p_conv_w: u64,
+    p_cu_seqlens: u64,
+    p_token_to_branch: u64,
+    p_prefix_conv_ptrs: u64,
+    p_q_out: u64,
+    p_k_out: u64,
+    p_v_out: u64,
+    p_z_out: u64,
+    total_t: i32,
+    key_dim: i32,
+    value_dim: i32,
+) needs { GpuDev } {
+    let conv_dim = 2 * key_dim + value_dim
+    let t = bid_x()
+    let c = bid_y() * ntid() + tid()
+    if t >= total_t {
+        return
+    }
+    if c >= conv_dim {
+        copy_z(p_qkvz, p_z_out, t, c, conv_dim, value_dim)
+        return
+    }
+    let stride = conv_dim + value_dim
+    let b = ld_i32(p_token_to_branch, t.to_u64()).to_u64()
+    let start = ld_i32(p_cu_seqlens, b)
+    let t_loc = t - start
+    let state = ld_u64(p_prefix_conv_ptrs, b)
+    let col = p_qkvz + (start.to_u64() * stride.to_u64() + c.to_u64()) * 2
+    let x0 = suffix_input(col, state, c, t_loc, 3, stride)
+    let x1 = suffix_input(col, state, c, t_loc, 2, stride)
+    let x2 = suffix_input(col, state, c, t_loc, 1, stride)
+    let x3 = suffix_input(col, state, c, t_loc, 0, stride)
+    conv_store(p_conv_w, x0, x1, x2, x3, t, c, QkvOut { p_q: p_q_out, p_k: p_k_out, p_v: p_v_out, key_dim, value_dim })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Recurrence
+// ---------------------------------------------------------------------------------------------
+
+/// Key and value dimension of a head.
+const GDN_DIM: u64 = 128
+/// 1 / sqrt(128)
+const GDN_Q_SCALE: f32 = 0.08838834764831845
+
+/// Stores a warp's 32 rows of one state column, `GDN_DIM` apart, from `p_col`.
+@inline(always)
+@overflow(wrap)
+priv fn store_state(p_col: u64, s: [f32; 32]) needs { GpuDev } {
+    for r in 0u64..32 {
+        unroll()
+        st_f32(p_col, r * GDN_DIM, s[r])
+    }
+}
+
+/// The gated-delta recurrence in exact f32, for 128-dimensional heads. The state S [k, v] stays in
+/// registers: grid (branches * v_heads, 4 tiles of 32 value columns), block 128, and a lane holds
+/// one value column while its warp holds 32 rows of k. Sums over the warps are always
+/// `(w0 + w1) + (w2 + w3)`, so results do not depend on batching. `init_state_ptrs` and its entries
+/// may be null (zeros); the final state goes to `final_state_ptrs[b]` if that table is given, else
+/// to `final_state_out` if that is.
+@overflow(wrap)
+pub fn gdn_recurrence_kernel(
+    p_q: u64,
+    p_k: u64,
+    p_v: u64,
+    p_a_proj: u64,
+    p_b_proj: u64,
+    p_a_log: u64,
+    p_dt_bias: u64,
+    p_cu_seqlens: u64,
+    p_init_state_ptrs: u64,
+    p_final_state_out: u64,
+    p_final_state_ptrs: u64,
+    p_out: u64,
+    num_branches: i32,
+    num_k_heads: i32,
+    num_v_heads: i32,
+) needs { GpuDev } {
+    let b = bid_x() / num_v_heads
+    let vh = (bid_x() % num_v_heads).to_u64()
+    if b >= num_branches {
+        return
+    }
+    let s_q = smem_alloc(0, 128 * 4)
+    let s_k = smem_alloc(1, 128 * 4)
+    let s_qnorm = smem_alloc(2, 4 * 4)
+    let s_knorm = smem_alloc(3, 4 * 4)
+    let s_red = smem_alloc(4, 128 * 4)
+    let s_delta = smem_alloc(5, 32 * 4)
+
+    let branch = b.to_u64()
+    let v_heads = num_v_heads.to_u64()
+    let k_heads = num_k_heads.to_u64()
+    let kh = vh / (num_v_heads / num_k_heads).to_u64()
+    let me = tid().to_u64()
+    let wid = me >> 5
+    let lane = me & 31
+    let v_col = bid_y().to_u64() * 32 + lane
+    let k_base = wid * 32
+    // This thread's first state element, from the start of a branch's state.
+    let state_at = (vh * GDN_DIM * GDN_DIM + k_base * GDN_DIM + v_col) * 4
+
+    let s: [f32; 32] = [0.0; 32]
+    let p_init: u64 = if p_init_state_ptrs != 0 { ld_u64(p_init_state_ptrs, branch) } else { 0 }
+    if p_init != 0 {
+        for r in 0u64..32 {
+            unroll()
+            s[r] = ld_f32(p_init + state_at, r * GDN_DIM)
+        }
+    }
+
+    let neg_exp_a = -expf(bf(ld_u16(p_a_log, vh)))
+    let dt = bf(ld_u16(p_dt_bias, vh))
+    let t = ld_i32(p_cu_seqlens, branch)
+    let t_end = ld_i32(p_cu_seqlens, branch + 1)
+    while t < t_end {
+        // q_t and k_t to shared memory, with their squared norms per warp.
+        let qk_at = (t.to_u64() * k_heads + kh) * GDN_DIM + me
+        let qt = bf(ld_u16(p_q, qk_at))
+        let kt = bf(ld_u16(p_k, qk_at))
+        st_f32(s_q, me, qt)
+        st_f32(s_k, me, kt)
+        let q_sq = warp_sum(qt * qt)
+        let k_sq = warp_sum(kt * kt)
+        if lane == 0 {
+            st_f32(s_qnorm, wid, q_sq)
+            st_f32(s_knorm, wid, k_sq)
+        }
+        sync()
+
+        let q_scale = rsqrtf(sum4(s_qnorm, 0, 1) + 0.000001) * GDN_Q_SCALE
+        let k_inv = rsqrtf(sum4(s_knorm, 0, 1) + 0.000001)
+        let head_at = t.to_u64() * v_heads + vh
+        let decay = expf(neg_exp_a * softplus(bf(ld_u16(p_a_proj, head_at)) + dt))
+        let beta = sigmoid(bf(ld_u16(p_b_proj, head_at)))
+
+        // Decay the state and sum this warp's part of k . S[:, v_col].
+        let kv_part: f32 = 0.0
+        for r in 0u64..32 {
+            unroll()
+            s[r] *= decay
+            kv_part += s[r] * (ld_f32(s_k, k_base + r) * k_inv)
+        }
+        st_f32(s_red, me, kv_part)
+        sync()
+
+        if wid == 0 {
+            let vt = bf(ld_u16(p_v, head_at * GDN_DIM + v_col))
+            st_f32(s_delta, lane, (vt - sum4(s_red, lane, 32)) * beta)
+        }
+        sync()
+
+        // The rank-1 update, and this warp's part of o_t[v_col].
+        let delta = ld_f32(s_delta, lane)
+        let o_part: f32 = 0.0
+        for r in 0u64..32 {
+            unroll()
+            let kn = ld_f32(s_k, k_base + r) * k_inv
+            let qn = ld_f32(s_q, k_base + r) * q_scale
+            s[r] += kn * delta
+            o_part += s[r] * qn
+        }
+        st_f32(s_red, me, o_part)
+        sync()
+
+        if wid == 0 {
+            st_u16(p_out, head_at * GDN_DIM + v_col, to_bf(sum4(s_red, lane, 32)))
+        }
+        // Nothing writes `s_red` again before the next iteration's first barrier.
+        t += 1
+    }
+
+    if p_final_state_ptrs != 0 {
+        let p_dst = ld_u64(p_final_state_ptrs, branch)
+        if p_dst != 0 {
+            store_state(p_dst + state_at, s)
+        }
+    } else if p_final_state_out != 0 {
+        store_state(p_final_state_out + branch * v_heads * GDN_DIM * GDN_DIM * 4 + state_at, s)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reaching the kernels from `main`
+// ---------------------------------------------------------------------------------------------
+
+/// Calls every kernel of `gdn.blood`, `gemm_w8a8_cuda.blood` and `gemm_w8a8_rocm.blood` once, for
+/// `main`: Blood emits only what `main` reaches.
+pub fn touch_gdn_gemm_kernels() needs { GpuDev } {
+    gdn_ab_proj_bf16_kernel(0, 0, 0, 0, 0, 0, 0, 0)
+    gdn_conv1d_prefix_kernel(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    gdn_conv1d_prefix_ragged_kernel(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    gdn_conv1d_suffix_ragged_kernel(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    gdn_recurrence_kernel(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+    cuda_gemm_w8a8_i8_c0(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c1(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c2(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c3(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c4(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c5(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c6(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c7(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c8(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c9(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c10(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c11(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c12(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c13(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c14(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c15(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c16(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_i8_c17(0, 0, 0, 0, 0, 0, 0, 0)
+
+    cuda_gemm_w8a8_f8_c0(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c1(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c2(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c3(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c4(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c5(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c6(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c7(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c8(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c9(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c10(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c11(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c12(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c13(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c14(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c15(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c16(0, 0, 0, 0, 0, 0, 0, 0)
+    cuda_gemm_w8a8_f8_c17(0, 0, 0, 0, 0, 0, 0, 0)
+
+    rocm_gemm_w8a8_i8_c0(0, 0, 0, 0, 0, 0, 0, 0)
+    rocm_gemm_w8a8_i8_c1(0, 0, 0, 0, 0, 0, 0, 0)
+    rocm_gemm_w8a8_i8_c2(0, 0, 0, 0, 0, 0, 0, 0)
+    rocm_gemm_w8a8_i8_c3(0, 0, 0, 0, 0, 0, 0, 0)
+    rocm_gemm_w8a8_i8_c4(0, 0, 0, 0, 0, 0, 0, 0)
+    rocm_gemm_w8a8_i8_c5(0, 0, 0, 0, 0, 0, 0, 0)
+    rocm_gemm_w8a8_i8_c6(0, 0, 0, 0, 0, 0, 0, 0)
+    rocm_gemm_w8a8_i8_c7(0, 0, 0, 0, 0, 0, 0, 0)
+    rocm_gemm_w8a8_i8_c8(0, 0, 0, 0, 0, 0, 0, 0)
+    rocm_gemm_w8a8_i8_c9(0, 0, 0, 0, 0, 0, 0, 0)
+    rocm_gemm_w8a8_i8_c10(0, 0, 0, 0, 0, 0, 0, 0)
+    rocm_gemm_w8a8_i8_c11(0, 0, 0, 0, 0, 0, 0, 0)
+    rocm_gemm_w8a8_i8_c12(0, 0, 0, 0, 0, 0, 0, 0)
+    rocm_gemm_w8a8_i8_c13(0, 0, 0, 0, 0, 0, 0, 0)
+}

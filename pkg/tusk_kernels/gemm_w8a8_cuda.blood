@@ -1,0 +1,441 @@
+/// W8A8 GEMM with the dequantization fused into its epilogue, for CUDA:
+///
+///   y[m, n] = bf16(f32(sum_k x[m, k] * w[n, k]) * sx[m] * sw[n])
+///
+/// `x` is [M, K] and `w` is [N, K], both 8-bit (INT8, or FP8 e4m3 from `sm_89` on) and contiguous
+/// along K. That is the operand layout of the row.col `mma`, so tiles load with `ldmatrix` and no
+/// transposes, through a `cp.async` pipeline into shared memory.
+///
+/// The kernels differ only in their tile shape, and the host picks one per call. All of them give
+/// bit-identical results, whatever M is: one thread accumulates an output element, over K ascending
+/// in steps of 32. INT8 sums are exact in int32. The tensor cores add FP8 products with reduced
+/// precision, so every 64 elements of K are summed from zero and then added to an f32 accumulator
+/// (as cuBLASLt does without `FAST_ACCUM`). That interval is fixed, whatever the stage width.
+namespace tusk_kernels
+
+/// A tile configuration: the block computes `bm` x `bn` outputs and each of its warps `wm` x `wn`.
+/// Shared memory holds `stages` stages of `bks` (64 or 128) bytes of K for each row of either side.
+@derive(Copy)
+pub struct GemmTile {
+    pub bm: u32
+    pub bn: u32
+    pub wm: u32
+    pub wn: u32
+    pub stages: u32
+    pub bks: u32
+}
+
+pub fn gemm_threads(c: GemmTile) -> u32 {
+    c.bm / c.wm * (c.bn / c.wn) * 32
+}
+
+/// A 16-byte piece of a stage.
+@derive(Copy)
+pub struct GemmChunk {
+    pub row: u32
+    pub chunk: u32
+}
+
+/// Piece number `i` of a stage, counting along K first.
+@inline(always)
+@overflow(wrap)
+pub fn gemm_chunk(c: GemmTile, i: u32) -> GemmChunk {
+    if c.bks == 64 { GemmChunk { row: i >> 2, chunk: i & 3 } } else { GemmChunk { row: i >> 3, chunk: i & 7 } }
+}
+
+/// Byte offset of 16-byte chunk `chunk` of `row` in a stage. Chunks are swizzled so that rows
+/// loaded together come from different banks.
+@inline(always)
+@overflow(wrap)
+pub fn gemm_swizzle(c: GemmTile, row: u32, chunk: u32) -> u32 {
+    if c.bks == 64 {
+        row * 64 + ((chunk ^ ((row >> 1) & 3)) << 4)
+    } else {
+        row * 128 + ((chunk ^ (row & 7)) << 4)
+    }
+}
+
+/// Starts copying this thread's chunks of one operand's stage: `rows` rows of `p_src` from row
+/// `first`, at byte `k0` of K, to shared address `dst`. Rows from `limit` on are zero.
+@inline(always)
+@overflow(wrap)
+priv fn load_operand(c: GemmTile, dst: u32, p_src: u64, first: u32, rows: u32, limit: u32, k: u64, k0: u32) needs { GpuDev } {
+    let threads = gemm_threads(c)
+    let chunks = rows * (c.bks / 16)
+    let at = gemm_chunk(c, tid().to_u32())
+    // Later transfers are the same chunk of rows a multiple of 8 further on, which swizzle alike.
+    let row_step = threads / (c.bks / 16)
+    let to = dst + gemm_swizzle(c, at.row, at.chunk)
+    let row = first + at.row
+    let p_chunk = p_src + (k0 + at.chunk * 16).to_u64()
+    let p_from = p_chunk + row.to_u64() * k
+    for r in 0u32..8 {
+        unroll()
+        if r * threads >= chunks {
+            break
+        }
+        if chunks % threads == 0 || tid().to_u32() + r * threads < chunks {
+            let valid = row + r * row_step < limit
+            cp_async16(to + r * row_step * c.bks, if valid { p_from } else { p_chunk }, valid)
+        }
+        p_from += row_step.to_u64() * k
+    }
+}
+
+/// The kernel behind every configuration. `mi` = `wm / 16` and `ni` = `wn / 8` are the `mma` tiles
+/// of a warp. Only `iacc` or `facc` is used, and only their first `mi` x `ni` entries.
+///
+/// Loops here run to a fixed limit and break at the configuration's own count. A loop whose range
+/// is a single step after inlining trips `instcombine`'s fixpoint check in `tusk_gpu_cc`.
+@inline(always)
+@overflow(wrap)
+priv fn gemm_w8a8_cuda(c: GemmTile, fp8: bool, p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(gemm_threads(c).to_i32(), 1)
+    let mi = (c.wm / 16).to_u64()
+    let ni = (c.wn / 8).to_u64()
+    let lane = tid().to_u32() & 31
+    let warp = tid().to_u32() >> 5
+    let warps_n = c.bn / c.wn
+    // Blocks count along M first, so the ones that run together share a tile of weights.
+    let m0 = bid_x().to_u32() * c.bm
+    let n0 = bid_y().to_u32() * c.bn
+    let row0 = warp / warps_n * c.wm
+    let col0 = warp % warps_n * c.wn
+    let a_row = row0 + (lane & 15)
+    let b_row = col0 + (lane & 7) + (lane >> 4) * 8
+    let k_tiles = k.to_u32() / c.bks
+    let k_bytes = k.to_u64()
+    let m_rows = m.to_u32()
+    let a_stage = c.bm * c.bks
+    let b_stage = c.bn * c.bks
+    let a_base = smem_to_u32(smem_dynamic())
+    let b_base = a_base + c.stages * a_stage
+
+    let iacc: [[I32x4; 8]; 4] = [[I32X4_ZERO; 8]; 4]
+    let facc: [[F32x4; 8]; 4] = [[F32X4_ZERO; 8]; 4]
+
+    for s in 0u32..c.stages - 1 {
+        unroll()
+        if s < k_tiles {
+            load_operand(c, a_base + s * a_stage, p_x, m0, c.bm, m_rows, k_bytes, s * c.bks)
+            load_operand(c, b_base + s * b_stage, p_w, n0, c.bn, std.u32.MAX, k_bytes, s * c.bks)
+        }
+        cp_async_commit_group()
+    }
+
+    let kt: u32 = 0
+    let stage: u32 = 0
+    while kt < k_tiles {
+        cp_async_wait_group(c.stages.to_i32() - 2)
+        sync()
+        // Refill the stage every warp finished reading in the previous iteration.
+        let next = kt + c.stages - 1
+        if next < k_tiles {
+            let s = if stage == 0 { c.stages - 1 } else { stage - 1 }
+            load_operand(c, a_base + s * a_stage, p_x, m0, c.bm, m_rows, k_bytes, next * c.bks)
+            load_operand(c, b_base + s * b_stage, p_w, n0, c.bn, std.u32.MAX, k_bytes, next * c.bks)
+        }
+        cp_async_commit_group()
+
+        let a_at = a_base + stage * a_stage
+        let b_at = b_base + stage * b_stage
+        for half in 0u32..2 {
+            unroll()
+            if half * 64 == c.bks {
+                break
+            }
+            // Both 32-wide steps of K, loaded before any `mma`.
+            let a: [[U32x4; 4]; 2] = [[U32X4_ZERO; 4]; 2]
+            let b: [[U32x4; 4]; 2] = [[U32X4_ZERO; 4]; 2]
+            for kk in 0u64..2 {
+                unroll()
+                // Tiles are 16 rows apart, and rows that far apart swizzle alike.
+                let c0 = half * 4 + kk.to_u32() * 2
+                let a_tile = a_at + gemm_swizzle(c, a_row, c0 + (lane >> 4))
+                let b_tile = b_at + gemm_swizzle(c, b_row, c0 + ((lane >> 3) & 1))
+                for i in 0u64..4 {
+                    unroll()
+                    if i == mi {
+                        break
+                    }
+                    // Rows 0-7 then 8-15 of K 0-15, then the same of K 16-31.
+                    a[kk][i] = ldmatrix_x4_shared_u32(a_tile + i.to_u32() * 16 * c.bks)
+                }
+                for j in 0u64..4 {
+                    unroll()
+                    if 2 * j == ni {
+                        break
+                    }
+                    // K 0-15 then 16-31 of columns 0-7, then the same of columns 8-15.
+                    b[kk][j] = ldmatrix_x4_shared_u32(b_tile + j.to_u32() * 16 * c.bks)
+                }
+            }
+            // One tile at a time, so that only one FP8 partial sum is live.
+            for i in 0u64..4 {
+                unroll()
+                if i == mi {
+                    break
+                }
+                for j in 0u64..8 {
+                    unroll()
+                    if j == ni {
+                        break
+                    }
+                    let part = F32X4_ZERO
+                    for kk in 0u64..2 {
+                        unroll()
+                        let v = b[kk][j >> 1]
+                        let bj = if j & 1 == 0 { U32x2 { a: v.a, b: v.b } } else { U32x2 { a: v.c, b: v.d } }
+                        if fp8 {
+                            mma_m16n8k32_f32_e4m3(mut part, a[kk][i], bj)
+                        } else {
+                            mma_m16n8k32_s32_s8(mut iacc[i][j], a[kk][i], bj)
+                        }
+                    }
+                    if fp8 {
+                        let sum = facc[i][j]
+                        facc[i][j] = F32x4 { a: sum.a + part.a, b: sum.b + part.b, c: sum.c + part.c, d: sum.d + part.d }
+                    }
+                }
+            }
+        }
+        kt += 1
+        stage = if stage == c.stages - 1 { 0 } else { stage + 1 }
+    }
+    cp_async_wait_group(0)
+
+    // A thread holds columns 2q and 2q + 1 (q = lane % 4) of rows g and g + 8 (g = lane / 4) of
+    // each 16x8 tile. Addresses are stepped, not recomputed, to keep registers for the sums.
+    let row = m0 + row0 + (lane >> 2)
+    let col = (n0 + col0 + (lane & 3) * 2).to_u64()
+    let p_s = p_sx + row.to_u64() * 4
+    let p_col = p_y + (row.to_u64() * n.to_u64() + col) * 2
+    let y_step = n.to_u64() * 16
+    for j in 0u64..8 {
+        unroll()
+        if j == ni {
+            break
+        }
+        let w0 = ld_f32(p_sw, col + 8 * j)
+        let w1 = ld_f32(p_sw, col + 8 * j + 1)
+        let p_out = p_col + 16 * j
+        for r in 0u64..8 {
+            unroll()
+            if r == 2 * mi {
+                break
+            }
+            if row + r.to_u32() * 8 < m_rows {
+                let e = iacc[r >> 1][j]
+                let v = if fp8 { facc[r >> 1][j] } else { F32x4 { a: e.a.to_f32(), b: e.b.to_f32(), c: e.c.to_f32(), d: e.d.to_f32() } }
+                let (v0, v1) = if r & 1 == 0 { (v.a, v.b) } else { (v.c, v.d) }
+                let s = ld_f32(p_s, 8 * r)
+                st_u32(p_out, 0, pack_bf2(v0 * s * w0, v1 * s * w1))
+            }
+            p_out += y_step
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Configurations
+// ---------------------------------------------------------------------------------------------
+
+// Keep in step with the host's CUDA table: it sizes the grid, the block and the shared memory.
+const CUDA_C0: GemmTile = GemmTile { bm: 64, bn: 128, wm: 64, wn: 32, stages: 4, bks: 64 }
+const CUDA_C1: GemmTile = GemmTile { bm: 128, bn: 128, wm: 64, wn: 32, stages: 4, bks: 64 }
+const CUDA_C2: GemmTile = GemmTile { bm: 128, bn: 256, wm: 64, wn: 64, stages: 3, bks: 64 }
+const CUDA_C3: GemmTile = GemmTile { bm: 256, bn: 128, wm: 64, wn: 64, stages: 3, bks: 64 }
+const CUDA_C4: GemmTile = GemmTile { bm: 128, bn: 128, wm: 64, wn: 64, stages: 4, bks: 64 }
+const CUDA_C5: GemmTile = GemmTile { bm: 64, bn: 64, wm: 32, wn: 32, stages: 4, bks: 64 }
+const CUDA_C6: GemmTile = GemmTile { bm: 32, bn: 64, wm: 32, wn: 16, stages: 4, bks: 64 }
+const CUDA_C7: GemmTile = GemmTile { bm: 64, bn: 256, wm: 64, wn: 64, stages: 4, bks: 64 }
+const CUDA_C8: GemmTile = GemmTile { bm: 32, bn: 128, wm: 32, wn: 32, stages: 4, bks: 64 }
+const CUDA_C9: GemmTile = GemmTile { bm: 128, bn: 64, wm: 64, wn: 32, stages: 4, bks: 64 }
+const CUDA_C10: GemmTile = GemmTile { bm: 64, bn: 64, wm: 32, wn: 32, stages: 4, bks: 128 }
+const CUDA_C11: GemmTile = GemmTile { bm: 32, bn: 64, wm: 32, wn: 16, stages: 6, bks: 128 }
+const CUDA_C12: GemmTile = GemmTile { bm: 64, bn: 32, wm: 32, wn: 16, stages: 6, bks: 128 }
+const CUDA_C13: GemmTile = GemmTile { bm: 64, bn: 128, wm: 64, wn: 32, stages: 3, bks: 128 }
+const CUDA_C14: GemmTile = GemmTile { bm: 128, bn: 128, wm: 64, wn: 32, stages: 3, bks: 128 }
+const CUDA_C15: GemmTile = GemmTile { bm: 32, bn: 32, wm: 16, wn: 16, stages: 8, bks: 128 }
+const CUDA_C16: GemmTile = GemmTile { bm: 256, bn: 64, wm: 64, wn: 32, stages: 4, bks: 64 }
+const CUDA_C17: GemmTile = GemmTile { bm: 128, bn: 64, wm: 64, wn: 32, stages: 4, bks: 128 }
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c0(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C0, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c1(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C1, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c2(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C2, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c3(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C3, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c4(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C4, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c5(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C5, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c6(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C6, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c7(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C7, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c8(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C8, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c9(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C9, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c10(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C10, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c11(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C11, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c12(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C12, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c13(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C13, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c14(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C14, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c15(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C15, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c16(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C16, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_i8_c17(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C17, false, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c0(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C0, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c1(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C1, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c2(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C2, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c3(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C3, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c4(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C4, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c5(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C5, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c6(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C6, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c7(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C7, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c8(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C8, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c9(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C9, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c10(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C10, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c11(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C11, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c12(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C12, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c13(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C13, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c14(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C14, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c15(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C15, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c16(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C16, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}
+
+@overflow(wrap)
+pub fn cuda_gemm_w8a8_f8_c17(p_x: u64, p_sx: u64, p_w: u64, p_sw: u64, p_y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    gemm_w8a8_cuda(CUDA_C17, true, p_x, p_sx, p_w, p_sw, p_y, m, n, k)
+}

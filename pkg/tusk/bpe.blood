@@ -1,0 +1,1538 @@
+namespace tusk
+
+/// Why a `tokenizer.json` was refused, or a text could not be encoded.
+pub struct BpeError {
+    pub why: str
+}
+
+/// A literal that is cut out of the text before pre-tokenization.
+priv struct BpeAddedToken {
+    id: u32
+    pattern: Vec<u8>
+    single_word: bool
+    lstrip: bool
+    rstrip: bool
+    normalized: bool
+}
+
+/// A HuggingFace `tokenizer.json` with an optional NFC normalizer, a regex `Split` followed by
+/// `ByteLevel`, and a `BPE` model (Qwen3.5 and its fine-tunes). Immutable once loaded.
+pub struct BpeTokenizer {
+    /// Raw bytes of every token, back to back.
+    priv bytes: std.bytes.Bytes
+    /// By token id: `offset << 32 | len` into `bytes`, or `BPE_NO_SPAN`.
+    priv spans: Vec<u64>
+    /// Open-addressing table of `id + 1` keyed by the token's raw bytes; 0 is empty.
+    priv vocab: Vec<u32>
+    /// Open-addressing table of `left << 32 | right`, `rank << 32 | merged` pairs.
+    priv merges: Vec<u64>
+    priv byte_ids: Vec<u32>
+    priv added: Vec<BpeAddedToken>
+    /// By byte: bit 0 when a raw added token starts with it, bit 1 for a normalized one.
+    priv added_first: Vec<u8>
+    priv splitter: regex.PcreMatcher
+    priv nfc: bool
+}
+
+@derive(Copy)
+priv struct BpeCachedWord {
+    hash: u64
+    text_at: u32
+    text_len: u32
+    ids_at: u32
+    ids_len: u32
+}
+
+/// Reusable working memory for `encode_with`: merge buffers and a cache of recent words. Keep
+/// one per thread and use it with one tokenizer.
+pub struct BpeScratch {
+    priv splitter: regex.PcreScratch
+    priv symbols: Vec<u32>
+    priv next: Vec<u32>
+    priv prev: Vec<u32>
+    priv queue: std.BinaryHeap<u64>
+    /// Direct-mapped, so colliding words overwrite each other instead of piling up.
+    priv words: Vec<BpeCachedWord>
+    priv word_text: std.bytes.Bytes
+    priv word_ids: Vec<u32>
+}
+
+/// Token ids and, when asked for, the byte range of the source text each one covers.
+priv struct BpeEncoded {
+    ids: Vec<u32>
+    offsets: Vec<(u64, u64)>
+    with_offsets: bool
+}
+
+/// Text to split and merge, with where each byte came from in the source.
+priv struct BpeNormalized {
+    text: std.bytes.Bytes
+    /// Source range of the char each byte of `text` belongs to.
+    from: Vec<(u64, u64)>
+}
+
+const BPE_NO_SPAN: u64 = std.u64.MAX
+const BPE_NO_SYMBOL: u32 = 0xFFFF_FFFF
+const BPE_NO_PAIR: u64 = std.u64.MAX
+const BPE_LOW_WORD: u64 = 0xFFFF_FFFF
+const BPE_MAX_TOKEN_ID: u64 = 0xFF_FFFF
+const BPE_RAW_ADDED: u8 = 1
+const BPE_NORMALIZED_ADDED: u8 = 2
+const BPE_WORD_SLOTS: u64 = 4096
+const BPE_MAX_CACHED_WORD: u64 = 64
+const BPE_MAX_CACHED_TEXT: u64 = 1_048_576
+const BPE_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const BPE_FNV_PRIME: u64 = 0x0000_0100_0000_01b3
+const BPE_PAIR_MIX: u64 = 0x9e37_79b9_7f4a_7c15
+
+/// GPT-2's `bytes_to_unicode()`: the printable char that stands for each byte in the vocabulary.
+pub fn bytes_to_unicode() -> Vec<u32> {
+    let table: Vec<u32> = Vec.with_capacity(256)
+    let extra: u32 = 256
+    for b in 0u32..256 {
+        if (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || b >= 0xAE {
+            table.push(b)
+        } else {
+            table.push(extra)
+            extra += 1
+        }
+    }
+    table
+}
+
+/// Inverse of `bytes_to_unicode`, indexed by char; 256 marks a char that stands for no byte.
+priv fn unicode_to_bytes() -> Vec<u32> {
+    let table: Vec<u32> = Vec.filled(324, 256u32)
+    let chars = bytes_to_unicode()
+    for b in 0..chars.len() {
+        table[chars[b].to_u64()] = b.to_u32()
+    }
+    table
+}
+
+/// Appends the bytes that byte-level `text` stands for. Returns false, having appended part of
+/// them, when a char stands for no byte.
+priv fn push_byte_level(mut out: std.bytes.Bytes, text: [u8], to_byte: Vec<u32>) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text[at]
+        if b >= 0x21 && b <= 0x7E {
+            out.push_byte(b)
+            at += 1
+            continue
+        }
+        let (c, len) = bpe_decode_scalar(text, at)
+        if c.to_u64() >= to_byte.len() || to_byte[c.to_u64()] == 256 { return false }
+        out.push_byte(to_byte[c.to_u64()].to_u8())
+        at += len
+    }
+    true
+}
+
+/// The scalar at `at` of valid UTF-8 `text`, and its length.
+priv fn bpe_decode_scalar(text: [u8], at: u64) -> (u32, u64) {
+    let b0 = text[at].to_u32()
+    if b0 < 0x80 { return (b0, 1) }
+    let b1 = text[at + 1].to_u32() & 0x3F
+    if b0 < 0xE0 { return ((b0 & 0x1F) << 6 | b1, 2) }
+    let b2 = text[at + 2].to_u32() & 0x3F
+    if b0 < 0xF0 { return ((b0 & 0x0F) << 12 | b1 << 6 | b2, 3) }
+    ((b0 & 0x07) << 18 | b1 << 12 | b2 << 6 | (text[at + 3].to_u32() & 0x3F), 4)
+}
+
+priv fn is_utf8_continuation(b: u8) -> bool { b & 0xC0 == 0x80 }
+
+/// Unicode `White_Space`, which Rust's `char::is_whitespace` and `str::trim` use.
+priv fn is_unicode_space(c: u32) -> bool {
+    if c < 0x80 { return c == ' ' || (c >= 9 && c <= 13) }
+    c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028
+        || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Where the run of whitespace that ends at `at` starts.
+priv fn space_run_start(text: [u8], at: u64) -> u64 {
+    let start = at
+    while start > 0 {
+        let prev = start - 1
+        while prev > 0 && is_utf8_continuation(text[prev]) { prev -= 1 }
+        if !is_unicode_space(bpe_decode_scalar(text, prev).0) { break }
+        start = prev
+    }
+    start
+}
+
+/// Where the run of whitespace that starts at `at` ends.
+priv fn space_run_end(text: [u8], at: u64) -> u64 {
+    let end = at
+    while end < text.len() {
+        let (c, len) = bpe_decode_scalar(text, end)
+        if !is_unicode_space(c) { break }
+        end += len
+    }
+    end
+}
+
+/// Whether `[start, stop)` has no word char right before or after it.
+priv fn is_single_word(text: [u8], start: u64, stop: u64) -> bool {
+    if stop < text.len() && regex.is_word_scalar(bpe_decode_scalar(text, stop).0) { return false }
+    if start == 0 { return true }
+    let prev = start - 1
+    while prev > 0 && is_utf8_continuation(text[prev]) { prev -= 1 }
+    !regex.is_word_scalar(bpe_decode_scalar(text, prev).0)
+}
+
+@overflow(wrap)
+priv fn bpe_hash_bytes(text: [u8]) -> u64 {
+    let h = BPE_FNV_OFFSET
+    for b in text { h = (h ^ b.to_u64()) * BPE_FNV_PRIME }
+    h ^ (h >> 32)
+}
+
+@overflow(wrap)
+priv fn bpe_hash_pair(pair: u64) -> u64 {
+    let h = pair * BPE_PAIR_MIX
+    h ^ (h >> 32)
+}
+
+/// A power-of-two table size that keeps `count` entries under half full.
+priv fn bpe_table_size(count: u64) -> u64 {
+    let size: u64 = 16
+    while size < count * 2 { size *= 2 }
+    size
+}
+
+/// Loads `path`, a HuggingFace `tokenizer.json`.
+pub fn BpeTokenizer.from_file(path: str) -> BpeTokenizer needs { std.sys.Fs } fails { BpeError } {
+    let json = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => fail BpeError { why: "failed to read $path: $kind" }
+    }
+    try { BpeTokenizer.from_json(json)? } catch {
+        BpeError { why } => fail BpeError { why: "failed to load $path: $why" }
+    }
+}
+
+/// Parses the text of a HuggingFace `tokenizer.json`. Refuses any setting this tokenizer would
+/// otherwise ignore, so that a loaded file always encodes the way HuggingFace encodes it.
+pub fn BpeTokenizer.from_json(json: [u8]) -> BpeTokenizer fails { BpeError } {
+    try { bpe_load(json)? } catch {
+        BpeError { why } => fail BpeError { why }
+        std.json.Bad { at, expected, .. } => fail BpeError { why: "expected $expected at byte $at" }
+    }
+}
+
+priv fn bpe_load(json: [u8]) -> BpeTokenizer fails { BpeError, std.json.Bad } {
+    let vocab = BpeVocabLoader.new()
+    let added: std.json.Value = .Null
+    let normalizer: std.json.Value = .Null
+    let pre_tokenizer: std.json.Value = .Null
+    let p = std.json.Pull.new(json)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        if std.json.key_eq(raw, "added_tokens") {
+            added = p.decode()?
+        } else if std.json.key_eq(raw, "normalizer") {
+            normalizer = p.decode()?
+        } else if std.json.key_eq(raw, "pre_tokenizer") {
+            pre_tokenizer = p.decode()?
+        } else if std.json.key_eq(raw, "post_processor") {
+            bpe_check_post_processor(p.decode()?)?
+        } else if std.json.key_eq(raw, "decoder") {
+            bpe_check_type(p.decode()?, "decoder", "ByteLevel")?
+        } else if std.json.key_eq(raw, "model") {
+            bpe_read_model(json, mut p, mut vocab)?
+        } else {
+            p.skip_value()?
+        }
+    }
+    let nfc = !(normalizer is .Null)
+    if nfc { bpe_check_type(normalizer, "normalizer", "NFC")? }
+    let pattern = bpe_split_pattern(pre_tokenizer)?
+    let splitter = try { regex.compile_pcre(pattern)? } catch {
+        regex.Refused { why, .. } => fail BpeError { why: "split regex: $why" }
+    }
+    let byte_ids: Vec<u32> = Vec.with_capacity(256)
+    for b in 0u64..256 {
+        let one: [u8; 1] = [b.to_u8()]
+        let id = vocab.find(one)
+        if id == BPE_NO_SYMBOL { fail BpeError { why: "the vocabulary has no token for byte $b" } }
+        byte_ids.push(id)
+    }
+    let tokens = bpe_read_added_tokens(added, nfc)?
+    let first: Vec<u8> = Vec.filled(256, 0u8)
+    for token in tokens {
+        first[token.pattern[0].to_u64()] |= if token.normalized { BPE_NORMALIZED_ADDED } else { BPE_RAW_ADDED }
+        vocab.set_bytes(token.id, token.pattern)
+    }
+    let BpeVocabLoader { bytes, spans, table, merges, .. } = move vocab
+    BpeTokenizer {
+        bytes, spans, vocab: table, merges, byte_ids, added: tokens, added_first: first, splitter, nfc
+    }
+}
+
+priv fn bpe_json_type(v: std.json.Value) -> str {
+    if v.get_view("type") is .Some(t) {
+        if t is .Str(name) { return name.clone() }
+    }
+    ""
+}
+
+priv fn bpe_json_flag(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(f) {
+        if f is .Bool(on) { return .Some(on) }
+    }
+    .None
+}
+
+priv fn bpe_check_type(v: std.json.Value, what: str, want: str) fails { BpeError } {
+    let got = bpe_json_type(v)
+    if got != want { fail BpeError { why: "unsupported $what '$got' (expected $want)" } }
+}
+
+/// `trim_offsets` would move token boundaries away from the bytes they were merged from.
+priv fn bpe_check_post_processor(v: std.json.Value) fails { BpeError } {
+    if v is .Null { return }
+    bpe_check_type(v, "post_processor", "ByteLevel")?
+    if !(bpe_json_flag(v, "trim_offsets") is .Some(false)) {
+        fail BpeError { why: "unsupported post_processor with trim_offsets" }
+    }
+}
+
+/// The regex of a `Sequence` of an isolating `Split` and a bare `ByteLevel`.
+priv fn bpe_split_pattern(v: std.json.Value) -> str fails { BpeError } {
+    bpe_check_type(v, "pre_tokenizer", "Sequence")?
+    if v.get_view("pretokenizers") is .Some(steps) {
+        if steps.at_view(0) is .Some(split) && steps.at_view(1) is .Some(level) && steps.at_view(2) is .None {
+            bpe_check_type(split, "pre_tokenizer step", "Split")?
+            bpe_check_type(level, "pre_tokenizer step", "ByteLevel")?
+            let isolated = if split.get_view("behavior") is .Some(b) {
+                b == std.json.Value.Str("Isolated")
+            } else { false }
+            let bare = bpe_json_flag(level, "add_prefix_space") is .Some(false)
+                && bpe_json_flag(level, "use_regex") is .Some(false)
+            if isolated && bare && !(bpe_json_flag(split, "invert") ?? false) {
+                if split.get_view("pattern") is .Some(pattern) {
+                    if pattern.get_view("Regex") is .Some(text) {
+                        if text is .Str(regex_text) { return regex_text.clone() }
+                    }
+                }
+            }
+        }
+    }
+    fail BpeError { why: "unsupported pre_tokenizer (expected an isolating regex Split, then ByteLevel)" }
+}
+
+priv fn bpe_read_added_tokens(v: std.json.Value, nfc: bool) -> Vec<BpeAddedToken> fails { BpeError } {
+    let tokens: Vec<BpeAddedToken> = []
+    if !(v is .List(_)) { return tokens }
+    let i: u64 = 0
+    while v.at_view(i) is .Some(entry) {
+        i += 1
+        let content = if entry.get_view("content") is .Some(c) {
+            if c is .Str(text) { text.clone() } else { "" }
+        } else { "" }
+        let id = if entry.get_view("id") is .Some(n) {
+            if n is .Number(num) { std.num.parse_u64(num.text) ?? std.u64.MAX } else { std.u64.MAX }
+        } else { std.u64.MAX }
+        if content.is_empty() || id > BPE_MAX_TOKEN_ID {
+            fail BpeError { why: "added token $i needs a content and an id" }
+        }
+        let normalized = bpe_json_flag(entry, "normalized") ?? false
+        let pattern: Vec<u8> = if normalized && nfc {
+            normalize_nfc(content, 0).text.into_vec()
+        } else {
+            std.bytes.of_str(content)
+        }
+        tokens.push(BpeAddedToken {
+            id: id.to_u32()
+            pattern
+            single_word: bpe_json_flag(entry, "single_word") ?? false
+            lstrip: bpe_json_flag(entry, "lstrip") ?? false
+            rstrip: bpe_json_flag(entry, "rstrip") ?? false
+            normalized
+        })
+    }
+    tokens
+}
+
+/// The vocabulary and merge tables while `model` is read.
+priv struct BpeVocabLoader {
+    bytes: std.bytes.Bytes
+    spans: Vec<u64>
+    table: Vec<u32>
+    merges: Vec<u64>
+    to_byte: Vec<u32>
+}
+
+priv fn BpeVocabLoader.new() -> BpeVocabLoader {
+    BpeVocabLoader {
+        bytes: std.bytes.Bytes.new()
+        spans: []
+        table: []
+        merges: []
+        to_byte: unicode_to_bytes()
+    }
+}
+
+/// The id of the token with these raw bytes, or `BPE_NO_SYMBOL`.
+priv fn BpeVocabLoader.find(v: BpeVocabLoader, text: [u8]) -> u32 {
+    bpe_find_token(v.table, v.spans, v.bytes, text)
+}
+
+/// Makes `id` stand for `content` when decoding, the way HuggingFace's `ByteLevel` decoder reads
+/// it: as byte-level text when every char stands for a byte, else as it is.
+priv fn BpeVocabLoader.set_bytes(mut v: BpeVocabLoader, id: u32, content: [u8]) {
+    while v.spans.len() <= id.to_u64() { v.spans.push(BPE_NO_SPAN) }
+    let start = v.bytes.len()
+    if !push_byte_level(mut v.bytes, content, v.to_byte) {
+        v.bytes.truncate(start)
+        v.bytes.push_bytes(content)
+    }
+    v.spans[id.to_u64()] = start << 32 | (v.bytes.len() - start)
+}
+
+priv fn bpe_span_bytes(bytes: std.bytes.Bytes, span: u64) -> [u8] from { bytes } {
+    let start = span >> 32
+    bytes.view_of()[start..start + (span & BPE_LOW_WORD)]
+}
+
+priv fn bpe_find_token(table: Vec<u32>, spans: Vec<u64>, bytes: std.bytes.Bytes, text: [u8]) -> u32 {
+    if table.is_empty() { return BPE_NO_SYMBOL }
+    let mask = table.len() - 1
+    let slot = bpe_hash_bytes(text) & mask
+    while table[slot] != 0 {
+        let id = table[slot] - 1
+        if bpe_span_bytes(bytes, spans[id.to_u64()]) == text { return id }
+        slot = (slot + 1) & mask
+    }
+    BPE_NO_SYMBOL
+}
+
+/// Reads the `model` object: `vocab` and `merges` in either order, refusing the BPE options that
+/// would change what the merges mean.
+priv fn bpe_read_model(
+    json: [u8], mut p: std.json.Pull, mut vocab: BpeVocabLoader,
+) fails { BpeError, std.json.Bad } {
+    // Where `merges` lies in `json` when it comes before the `vocab` it needs.
+    let early_merges: Option<(u64, u64)> = .None
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        if std.json.key_eq(raw, "vocab") {
+            bpe_read_vocab(mut p, mut vocab)?
+        } else if std.json.key_eq(raw, "merges") {
+            if vocab.table.is_empty() {
+                let len = p.read_raw()?.len()
+                early_merges = .Some((p.offset() - len, p.offset()))
+            } else {
+                bpe_read_merges(mut p, mut vocab)?
+            }
+        } else {
+            let key = std.json.key_str(raw)?
+            let value: std.json.Value = p.decode()?
+            let plain = match key {
+                "type" => value == std.json.Value.Str("BPE"),
+                "dropout" | "unk_token" => value is .Null,
+                "continuing_subword_prefix" | "end_of_word_suffix" =>
+                    value is .Null || value == std.json.Value.Str(""),
+                "byte_fallback" | "ignore_merges" => value == std.json.Value.Bool(false),
+                _ => true,
+            }
+            if !plain {
+                fail BpeError { why: "unsupported model.$key = ${std.json.encode(value)}" }
+            }
+        }
+    }
+    if early_merges is .Some(at) {
+        let q = std.json.Pull.new(json[at.0..at.1])
+        bpe_read_merges(mut q, mut vocab)?
+    }
+}
+
+priv fn bpe_read_vocab(mut p: std.json.Pull, mut vocab: BpeVocabLoader) fails { BpeError, std.json.Bad } {
+    let scratch = std.bytes.Bytes.new()
+    let count: u64 = 0
+    p.enter_object()?
+    while p.next_field_key_bytes(mut scratch)? is .Some(key) {
+        let start = vocab.bytes.len()
+        let mapped = push_byte_level(mut vocab.bytes, key, vocab.to_byte)
+        let id = p.read_u64()?
+        if !mapped || id > BPE_MAX_TOKEN_ID {
+            fail BpeError { why: "vocab entry $id is not a byte-level token" }
+        }
+        for _ in vocab.spans.len()..=id { vocab.spans.push(BPE_NO_SPAN) }
+        vocab.spans[id] = start << 32 | (vocab.bytes.len() - start)
+        count += 1
+    }
+    let size = bpe_table_size(count)
+    let mask = size - 1
+    vocab.table = Vec.filled(size, 0u32)
+    for id in 0..vocab.spans.len() {
+        if vocab.spans[id] == BPE_NO_SPAN { continue }
+        let slot = bpe_hash_bytes(bpe_span_bytes(vocab.bytes, vocab.spans[id])) & mask
+        while vocab.table[slot] != 0 { slot = (slot + 1) & mask }
+        vocab.table[slot] = id.to_u32() + 1
+    }
+}
+
+/// Reads `merges`, whose entries are `["a", "b"]` or `"a b"`, best rank first.
+priv fn bpe_read_merges(mut p: std.json.Pull, mut vocab: BpeVocabLoader) fails { BpeError, std.json.Bad } {
+    let size = bpe_table_size(vocab.spans.len())
+    vocab.merges = Vec.filled(size * 2, BPE_NO_PAIR)
+    let scratch = std.bytes.Bytes.new()
+    let pair = std.bytes.Bytes.new()
+    let rank: u64 = 0
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(kind) {
+        pair.clear()
+        let ok = true
+        let cut: u64 = 0
+        if kind is .Array {
+            p.enter_array()?
+            let parts: u64 = 0
+            while p.next_elem_kind()? is .Some(_) {
+                if parts == 1 { cut = pair.len() }
+                ok = push_byte_level(mut pair, p.read_str_bytes(mut scratch)?, vocab.to_byte) && ok
+                parts += 1
+            }
+            ok = ok && parts == 2
+        } else {
+            let text = p.read_str_bytes(mut scratch)?
+            if std.bytes.find_byte_opt(text, ' ') is .Some(space) {
+                ok = push_byte_level(mut pair, text[..space], vocab.to_byte)
+                cut = pair.len()
+                ok = push_byte_level(mut pair, text[space + 1..], vocab.to_byte) && ok
+            } else {
+                ok = false
+            }
+        }
+        let whole = pair.view_of()
+        let left = vocab.find(whole[..cut])
+        let right = vocab.find(whole[cut..])
+        let merged = vocab.find(whole)
+        if !ok || left == BPE_NO_SYMBOL || right == BPE_NO_SYMBOL || merged == BPE_NO_SYMBOL {
+            fail BpeError { why: "merge $rank is not a pair of vocabulary tokens" }
+        }
+        if rank * 2 >= size { bpe_grow_merges(mut vocab.merges); size *= 2 }
+        bpe_put_merge(mut vocab.merges, left.to_u64() << 32 | right.to_u64(), rank << 32 | merged.to_u64())
+        rank += 1
+    }
+}
+
+priv fn bpe_put_merge(mut table: Vec<u64>, pair: u64, value: u64) {
+    let mask = table.len() / 2 - 1
+    let slot = bpe_hash_pair(pair) & mask
+    while table[slot * 2] != BPE_NO_PAIR && table[slot * 2] != pair { slot = (slot + 1) & mask }
+    table[slot * 2] = pair
+    table[slot * 2 + 1] = value
+}
+
+priv fn bpe_grow_merges(mut table: Vec<u64>) {
+    let old = std.mem.replace(mut table, Vec.filled(table.len() * 2, BPE_NO_PAIR))
+    for slot in 0..old.len() / 2 {
+        if old[slot * 2] != BPE_NO_PAIR { bpe_put_merge(mut table, old[slot * 2], old[slot * 2 + 1]) }
+    }
+}
+
+/// `rank << 32 | merged id` of merging `left` with `right`, or `BPE_NO_PAIR`.
+priv fn bpe_find_merge(table: Vec<u64>, left: u32, right: u32) -> u64 {
+    if table.is_empty() { return BPE_NO_PAIR }
+    let pair = left.to_u64() << 32 | right.to_u64()
+    let mask = table.len() / 2 - 1
+    let slot = bpe_hash_pair(pair) & mask
+    loop {
+        let key = table[slot * 2]
+        if key == pair { return table[slot * 2 + 1] }
+        if key == BPE_NO_PAIR { return BPE_NO_PAIR }
+        slot = (slot + 1) & mask
+    }
+}
+
+/// Fresh working memory for `encode_with`.
+pub fn BpeTokenizer.scratch(t: BpeTokenizer) -> BpeScratch {
+    BpeScratch {
+        splitter: t.splitter.scratch()
+        symbols: []
+        next: []
+        prev: []
+        queue: std.BinaryHeap.new()
+        words: Vec.filled(BPE_WORD_SLOTS, BpeCachedWord { hash: 0, text_at: 0, text_len: 0, ids_at: 0, ids_len: 0 })
+        word_text: std.bytes.Bytes.new()
+        word_ids: []
+    }
+}
+
+/// One past the highest token id.
+pub fn BpeTokenizer.vocab_size(t: BpeTokenizer) -> u64 { t.spans.len() }
+
+/// The id of an added token's literal, or of the vocabulary token with these raw bytes.
+pub fn BpeTokenizer.token_to_id(t: BpeTokenizer, token: str) -> Option<u32> {
+    let want: [u8] = token
+    for a in t.added {
+        if a.pattern.view_of() == want { return .Some(a.id) }
+    }
+    let id = bpe_find_token(t.vocab, t.spans, t.bytes, want)
+    if id == BPE_NO_SYMBOL { .None } else { .Some(id) }
+}
+
+/// Token ids of `text`, without any special tokens that `text` does not spell out itself.
+pub fn BpeTokenizer.encode(t: BpeTokenizer, text: str) -> Vec<u32> fails { BpeError } {
+    let scratch = t.scratch()
+    t.encode_with(text, mut scratch)?
+}
+
+/// `encode` that reuses `scratch` and the words it remembers.
+pub fn BpeTokenizer.encode_with(
+    t: BpeTokenizer, text: str, mut scratch: BpeScratch,
+) -> Vec<u32> fails { BpeError } {
+    let out = BpeEncoded { ids: [], offsets: [], with_offsets: false }
+    encode_text(t, text, mut scratch, mut out)?
+    let BpeEncoded { ids, .. } = move out
+    ids
+}
+
+/// Token ids of `text` and the `(start, end)` byte range of each, as HuggingFace's
+/// `get_offsets()` gives them: a token that holds part of a char covers the whole char.
+pub fn BpeTokenizer.encode_with_offsets(
+    t: BpeTokenizer, text: str,
+) -> (Vec<u32>, Vec<(u64, u64)>) fails { BpeError } {
+    let scratch = t.scratch()
+    t.encode_with_offsets_with(text, mut scratch)?
+}
+
+/// `encode_with_offsets` that reuses `scratch` and the words it remembers.
+pub fn BpeTokenizer.encode_with_offsets_with(
+    t: BpeTokenizer, text: str, mut scratch: BpeScratch,
+) -> (Vec<u32>, Vec<(u64, u64)>) fails { BpeError } {
+    let out = BpeEncoded { ids: [], offsets: [], with_offsets: true }
+    encode_text(t, text, mut scratch, mut out)?
+    let BpeEncoded { ids, offsets, .. } = move out
+    (ids, offsets)
+}
+
+/// The text `ids` stand for. Ids outside the vocabulary are skipped and bytes that do not form
+/// UTF-8 become U+FFFD, as in HuggingFace.
+pub fn BpeTokenizer.decode(t: BpeTokenizer, ids: [u32]) -> str {
+    let out = std.bytes.Bytes.new()
+    for id in ids {
+        if id.to_u64() >= t.spans.len() || t.spans[id.to_u64()] == BPE_NO_SPAN { continue }
+        out.push_bytes(bpe_span_bytes(t.bytes, t.spans[id.to_u64()]))
+    }
+    out.into_str_lossy()
+}
+
+/// Cuts raw added tokens out of `text`, normalizes what is left, cuts normalized added tokens out
+/// of that, and hands the rest to `encode_piece`.
+priv fn encode_text(
+    t: BpeTokenizer, text: [u8], mut scratch: BpeScratch, mut out: BpeEncoded,
+) fails { BpeError } {
+    let at: u64 = 0
+    let resume: u64 = 0
+    loop {
+        let hit = bpe_next_added(t, text, resume, at, BPE_RAW_ADDED)
+        let end = if hit is .Some(h) { h.start } else { text.len() }
+        if at < end {
+            let piece = text[at..end]
+            if t.nfc && needs_nfc(piece) {
+                let changed = normalize_nfc(piece, at)
+                encode_normalized(t, changed.text, 0, changed.from, mut scratch, mut out)?
+            } else {
+                encode_normalized(t, piece, at, [], mut scratch, mut out)?
+            }
+        }
+        let .Some(h) = hit else { break }
+        out.ids.push(h.id)
+        if out.with_offsets { out.offsets.push((h.start, h.stop)) }
+        at = h.stop
+        resume = h.resume
+    }
+}
+
+/// `text` starts at `base` of the source, unless `from` maps its bytes there one by one.
+priv fn encode_normalized(
+    t: BpeTokenizer, text: [u8], base: u64, from: [(u64, u64)], mut scratch: BpeScratch, mut out: BpeEncoded,
+) fails { BpeError } {
+    let at: u64 = 0
+    let resume: u64 = 0
+    loop {
+        let hit = bpe_next_added(t, text, resume, at, BPE_NORMALIZED_ADDED)
+        let end = if hit is .Some(h) { h.start } else { text.len() }
+        if at < end {
+            let piece_from = if from.is_empty() { from } else { from[at..end] }
+            encode_piece(t, text[at..end], base + at, piece_from, mut scratch, mut out)?
+        }
+        let .Some(h) = hit else { break }
+        out.ids.push(h.id)
+        if out.with_offsets { out.offsets.push(bpe_source_range(text, base, from, h.start, h.stop)) }
+        at = h.stop
+        resume = h.resume
+    }
+}
+
+@derive(Copy)
+priv struct BpeAddedHit {
+    id: u32
+    start: u64
+    stop: u64
+    /// Where the search for the next one starts; `stop` may lie past it after an `rstrip`.
+    resume: u64
+}
+
+/// The leftmost, then longest added token of `kind` from `from` on. `floor` is where the text not
+/// yet consumed starts, which an `lstrip` must not cross.
+priv fn bpe_next_added(t: BpeTokenizer, text: [u8], from: u64, floor: u64, kind: u8) -> Option<BpeAddedHit> {
+    let at = from
+    while at < text.len() {
+        if t.added_first[text[at].to_u64()] & kind == 0 {
+            at += 1
+            continue
+        }
+        let best: Option<u64> = .None
+        let best_len: u64 = 0
+        for i in 0..t.added.len() {
+            let len = t.added[i].pattern.len()
+            if t.added[i].normalized != (kind == BPE_NORMALIZED_ADDED) || len <= best_len { continue }
+            if len > text.len() - at || text[at..at + len] != t.added[i].pattern.view_of() { continue }
+            best = .Some(i)
+            best_len = len
+        }
+        let .Some(i) = best else {
+            at += 1
+            continue
+        }
+        let end = at + best_len
+        if t.added[i].single_word && !is_single_word(text, at, end) {
+            at = end
+            continue
+        }
+        let start = if t.added[i].lstrip { std.num.max(space_run_start(text, at), floor) } else { at }
+        let stop = if t.added[i].rstrip { space_run_end(text, end) } else { end }
+        return .Some(BpeAddedHit { id: t.added[i].id, start, stop, resume: end })
+    }
+    .None
+}
+
+/// Pre-tokenizes added-token-free, normalized `text` and appends the tokens of every word.
+priv fn encode_piece(
+    t: BpeTokenizer, text: [u8], base: u64, from: [(u64, u64)], mut scratch: BpeScratch, mut out: BpeEncoded,
+) fails { BpeError } {
+    let done: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let hit = t.splitter.find_at_scratch(text, at, mut scratch.splitter)
+        if scratch.splitter.budget_exceeded() {
+            fail BpeError { why: "the split regex ran out of steps at byte ${base + at}" }
+        }
+        let .Some(span) = hit else { break }
+        encode_word(t, text, done, span.lo, base, from, mut scratch, mut out)
+        encode_word(t, text, span.lo, span.hi, base, from, mut scratch, mut out)
+        done = span.hi
+        at = if span.hi > at { span.hi } else { at + bpe_decode_scalar(text, at).1 }
+    }
+    encode_word(t, text, done, text.len(), base, from, mut scratch, mut out)
+}
+
+/// Appends the tokens of the word `text[start..stop]`.
+priv fn encode_word(
+    t: BpeTokenizer, text: [u8], start: u64, stop: u64, base: u64, from: [(u64, u64)],
+    mut scratch: BpeScratch, mut out: BpeEncoded,
+) {
+    if start >= stop { return }
+    let first = out.ids.len()
+    let word = text[start..stop]
+    if word.len() == 1 {
+        out.ids.push(t.byte_ids[word[0].to_u64()])
+    } else if word.len() > BPE_MAX_CACHED_WORD {
+        merge_word(t, word, mut scratch, mut out.ids)
+    } else {
+        cached_word(t, word, mut scratch, mut out.ids)
+    }
+    if !out.with_offsets { return }
+    let at = start
+    for i in first..out.ids.len() {
+        let end = at + (t.spans[out.ids[i].to_u64()] & BPE_LOW_WORD)
+        out.offsets.push(bpe_source_range(text, base, from, at, end))
+        at = end
+    }
+}
+
+/// The source range of the chars that `text[start..stop]` touches.
+priv fn bpe_source_range(text: [u8], base: u64, from: [(u64, u64)], start: u64, stop: u64) -> (u64, u64) {
+    if !from.is_empty() { return (from[start].0, from[stop - 1].1) }
+    let lo = start
+    while is_utf8_continuation(text[lo]) { lo -= 1 }
+    let hi = stop
+    while hi < text.len() && is_utf8_continuation(text[hi]) { hi += 1 }
+    (base + lo, base + hi)
+}
+
+priv fn cached_word(t: BpeTokenizer, word: [u8], mut scratch: BpeScratch, mut ids: Vec<u32>) {
+    let hash = bpe_hash_bytes(word)
+    let slot = hash & (BPE_WORD_SLOTS - 1)
+    let seen = scratch.words[slot]
+    if seen.hash == hash && seen.text_len.to_u64() == word.len() {
+        let text_at = seen.text_at.to_u64()
+        if scratch.word_text.view_of()[text_at..text_at + word.len()] == word {
+            for i in 0..seen.ids_len { ids.push(scratch.word_ids[(seen.ids_at + i).to_u64()]) }
+            return
+        }
+    }
+    let first = ids.len()
+    merge_word(t, word, mut scratch, mut ids)
+    if scratch.word_text.len() > BPE_MAX_CACHED_TEXT {
+        scratch.word_text.clear()
+        scratch.word_ids.clear()
+        for old in mut scratch.words { old.text_len = 0 }
+    }
+    scratch.words[slot] = BpeCachedWord {
+        hash
+        text_at: scratch.word_text.len().to_u32()
+        text_len: word.len().to_u32()
+        ids_at: scratch.word_ids.len().to_u32()
+        ids_len: (ids.len() - first).to_u32()
+    }
+    scratch.word_text.push_bytes(word)
+    for i in first..ids.len() { scratch.word_ids.push(ids[i]) }
+}
+
+/// Appends `word`'s tokens: its bytes, with the best-ranked, then leftmost adjacent pair merged
+/// until no pair is left. `queue` holds `~(rank << 32 | position)`, so its maximum is that pair.
+priv fn merge_word(t: BpeTokenizer, word: [u8], mut scratch: BpeScratch, mut ids: Vec<u32>) {
+    let n = word.len()
+    scratch.symbols.clear()
+    scratch.next.clear()
+    scratch.prev.clear()
+    scratch.queue.clear()
+    for i in 0..n {
+        scratch.symbols.push(t.byte_ids[word[i].to_u64()])
+        scratch.next.push(i.to_u32() + 1)
+        scratch.prev.push(if i == 0 { BPE_NO_SYMBOL } else { i.to_u32() - 1 })
+    }
+    for i in 0..n - 1 {
+        bpe_queue_merge(t, mut scratch, i, i + 1)
+    }
+    while scratch.queue.pop() is .Some(entry) {
+        let at = ~entry & BPE_LOW_WORD
+        let right = scratch.next[at].to_u64()
+        if scratch.symbols[at] == BPE_NO_SYMBOL || right == n { continue }
+        let merge = bpe_find_merge(t.merges, scratch.symbols[at], scratch.symbols[right])
+        // The pair at `at` changed after this entry was queued.
+        if merge == BPE_NO_PAIR || merge >> 32 != ~entry >> 32 { continue }
+        scratch.symbols[at] = (merge & BPE_LOW_WORD).to_u32()
+        scratch.symbols[right] = BPE_NO_SYMBOL
+        let after = scratch.next[right].to_u64()
+        scratch.next[at] = after.to_u32()
+        if after < n {
+            scratch.prev[after] = at.to_u32()
+            bpe_queue_merge(t, mut scratch, at, after)
+        }
+        if scratch.prev[at] != BPE_NO_SYMBOL {
+            bpe_queue_merge(t, mut scratch, scratch.prev[at].to_u64(), at)
+        }
+    }
+    let at: u64 = 0
+    while at < n {
+        ids.push(scratch.symbols[at])
+        at = scratch.next[at].to_u64()
+    }
+}
+
+priv fn bpe_queue_merge(t: BpeTokenizer, mut scratch: BpeScratch, left: u64, right: u64) {
+    let merge = bpe_find_merge(t.merges, scratch.symbols[left], scratch.symbols[right])
+    if merge != BPE_NO_PAIR { scratch.queue.push(~(merge >> 32 << 32 | left)) }
+}
+
+/// Whether `text` holds a char that NFC can change, reorder or nfc_compose.
+priv fn needs_nfc(text: [u8]) -> bool {
+    if std.bytes.is_ascii(text) { return false }
+    let at: u64 = 0
+    while at < text.len() {
+        let (c, len) = bpe_decode_scalar(text, at)
+        if c >= NFC_ACTIVE[0] && is_nfc_active(c) { return true }
+        at += len
+    }
+    false
+}
+
+priv fn is_nfc_active(c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = NFC_ACTIVE.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if NFC_ACTIVE[mid * 2 + 1] < c { lo = mid + 1 } else { hi = mid }
+    }
+    lo < NFC_ACTIVE.len() / 2 && NFC_ACTIVE[lo * 2] <= c
+}
+
+priv fn nfc_combining_class(c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = NFC_CLASSES.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if NFC_CLASSES[mid * 2] <= c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0 }
+    let row = NFC_CLASSES[lo * 2 - 1]
+    if c - NFC_CLASSES[lo * 2 - 2] < row >> 8 { row & 0xFF } else { 0 }
+}
+
+const NFC_HANGUL_S: u32 = 0xAC00
+const NFC_HANGUL_L: u32 = 0x1100
+const NFC_HANGUL_V: u32 = 0x1161
+const NFC_HANGUL_T: u32 = 0x11A7
+
+/// Appends the full canonical decomposition of `c`.
+priv fn nfc_decompose(c: u32, mut out: Vec<u32>) {
+    if c < 0x80 {
+        out.push(c)
+        return
+    }
+    if c >= NFC_HANGUL_S && c < NFC_HANGUL_S + 11172 {
+        let s = c - NFC_HANGUL_S
+        out.push(NFC_HANGUL_L + s / 588)
+        out.push(NFC_HANGUL_V + s % 588 / 28)
+        if s % 28 != 0 { out.push(NFC_HANGUL_T + s % 28) }
+        return
+    }
+    let lo: u64 = 0
+    let hi = NFC_DECOMPOSE.len() / 3
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if NFC_DECOMPOSE[mid * 3] < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo * 3 == NFC_DECOMPOSE.len() || NFC_DECOMPOSE[lo * 3] != c {
+        out.push(c)
+        return
+    }
+    nfc_decompose(NFC_DECOMPOSE[lo * 3 + 1], mut out)
+    if NFC_DECOMPOSE[lo * 3 + 2] != 0 { nfc_decompose(NFC_DECOMPOSE[lo * 3 + 2], mut out) }
+}
+
+/// The char that `a` followed by `b` composes to.
+priv fn nfc_compose(a: u32, b: u32) -> Option<u32> {
+    if a >= NFC_HANGUL_L && a < NFC_HANGUL_L + 19 && b >= NFC_HANGUL_V && b < NFC_HANGUL_V + 21 {
+        return .Some(NFC_HANGUL_S + ((a - NFC_HANGUL_L) * 21 + b - NFC_HANGUL_V) * 28)
+    }
+    if a >= NFC_HANGUL_S && a < NFC_HANGUL_S + 11172 && b > NFC_HANGUL_T && b < NFC_HANGUL_T + 28 {
+        return if (a - NFC_HANGUL_S) % 28 == 0 { .Some(a + b - NFC_HANGUL_T) } else { .None }
+    }
+    let lo: u64 = 0
+    let hi = NFC_COMPOSE.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = NFC_COMPOSE[mid].to_u64() * 3
+        if NFC_DECOMPOSE[row + 1] < a || (NFC_DECOMPOSE[row + 1] == a && NFC_DECOMPOSE[row + 2] < b) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == NFC_COMPOSE.len() { return .None }
+    let row = NFC_COMPOSE[lo].to_u64() * 3
+    if NFC_DECOMPOSE[row + 1] == a && NFC_DECOMPOSE[row + 2] == b { .Some(NFC_DECOMPOSE[row]) } else { .None }
+}
+
+/// A char of the normalized text. `change` is 0 when it replaces one source char, 1 when it is
+/// inserted, and `-n` when it replaces `n + 1` of them.
+@derive(Copy)
+priv struct NfcChar {
+    c: u32
+    class: u32
+    change: i64
+}
+
+/// NFC of `text`, with every byte mapped to its source range. `base` is where `text` starts in
+/// the source. The mapping is the one HuggingFace's `NormalizedString` builds, char by char.
+priv fn normalize_nfc(text: [u8], base: u64) -> BpeNormalized {
+    let chars: Vec<NfcChar> = []
+    let parts: Vec<u32> = []
+    let at: u64 = 0
+    // The starter and marks not yet in canonical order begin here.
+    let pending: u64 = 0
+    while at < text.len() {
+        let (c, len) = bpe_decode_scalar(text, at)
+        at += len
+        parts.clear()
+        nfc_decompose(c, mut parts)
+        for i in 0..parts.len() {
+            let class = nfc_combining_class(parts[i])
+            if class == 0 {
+                nfc_sort_marks(mut chars, pending)
+                pending = chars.len()
+            }
+            chars.push(NfcChar { c: parts[i], class, change: if i == 0 { 0 } else { 1 } })
+        }
+    }
+    nfc_sort_marks(mut chars, pending)
+    let composed = nfc_compose_marks(chars)
+    let out = BpeNormalized { text: std.bytes.Bytes.with_capacity(text.len()), from: [] }
+    let read: u64 = 0
+    let last: (u64, u64) = (0, 0)
+    for ch in composed {
+        let from = last
+        if ch.change <= 0 {
+            for i in 0..=(-ch.change).to_u64() {
+                let len = bpe_decode_scalar(text, read).1
+                last = (base + read, base + read + len)
+                if i == 0 { from = last }
+                read += len
+            }
+        } else if read == 0 {
+            from = (base, base)
+        }
+        let wrote = out.text.push_scalar(ch.c)
+        for _ in 0..wrote { out.from.push(from) }
+    }
+    out
+}
+
+/// Stable insertion sort by combining class.
+priv fn nfc_sort_marks(mut chars: Vec<NfcChar>, from: u64) {
+    for i in from + 1..chars.len() {
+        let j = i
+        while j > from && chars[j - 1].class > chars[j].class {
+            chars.swap(j - 1, j)
+            j -= 1
+        }
+    }
+}
+
+/// Canonical composition over decomposed, ordered `chars`.
+priv fn nfc_compose_marks(chars: Vec<NfcChar>) -> Vec<NfcChar> {
+    let out: Vec<NfcChar> = Vec.with_capacity(chars.len())
+    // `out[s]` is the last starter; the marks after it did not nfc_compose with it.
+    let starter: Option<u64> = .None
+    let last_class: u32 = 0
+    for ch in chars {
+        if starter is .Some(s) {
+            let adjacent = s + 1 == out.len()
+            if adjacent || (last_class < ch.class) {
+                if nfc_compose(out[s].c, ch.c) is .Some(whole) {
+                    out[s].c = whole
+                    out[s].change += ch.change - 1
+                    continue
+                }
+            }
+        }
+        if ch.class == 0 { starter = .Some(out.len()) }
+        last_class = ch.class
+        out.push(ch)
+    }
+    out
+}
+
+/// Canonical one-step decompositions as `(char, first, second)` rows sorted by `char`; `second` is 0
+/// for a singleton. Unicode 9.0.0, the version HuggingFace `tokenizers` normalizes with.
+const NFC_DECOMPOSE: [u32; 6180] = [
+    192, 65, 768, 193, 65, 769, 194, 65, 770, 195, 65, 771, 196, 65, 776, 197, 65, 778, 199, 67,
+    807, 200, 69, 768, 201, 69, 769, 202, 69, 770, 203, 69, 776, 204, 73, 768, 205, 73, 769, 206,
+    73, 770, 207, 73, 776, 209, 78, 771, 210, 79, 768, 211, 79, 769, 212, 79, 770, 213, 79, 771,
+    214, 79, 776, 217, 85, 768, 218, 85, 769, 219, 85, 770, 220, 85, 776, 221, 89, 769, 224, 97,
+    768, 225, 97, 769, 226, 97, 770, 227, 97, 771, 228, 97, 776, 229, 97, 778, 231, 99, 807, 232,
+    101, 768, 233, 101, 769, 234, 101, 770, 235, 101, 776, 236, 105, 768, 237, 105, 769, 238, 105,
+    770, 239, 105, 776, 241, 110, 771, 242, 111, 768, 243, 111, 769, 244, 111, 770, 245, 111, 771,
+    246, 111, 776, 249, 117, 768, 250, 117, 769, 251, 117, 770, 252, 117, 776, 253, 121, 769, 255,
+    121, 776, 256, 65, 772, 257, 97, 772, 258, 65, 774, 259, 97, 774, 260, 65, 808, 261, 97, 808,
+    262, 67, 769, 263, 99, 769, 264, 67, 770, 265, 99, 770, 266, 67, 775, 267, 99, 775, 268, 67,
+    780, 269, 99, 780, 270, 68, 780, 271, 100, 780, 274, 69, 772, 275, 101, 772, 276, 69, 774, 277,
+    101, 774, 278, 69, 775, 279, 101, 775, 280, 69, 808, 281, 101, 808, 282, 69, 780, 283, 101, 780,
+    284, 71, 770, 285, 103, 770, 286, 71, 774, 287, 103, 774, 288, 71, 775, 289, 103, 775, 290, 71,
+    807, 291, 103, 807, 292, 72, 770, 293, 104, 770, 296, 73, 771, 297, 105, 771, 298, 73, 772, 299,
+    105, 772, 300, 73, 774, 301, 105, 774, 302, 73, 808, 303, 105, 808, 304, 73, 775, 308, 74, 770,
+    309, 106, 770, 310, 75, 807, 311, 107, 807, 313, 76, 769, 314, 108, 769, 315, 76, 807, 316, 108,
+    807, 317, 76, 780, 318, 108, 780, 323, 78, 769, 324, 110, 769, 325, 78, 807, 326, 110, 807, 327,
+    78, 780, 328, 110, 780, 332, 79, 772, 333, 111, 772, 334, 79, 774, 335, 111, 774, 336, 79, 779,
+    337, 111, 779, 340, 82, 769, 341, 114, 769, 342, 82, 807, 343, 114, 807, 344, 82, 780, 345, 114,
+    780, 346, 83, 769, 347, 115, 769, 348, 83, 770, 349, 115, 770, 350, 83, 807, 351, 115, 807, 352,
+    83, 780, 353, 115, 780, 354, 84, 807, 355, 116, 807, 356, 84, 780, 357, 116, 780, 360, 85, 771,
+    361, 117, 771, 362, 85, 772, 363, 117, 772, 364, 85, 774, 365, 117, 774, 366, 85, 778, 367, 117,
+    778, 368, 85, 779, 369, 117, 779, 370, 85, 808, 371, 117, 808, 372, 87, 770, 373, 119, 770, 374,
+    89, 770, 375, 121, 770, 376, 89, 776, 377, 90, 769, 378, 122, 769, 379, 90, 775, 380, 122, 775,
+    381, 90, 780, 382, 122, 780, 416, 79, 795, 417, 111, 795, 431, 85, 795, 432, 117, 795, 461, 65,
+    780, 462, 97, 780, 463, 73, 780, 464, 105, 780, 465, 79, 780, 466, 111, 780, 467, 85, 780, 468,
+    117, 780, 469, 220, 772, 470, 252, 772, 471, 220, 769, 472, 252, 769, 473, 220, 780, 474, 252,
+    780, 475, 220, 768, 476, 252, 768, 478, 196, 772, 479, 228, 772, 480, 550, 772, 481, 551, 772,
+    482, 198, 772, 483, 230, 772, 486, 71, 780, 487, 103, 780, 488, 75, 780, 489, 107, 780, 490, 79,
+    808, 491, 111, 808, 492, 490, 772, 493, 491, 772, 494, 439, 780, 495, 658, 780, 496, 106, 780,
+    500, 71, 769, 501, 103, 769, 504, 78, 768, 505, 110, 768, 506, 197, 769, 507, 229, 769, 508,
+    198, 769, 509, 230, 769, 510, 216, 769, 511, 248, 769, 512, 65, 783, 513, 97, 783, 514, 65, 785,
+    515, 97, 785, 516, 69, 783, 517, 101, 783, 518, 69, 785, 519, 101, 785, 520, 73, 783, 521, 105,
+    783, 522, 73, 785, 523, 105, 785, 524, 79, 783, 525, 111, 783, 526, 79, 785, 527, 111, 785, 528,
+    82, 783, 529, 114, 783, 530, 82, 785, 531, 114, 785, 532, 85, 783, 533, 117, 783, 534, 85, 785,
+    535, 117, 785, 536, 83, 806, 537, 115, 806, 538, 84, 806, 539, 116, 806, 542, 72, 780, 543, 104,
+    780, 550, 65, 775, 551, 97, 775, 552, 69, 807, 553, 101, 807, 554, 214, 772, 555, 246, 772, 556,
+    213, 772, 557, 245, 772, 558, 79, 775, 559, 111, 775, 560, 558, 772, 561, 559, 772, 562, 89,
+    772, 563, 121, 772, 832, 768, 0, 833, 769, 0, 835, 787, 0, 836, 776, 769, 884, 697, 0, 894, 59,
+    0, 901, 168, 769, 902, 913, 769, 903, 183, 0, 904, 917, 769, 905, 919, 769, 906, 921, 769, 908,
+    927, 769, 910, 933, 769, 911, 937, 769, 912, 970, 769, 938, 921, 776, 939, 933, 776, 940, 945,
+    769, 941, 949, 769, 942, 951, 769, 943, 953, 769, 944, 971, 769, 970, 953, 776, 971, 965, 776,
+    972, 959, 769, 973, 965, 769, 974, 969, 769, 979, 978, 769, 980, 978, 776, 1024, 1045, 768,
+    1025, 1045, 776, 1027, 1043, 769, 1031, 1030, 776, 1036, 1050, 769, 1037, 1048, 768, 1038, 1059,
+    774, 1049, 1048, 774, 1081, 1080, 774, 1104, 1077, 768, 1105, 1077, 776, 1107, 1075, 769, 1111,
+    1110, 776, 1116, 1082, 769, 1117, 1080, 768, 1118, 1091, 774, 1142, 1140, 783, 1143, 1141, 783,
+    1217, 1046, 774, 1218, 1078, 774, 1232, 1040, 774, 1233, 1072, 774, 1234, 1040, 776, 1235, 1072,
+    776, 1238, 1045, 774, 1239, 1077, 774, 1242, 1240, 776, 1243, 1241, 776, 1244, 1046, 776, 1245,
+    1078, 776, 1246, 1047, 776, 1247, 1079, 776, 1250, 1048, 772, 1251, 1080, 772, 1252, 1048, 776,
+    1253, 1080, 776, 1254, 1054, 776, 1255, 1086, 776, 1258, 1256, 776, 1259, 1257, 776, 1260, 1069,
+    776, 1261, 1101, 776, 1262, 1059, 772, 1263, 1091, 772, 1264, 1059, 776, 1265, 1091, 776, 1266,
+    1059, 779, 1267, 1091, 779, 1268, 1063, 776, 1269, 1095, 776, 1272, 1067, 776, 1273, 1099, 776,
+    1570, 1575, 1619, 1571, 1575, 1620, 1572, 1608, 1620, 1573, 1575, 1621, 1574, 1610, 1620, 1728,
+    1749, 1620, 1730, 1729, 1620, 1747, 1746, 1620, 2345, 2344, 2364, 2353, 2352, 2364, 2356, 2355,
+    2364, 2392, 2325, 2364, 2393, 2326, 2364, 2394, 2327, 2364, 2395, 2332, 2364, 2396, 2337, 2364,
+    2397, 2338, 2364, 2398, 2347, 2364, 2399, 2351, 2364, 2507, 2503, 2494, 2508, 2503, 2519, 2524,
+    2465, 2492, 2525, 2466, 2492, 2527, 2479, 2492, 2611, 2610, 2620, 2614, 2616, 2620, 2649, 2582,
+    2620, 2650, 2583, 2620, 2651, 2588, 2620, 2654, 2603, 2620, 2888, 2887, 2902, 2891, 2887, 2878,
+    2892, 2887, 2903, 2908, 2849, 2876, 2909, 2850, 2876, 2964, 2962, 3031, 3018, 3014, 3006, 3019,
+    3015, 3006, 3020, 3014, 3031, 3144, 3142, 3158, 3264, 3263, 3285, 3271, 3270, 3285, 3272, 3270,
+    3286, 3274, 3270, 3266, 3275, 3274, 3285, 3402, 3398, 3390, 3403, 3399, 3390, 3404, 3398, 3415,
+    3546, 3545, 3530, 3548, 3545, 3535, 3549, 3548, 3530, 3550, 3545, 3551, 3907, 3906, 4023, 3917,
+    3916, 4023, 3922, 3921, 4023, 3927, 3926, 4023, 3932, 3931, 4023, 3945, 3904, 4021, 3955, 3953,
+    3954, 3957, 3953, 3956, 3958, 4018, 3968, 3960, 4019, 3968, 3969, 3953, 3968, 3987, 3986, 4023,
+    3997, 3996, 4023, 4002, 4001, 4023, 4007, 4006, 4023, 4012, 4011, 4023, 4025, 3984, 4021, 4134,
+    4133, 4142, 6918, 6917, 6965, 6920, 6919, 6965, 6922, 6921, 6965, 6924, 6923, 6965, 6926, 6925,
+    6965, 6930, 6929, 6965, 6971, 6970, 6965, 6973, 6972, 6965, 6976, 6974, 6965, 6977, 6975, 6965,
+    6979, 6978, 6965, 7680, 65, 805, 7681, 97, 805, 7682, 66, 775, 7683, 98, 775, 7684, 66, 803,
+    7685, 98, 803, 7686, 66, 817, 7687, 98, 817, 7688, 199, 769, 7689, 231, 769, 7690, 68, 775,
+    7691, 100, 775, 7692, 68, 803, 7693, 100, 803, 7694, 68, 817, 7695, 100, 817, 7696, 68, 807,
+    7697, 100, 807, 7698, 68, 813, 7699, 100, 813, 7700, 274, 768, 7701, 275, 768, 7702, 274, 769,
+    7703, 275, 769, 7704, 69, 813, 7705, 101, 813, 7706, 69, 816, 7707, 101, 816, 7708, 552, 774,
+    7709, 553, 774, 7710, 70, 775, 7711, 102, 775, 7712, 71, 772, 7713, 103, 772, 7714, 72, 775,
+    7715, 104, 775, 7716, 72, 803, 7717, 104, 803, 7718, 72, 776, 7719, 104, 776, 7720, 72, 807,
+    7721, 104, 807, 7722, 72, 814, 7723, 104, 814, 7724, 73, 816, 7725, 105, 816, 7726, 207, 769,
+    7727, 239, 769, 7728, 75, 769, 7729, 107, 769, 7730, 75, 803, 7731, 107, 803, 7732, 75, 817,
+    7733, 107, 817, 7734, 76, 803, 7735, 108, 803, 7736, 7734, 772, 7737, 7735, 772, 7738, 76, 817,
+    7739, 108, 817, 7740, 76, 813, 7741, 108, 813, 7742, 77, 769, 7743, 109, 769, 7744, 77, 775,
+    7745, 109, 775, 7746, 77, 803, 7747, 109, 803, 7748, 78, 775, 7749, 110, 775, 7750, 78, 803,
+    7751, 110, 803, 7752, 78, 817, 7753, 110, 817, 7754, 78, 813, 7755, 110, 813, 7756, 213, 769,
+    7757, 245, 769, 7758, 213, 776, 7759, 245, 776, 7760, 332, 768, 7761, 333, 768, 7762, 332, 769,
+    7763, 333, 769, 7764, 80, 769, 7765, 112, 769, 7766, 80, 775, 7767, 112, 775, 7768, 82, 775,
+    7769, 114, 775, 7770, 82, 803, 7771, 114, 803, 7772, 7770, 772, 7773, 7771, 772, 7774, 82, 817,
+    7775, 114, 817, 7776, 83, 775, 7777, 115, 775, 7778, 83, 803, 7779, 115, 803, 7780, 346, 775,
+    7781, 347, 775, 7782, 352, 775, 7783, 353, 775, 7784, 7778, 775, 7785, 7779, 775, 7786, 84, 775,
+    7787, 116, 775, 7788, 84, 803, 7789, 116, 803, 7790, 84, 817, 7791, 116, 817, 7792, 84, 813,
+    7793, 116, 813, 7794, 85, 804, 7795, 117, 804, 7796, 85, 816, 7797, 117, 816, 7798, 85, 813,
+    7799, 117, 813, 7800, 360, 769, 7801, 361, 769, 7802, 362, 776, 7803, 363, 776, 7804, 86, 771,
+    7805, 118, 771, 7806, 86, 803, 7807, 118, 803, 7808, 87, 768, 7809, 119, 768, 7810, 87, 769,
+    7811, 119, 769, 7812, 87, 776, 7813, 119, 776, 7814, 87, 775, 7815, 119, 775, 7816, 87, 803,
+    7817, 119, 803, 7818, 88, 775, 7819, 120, 775, 7820, 88, 776, 7821, 120, 776, 7822, 89, 775,
+    7823, 121, 775, 7824, 90, 770, 7825, 122, 770, 7826, 90, 803, 7827, 122, 803, 7828, 90, 817,
+    7829, 122, 817, 7830, 104, 817, 7831, 116, 776, 7832, 119, 778, 7833, 121, 778, 7835, 383, 775,
+    7840, 65, 803, 7841, 97, 803, 7842, 65, 777, 7843, 97, 777, 7844, 194, 769, 7845, 226, 769,
+    7846, 194, 768, 7847, 226, 768, 7848, 194, 777, 7849, 226, 777, 7850, 194, 771, 7851, 226, 771,
+    7852, 7840, 770, 7853, 7841, 770, 7854, 258, 769, 7855, 259, 769, 7856, 258, 768, 7857, 259,
+    768, 7858, 258, 777, 7859, 259, 777, 7860, 258, 771, 7861, 259, 771, 7862, 7840, 774, 7863,
+    7841, 774, 7864, 69, 803, 7865, 101, 803, 7866, 69, 777, 7867, 101, 777, 7868, 69, 771, 7869,
+    101, 771, 7870, 202, 769, 7871, 234, 769, 7872, 202, 768, 7873, 234, 768, 7874, 202, 777, 7875,
+    234, 777, 7876, 202, 771, 7877, 234, 771, 7878, 7864, 770, 7879, 7865, 770, 7880, 73, 777, 7881,
+    105, 777, 7882, 73, 803, 7883, 105, 803, 7884, 79, 803, 7885, 111, 803, 7886, 79, 777, 7887,
+    111, 777, 7888, 212, 769, 7889, 244, 769, 7890, 212, 768, 7891, 244, 768, 7892, 212, 777, 7893,
+    244, 777, 7894, 212, 771, 7895, 244, 771, 7896, 7884, 770, 7897, 7885, 770, 7898, 416, 769,
+    7899, 417, 769, 7900, 416, 768, 7901, 417, 768, 7902, 416, 777, 7903, 417, 777, 7904, 416, 771,
+    7905, 417, 771, 7906, 416, 803, 7907, 417, 803, 7908, 85, 803, 7909, 117, 803, 7910, 85, 777,
+    7911, 117, 777, 7912, 431, 769, 7913, 432, 769, 7914, 431, 768, 7915, 432, 768, 7916, 431, 777,
+    7917, 432, 777, 7918, 431, 771, 7919, 432, 771, 7920, 431, 803, 7921, 432, 803, 7922, 89, 768,
+    7923, 121, 768, 7924, 89, 803, 7925, 121, 803, 7926, 89, 777, 7927, 121, 777, 7928, 89, 771,
+    7929, 121, 771, 7936, 945, 787, 7937, 945, 788, 7938, 7936, 768, 7939, 7937, 768, 7940, 7936,
+    769, 7941, 7937, 769, 7942, 7936, 834, 7943, 7937, 834, 7944, 913, 787, 7945, 913, 788, 7946,
+    7944, 768, 7947, 7945, 768, 7948, 7944, 769, 7949, 7945, 769, 7950, 7944, 834, 7951, 7945, 834,
+    7952, 949, 787, 7953, 949, 788, 7954, 7952, 768, 7955, 7953, 768, 7956, 7952, 769, 7957, 7953,
+    769, 7960, 917, 787, 7961, 917, 788, 7962, 7960, 768, 7963, 7961, 768, 7964, 7960, 769, 7965,
+    7961, 769, 7968, 951, 787, 7969, 951, 788, 7970, 7968, 768, 7971, 7969, 768, 7972, 7968, 769,
+    7973, 7969, 769, 7974, 7968, 834, 7975, 7969, 834, 7976, 919, 787, 7977, 919, 788, 7978, 7976,
+    768, 7979, 7977, 768, 7980, 7976, 769, 7981, 7977, 769, 7982, 7976, 834, 7983, 7977, 834, 7984,
+    953, 787, 7985, 953, 788, 7986, 7984, 768, 7987, 7985, 768, 7988, 7984, 769, 7989, 7985, 769,
+    7990, 7984, 834, 7991, 7985, 834, 7992, 921, 787, 7993, 921, 788, 7994, 7992, 768, 7995, 7993,
+    768, 7996, 7992, 769, 7997, 7993, 769, 7998, 7992, 834, 7999, 7993, 834, 8000, 959, 787, 8001,
+    959, 788, 8002, 8000, 768, 8003, 8001, 768, 8004, 8000, 769, 8005, 8001, 769, 8008, 927, 787,
+    8009, 927, 788, 8010, 8008, 768, 8011, 8009, 768, 8012, 8008, 769, 8013, 8009, 769, 8016, 965,
+    787, 8017, 965, 788, 8018, 8016, 768, 8019, 8017, 768, 8020, 8016, 769, 8021, 8017, 769, 8022,
+    8016, 834, 8023, 8017, 834, 8025, 933, 788, 8027, 8025, 768, 8029, 8025, 769, 8031, 8025, 834,
+    8032, 969, 787, 8033, 969, 788, 8034, 8032, 768, 8035, 8033, 768, 8036, 8032, 769, 8037, 8033,
+    769, 8038, 8032, 834, 8039, 8033, 834, 8040, 937, 787, 8041, 937, 788, 8042, 8040, 768, 8043,
+    8041, 768, 8044, 8040, 769, 8045, 8041, 769, 8046, 8040, 834, 8047, 8041, 834, 8048, 945, 768,
+    8049, 945, 769, 8050, 949, 768, 8051, 949, 769, 8052, 951, 768, 8053, 951, 769, 8054, 953, 768,
+    8055, 953, 769, 8056, 959, 768, 8057, 959, 769, 8058, 965, 768, 8059, 965, 769, 8060, 969, 768,
+    8061, 969, 769, 8064, 7936, 837, 8065, 7937, 837, 8066, 7938, 837, 8067, 7939, 837, 8068, 7940,
+    837, 8069, 7941, 837, 8070, 7942, 837, 8071, 7943, 837, 8072, 7944, 837, 8073, 7945, 837, 8074,
+    7946, 837, 8075, 7947, 837, 8076, 7948, 837, 8077, 7949, 837, 8078, 7950, 837, 8079, 7951, 837,
+    8080, 7968, 837, 8081, 7969, 837, 8082, 7970, 837, 8083, 7971, 837, 8084, 7972, 837, 8085, 7973,
+    837, 8086, 7974, 837, 8087, 7975, 837, 8088, 7976, 837, 8089, 7977, 837, 8090, 7978, 837, 8091,
+    7979, 837, 8092, 7980, 837, 8093, 7981, 837, 8094, 7982, 837, 8095, 7983, 837, 8096, 8032, 837,
+    8097, 8033, 837, 8098, 8034, 837, 8099, 8035, 837, 8100, 8036, 837, 8101, 8037, 837, 8102, 8038,
+    837, 8103, 8039, 837, 8104, 8040, 837, 8105, 8041, 837, 8106, 8042, 837, 8107, 8043, 837, 8108,
+    8044, 837, 8109, 8045, 837, 8110, 8046, 837, 8111, 8047, 837, 8112, 945, 774, 8113, 945, 772,
+    8114, 8048, 837, 8115, 945, 837, 8116, 940, 837, 8118, 945, 834, 8119, 8118, 837, 8120, 913,
+    774, 8121, 913, 772, 8122, 913, 768, 8123, 913, 769, 8124, 913, 837, 8126, 953, 0, 8129, 168,
+    834, 8130, 8052, 837, 8131, 951, 837, 8132, 942, 837, 8134, 951, 834, 8135, 8134, 837, 8136,
+    917, 768, 8137, 917, 769, 8138, 919, 768, 8139, 919, 769, 8140, 919, 837, 8141, 8127, 768, 8142,
+    8127, 769, 8143, 8127, 834, 8144, 953, 774, 8145, 953, 772, 8146, 970, 768, 8147, 970, 769,
+    8150, 953, 834, 8151, 970, 834, 8152, 921, 774, 8153, 921, 772, 8154, 921, 768, 8155, 921, 769,
+    8157, 8190, 768, 8158, 8190, 769, 8159, 8190, 834, 8160, 965, 774, 8161, 965, 772, 8162, 971,
+    768, 8163, 971, 769, 8164, 961, 787, 8165, 961, 788, 8166, 965, 834, 8167, 971, 834, 8168, 933,
+    774, 8169, 933, 772, 8170, 933, 768, 8171, 933, 769, 8172, 929, 788, 8173, 168, 768, 8174, 168,
+    769, 8175, 96, 0, 8178, 8060, 837, 8179, 969, 837, 8180, 974, 837, 8182, 969, 834, 8183, 8182,
+    837, 8184, 927, 768, 8185, 927, 769, 8186, 937, 768, 8187, 937, 769, 8188, 937, 837, 8189, 180,
+    0, 8192, 8194, 0, 8193, 8195, 0, 8486, 937, 0, 8490, 75, 0, 8491, 65, 778, 8602, 8592, 824,
+    8603, 8594, 824, 8622, 8596, 824, 8653, 8656, 824, 8654, 8660, 824, 8655, 8658, 824, 8708, 8707,
+    824, 8713, 8712, 824, 8716, 8715, 824, 8740, 8739, 824, 8742, 8741, 824, 8769, 8764, 824, 8772,
+    8771, 824, 8775, 8773, 824, 8777, 8776, 824, 8800, 61, 824, 8802, 8801, 824, 8813, 8781, 824,
+    8814, 60, 824, 8815, 62, 824, 8816, 8804, 824, 8817, 8805, 824, 8820, 8818, 824, 8821, 8819,
+    824, 8824, 8822, 824, 8825, 8823, 824, 8832, 8826, 824, 8833, 8827, 824, 8836, 8834, 824, 8837,
+    8835, 824, 8840, 8838, 824, 8841, 8839, 824, 8876, 8866, 824, 8877, 8872, 824, 8878, 8873, 824,
+    8879, 8875, 824, 8928, 8828, 824, 8929, 8829, 824, 8930, 8849, 824, 8931, 8850, 824, 8938, 8882,
+    824, 8939, 8883, 824, 8940, 8884, 824, 8941, 8885, 824, 9001, 12296, 0, 9002, 12297, 0, 10972,
+    10973, 824, 12364, 12363, 12441, 12366, 12365, 12441, 12368, 12367, 12441, 12370, 12369, 12441,
+    12372, 12371, 12441, 12374, 12373, 12441, 12376, 12375, 12441, 12378, 12377, 12441, 12380,
+    12379, 12441, 12382, 12381, 12441, 12384, 12383, 12441, 12386, 12385, 12441, 12389, 12388,
+    12441, 12391, 12390, 12441, 12393, 12392, 12441, 12400, 12399, 12441, 12401, 12399, 12442,
+    12403, 12402, 12441, 12404, 12402, 12442, 12406, 12405, 12441, 12407, 12405, 12442, 12409,
+    12408, 12441, 12410, 12408, 12442, 12412, 12411, 12441, 12413, 12411, 12442, 12436, 12358,
+    12441, 12446, 12445, 12441, 12460, 12459, 12441, 12462, 12461, 12441, 12464, 12463, 12441,
+    12466, 12465, 12441, 12468, 12467, 12441, 12470, 12469, 12441, 12472, 12471, 12441, 12474,
+    12473, 12441, 12476, 12475, 12441, 12478, 12477, 12441, 12480, 12479, 12441, 12482, 12481,
+    12441, 12485, 12484, 12441, 12487, 12486, 12441, 12489, 12488, 12441, 12496, 12495, 12441,
+    12497, 12495, 12442, 12499, 12498, 12441, 12500, 12498, 12442, 12502, 12501, 12441, 12503,
+    12501, 12442, 12505, 12504, 12441, 12506, 12504, 12442, 12508, 12507, 12441, 12509, 12507,
+    12442, 12532, 12454, 12441, 12535, 12527, 12441, 12536, 12528, 12441, 12537, 12529, 12441,
+    12538, 12530, 12441, 12542, 12541, 12441, 63744, 35912, 0, 63745, 26356, 0, 63746, 36554, 0,
+    63747, 36040, 0, 63748, 28369, 0, 63749, 20018, 0, 63750, 21477, 0, 63751, 40860, 0, 63752,
+    40860, 0, 63753, 22865, 0, 63754, 37329, 0, 63755, 21895, 0, 63756, 22856, 0, 63757, 25078, 0,
+    63758, 30313, 0, 63759, 32645, 0, 63760, 34367, 0, 63761, 34746, 0, 63762, 35064, 0, 63763,
+    37007, 0, 63764, 27138, 0, 63765, 27931, 0, 63766, 28889, 0, 63767, 29662, 0, 63768, 33853, 0,
+    63769, 37226, 0, 63770, 39409, 0, 63771, 20098, 0, 63772, 21365, 0, 63773, 27396, 0, 63774,
+    29211, 0, 63775, 34349, 0, 63776, 40478, 0, 63777, 23888, 0, 63778, 28651, 0, 63779, 34253, 0,
+    63780, 35172, 0, 63781, 25289, 0, 63782, 33240, 0, 63783, 34847, 0, 63784, 24266, 0, 63785,
+    26391, 0, 63786, 28010, 0, 63787, 29436, 0, 63788, 37070, 0, 63789, 20358, 0, 63790, 20919, 0,
+    63791, 21214, 0, 63792, 25796, 0, 63793, 27347, 0, 63794, 29200, 0, 63795, 30439, 0, 63796,
+    32769, 0, 63797, 34310, 0, 63798, 34396, 0, 63799, 36335, 0, 63800, 38706, 0, 63801, 39791, 0,
+    63802, 40442, 0, 63803, 30860, 0, 63804, 31103, 0, 63805, 32160, 0, 63806, 33737, 0, 63807,
+    37636, 0, 63808, 40575, 0, 63809, 35542, 0, 63810, 22751, 0, 63811, 24324, 0, 63812, 31840, 0,
+    63813, 32894, 0, 63814, 29282, 0, 63815, 30922, 0, 63816, 36034, 0, 63817, 38647, 0, 63818,
+    22744, 0, 63819, 23650, 0, 63820, 27155, 0, 63821, 28122, 0, 63822, 28431, 0, 63823, 32047, 0,
+    63824, 32311, 0, 63825, 38475, 0, 63826, 21202, 0, 63827, 32907, 0, 63828, 20956, 0, 63829,
+    20940, 0, 63830, 31260, 0, 63831, 32190, 0, 63832, 33777, 0, 63833, 38517, 0, 63834, 35712, 0,
+    63835, 25295, 0, 63836, 27138, 0, 63837, 35582, 0, 63838, 20025, 0, 63839, 23527, 0, 63840,
+    24594, 0, 63841, 29575, 0, 63842, 30064, 0, 63843, 21271, 0, 63844, 30971, 0, 63845, 20415, 0,
+    63846, 24489, 0, 63847, 19981, 0, 63848, 27852, 0, 63849, 25976, 0, 63850, 32034, 0, 63851,
+    21443, 0, 63852, 22622, 0, 63853, 30465, 0, 63854, 33865, 0, 63855, 35498, 0, 63856, 27578, 0,
+    63857, 36784, 0, 63858, 27784, 0, 63859, 25342, 0, 63860, 33509, 0, 63861, 25504, 0, 63862,
+    30053, 0, 63863, 20142, 0, 63864, 20841, 0, 63865, 20937, 0, 63866, 26753, 0, 63867, 31975, 0,
+    63868, 33391, 0, 63869, 35538, 0, 63870, 37327, 0, 63871, 21237, 0, 63872, 21570, 0, 63873,
+    22899, 0, 63874, 24300, 0, 63875, 26053, 0, 63876, 28670, 0, 63877, 31018, 0, 63878, 38317, 0,
+    63879, 39530, 0, 63880, 40599, 0, 63881, 40654, 0, 63882, 21147, 0, 63883, 26310, 0, 63884,
+    27511, 0, 63885, 36706, 0, 63886, 24180, 0, 63887, 24976, 0, 63888, 25088, 0, 63889, 25754, 0,
+    63890, 28451, 0, 63891, 29001, 0, 63892, 29833, 0, 63893, 31178, 0, 63894, 32244, 0, 63895,
+    32879, 0, 63896, 36646, 0, 63897, 34030, 0, 63898, 36899, 0, 63899, 37706, 0, 63900, 21015, 0,
+    63901, 21155, 0, 63902, 21693, 0, 63903, 28872, 0, 63904, 35010, 0, 63905, 35498, 0, 63906,
+    24265, 0, 63907, 24565, 0, 63908, 25467, 0, 63909, 27566, 0, 63910, 31806, 0, 63911, 29557, 0,
+    63912, 20196, 0, 63913, 22265, 0, 63914, 23527, 0, 63915, 23994, 0, 63916, 24604, 0, 63917,
+    29618, 0, 63918, 29801, 0, 63919, 32666, 0, 63920, 32838, 0, 63921, 37428, 0, 63922, 38646, 0,
+    63923, 38728, 0, 63924, 38936, 0, 63925, 20363, 0, 63926, 31150, 0, 63927, 37300, 0, 63928,
+    38584, 0, 63929, 24801, 0, 63930, 20102, 0, 63931, 20698, 0, 63932, 23534, 0, 63933, 23615, 0,
+    63934, 26009, 0, 63935, 27138, 0, 63936, 29134, 0, 63937, 30274, 0, 63938, 34044, 0, 63939,
+    36988, 0, 63940, 40845, 0, 63941, 26248, 0, 63942, 38446, 0, 63943, 21129, 0, 63944, 26491, 0,
+    63945, 26611, 0, 63946, 27969, 0, 63947, 28316, 0, 63948, 29705, 0, 63949, 30041, 0, 63950,
+    30827, 0, 63951, 32016, 0, 63952, 39006, 0, 63953, 20845, 0, 63954, 25134, 0, 63955, 38520, 0,
+    63956, 20523, 0, 63957, 23833, 0, 63958, 28138, 0, 63959, 36650, 0, 63960, 24459, 0, 63961,
+    24900, 0, 63962, 26647, 0, 63963, 29575, 0, 63964, 38534, 0, 63965, 21033, 0, 63966, 21519, 0,
+    63967, 23653, 0, 63968, 26131, 0, 63969, 26446, 0, 63970, 26792, 0, 63971, 27877, 0, 63972,
+    29702, 0, 63973, 30178, 0, 63974, 32633, 0, 63975, 35023, 0, 63976, 35041, 0, 63977, 37324, 0,
+    63978, 38626, 0, 63979, 21311, 0, 63980, 28346, 0, 63981, 21533, 0, 63982, 29136, 0, 63983,
+    29848, 0, 63984, 34298, 0, 63985, 38563, 0, 63986, 40023, 0, 63987, 40607, 0, 63988, 26519, 0,
+    63989, 28107, 0, 63990, 33256, 0, 63991, 31435, 0, 63992, 31520, 0, 63993, 31890, 0, 63994,
+    29376, 0, 63995, 28825, 0, 63996, 35672, 0, 63997, 20160, 0, 63998, 33590, 0, 63999, 21050, 0,
+    64000, 20999, 0, 64001, 24230, 0, 64002, 25299, 0, 64003, 31958, 0, 64004, 23429, 0, 64005,
+    27934, 0, 64006, 26292, 0, 64007, 36667, 0, 64008, 34892, 0, 64009, 38477, 0, 64010, 35211, 0,
+    64011, 24275, 0, 64012, 20800, 0, 64013, 21952, 0, 64016, 22618, 0, 64018, 26228, 0, 64021,
+    20958, 0, 64022, 29482, 0, 64023, 30410, 0, 64024, 31036, 0, 64025, 31070, 0, 64026, 31077, 0,
+    64027, 31119, 0, 64028, 38742, 0, 64029, 31934, 0, 64030, 32701, 0, 64032, 34322, 0, 64034,
+    35576, 0, 64037, 36920, 0, 64038, 37117, 0, 64042, 39151, 0, 64043, 39164, 0, 64044, 39208, 0,
+    64045, 40372, 0, 64046, 37086, 0, 64047, 38583, 0, 64048, 20398, 0, 64049, 20711, 0, 64050,
+    20813, 0, 64051, 21193, 0, 64052, 21220, 0, 64053, 21329, 0, 64054, 21917, 0, 64055, 22022, 0,
+    64056, 22120, 0, 64057, 22592, 0, 64058, 22696, 0, 64059, 23652, 0, 64060, 23662, 0, 64061,
+    24724, 0, 64062, 24936, 0, 64063, 24974, 0, 64064, 25074, 0, 64065, 25935, 0, 64066, 26082, 0,
+    64067, 26257, 0, 64068, 26757, 0, 64069, 28023, 0, 64070, 28186, 0, 64071, 28450, 0, 64072,
+    29038, 0, 64073, 29227, 0, 64074, 29730, 0, 64075, 30865, 0, 64076, 31038, 0, 64077, 31049, 0,
+    64078, 31048, 0, 64079, 31056, 0, 64080, 31062, 0, 64081, 31069, 0, 64082, 31117, 0, 64083,
+    31118, 0, 64084, 31296, 0, 64085, 31361, 0, 64086, 31680, 0, 64087, 32244, 0, 64088, 32265, 0,
+    64089, 32321, 0, 64090, 32626, 0, 64091, 32773, 0, 64092, 33261, 0, 64093, 33401, 0, 64094,
+    33401, 0, 64095, 33879, 0, 64096, 35088, 0, 64097, 35222, 0, 64098, 35585, 0, 64099, 35641, 0,
+    64100, 36051, 0, 64101, 36104, 0, 64102, 36790, 0, 64103, 36920, 0, 64104, 38627, 0, 64105,
+    38911, 0, 64106, 38971, 0, 64107, 24693, 0, 64108, 148206, 0, 64109, 33304, 0, 64112, 20006, 0,
+    64113, 20917, 0, 64114, 20840, 0, 64115, 20352, 0, 64116, 20805, 0, 64117, 20864, 0, 64118,
+    21191, 0, 64119, 21242, 0, 64120, 21917, 0, 64121, 21845, 0, 64122, 21913, 0, 64123, 21986, 0,
+    64124, 22618, 0, 64125, 22707, 0, 64126, 22852, 0, 64127, 22868, 0, 64128, 23138, 0, 64129,
+    23336, 0, 64130, 24274, 0, 64131, 24281, 0, 64132, 24425, 0, 64133, 24493, 0, 64134, 24792, 0,
+    64135, 24910, 0, 64136, 24840, 0, 64137, 24974, 0, 64138, 24928, 0, 64139, 25074, 0, 64140,
+    25140, 0, 64141, 25540, 0, 64142, 25628, 0, 64143, 25682, 0, 64144, 25942, 0, 64145, 26228, 0,
+    64146, 26391, 0, 64147, 26395, 0, 64148, 26454, 0, 64149, 27513, 0, 64150, 27578, 0, 64151,
+    27969, 0, 64152, 28379, 0, 64153, 28363, 0, 64154, 28450, 0, 64155, 28702, 0, 64156, 29038, 0,
+    64157, 30631, 0, 64158, 29237, 0, 64159, 29359, 0, 64160, 29482, 0, 64161, 29809, 0, 64162,
+    29958, 0, 64163, 30011, 0, 64164, 30237, 0, 64165, 30239, 0, 64166, 30410, 0, 64167, 30427, 0,
+    64168, 30452, 0, 64169, 30538, 0, 64170, 30528, 0, 64171, 30924, 0, 64172, 31409, 0, 64173,
+    31680, 0, 64174, 31867, 0, 64175, 32091, 0, 64176, 32244, 0, 64177, 32574, 0, 64178, 32773, 0,
+    64179, 33618, 0, 64180, 33775, 0, 64181, 34681, 0, 64182, 35137, 0, 64183, 35206, 0, 64184,
+    35222, 0, 64185, 35519, 0, 64186, 35576, 0, 64187, 35531, 0, 64188, 35585, 0, 64189, 35582, 0,
+    64190, 35565, 0, 64191, 35641, 0, 64192, 35722, 0, 64193, 36104, 0, 64194, 36664, 0, 64195,
+    36978, 0, 64196, 37273, 0, 64197, 37494, 0, 64198, 38524, 0, 64199, 38627, 0, 64200, 38742, 0,
+    64201, 38875, 0, 64202, 38911, 0, 64203, 38923, 0, 64204, 38971, 0, 64205, 39698, 0, 64206,
+    40860, 0, 64207, 141386, 0, 64208, 141380, 0, 64209, 144341, 0, 64210, 15261, 0, 64211, 16408,
+    0, 64212, 16441, 0, 64213, 152137, 0, 64214, 154832, 0, 64215, 163539, 0, 64216, 40771, 0,
+    64217, 40846, 0, 64285, 1497, 1460, 64287, 1522, 1463, 64298, 1513, 1473, 64299, 1513, 1474,
+    64300, 64329, 1473, 64301, 64329, 1474, 64302, 1488, 1463, 64303, 1488, 1464, 64304, 1488, 1468,
+    64305, 1489, 1468, 64306, 1490, 1468, 64307, 1491, 1468, 64308, 1492, 1468, 64309, 1493, 1468,
+    64310, 1494, 1468, 64312, 1496, 1468, 64313, 1497, 1468, 64314, 1498, 1468, 64315, 1499, 1468,
+    64316, 1500, 1468, 64318, 1502, 1468, 64320, 1504, 1468, 64321, 1505, 1468, 64323, 1507, 1468,
+    64324, 1508, 1468, 64326, 1510, 1468, 64327, 1511, 1468, 64328, 1512, 1468, 64329, 1513, 1468,
+    64330, 1514, 1468, 64331, 1493, 1465, 64332, 1489, 1471, 64333, 1499, 1471, 64334, 1508, 1471,
+    69786, 69785, 69818, 69788, 69787, 69818, 69803, 69797, 69818, 69934, 69937, 69927, 69935,
+    69938, 69927, 70475, 70471, 70462, 70476, 70471, 70487, 70843, 70841, 70842, 70844, 70841,
+    70832, 70846, 70841, 70845, 71098, 71096, 71087, 71099, 71097, 71087, 119134, 119127, 119141,
+    119135, 119128, 119141, 119136, 119135, 119150, 119137, 119135, 119151, 119138, 119135, 119152,
+    119139, 119135, 119153, 119140, 119135, 119154, 119227, 119225, 119141, 119228, 119226, 119141,
+    119229, 119227, 119150, 119230, 119228, 119150, 119231, 119227, 119151, 119232, 119228, 119151,
+    194560, 20029, 0, 194561, 20024, 0, 194562, 20033, 0, 194563, 131362, 0, 194564, 20320, 0,
+    194565, 20398, 0, 194566, 20411, 0, 194567, 20482, 0, 194568, 20602, 0, 194569, 20633, 0,
+    194570, 20711, 0, 194571, 20687, 0, 194572, 13470, 0, 194573, 132666, 0, 194574, 20813, 0,
+    194575, 20820, 0, 194576, 20836, 0, 194577, 20855, 0, 194578, 132380, 0, 194579, 13497, 0,
+    194580, 20839, 0, 194581, 20877, 0, 194582, 132427, 0, 194583, 20887, 0, 194584, 20900, 0,
+    194585, 20172, 0, 194586, 20908, 0, 194587, 20917, 0, 194588, 168415, 0, 194589, 20981, 0,
+    194590, 20995, 0, 194591, 13535, 0, 194592, 21051, 0, 194593, 21062, 0, 194594, 21106, 0,
+    194595, 21111, 0, 194596, 13589, 0, 194597, 21191, 0, 194598, 21193, 0, 194599, 21220, 0,
+    194600, 21242, 0, 194601, 21253, 0, 194602, 21254, 0, 194603, 21271, 0, 194604, 21321, 0,
+    194605, 21329, 0, 194606, 21338, 0, 194607, 21363, 0, 194608, 21373, 0, 194609, 21375, 0,
+    194610, 21375, 0, 194611, 21375, 0, 194612, 133676, 0, 194613, 28784, 0, 194614, 21450, 0,
+    194615, 21471, 0, 194616, 133987, 0, 194617, 21483, 0, 194618, 21489, 0, 194619, 21510, 0,
+    194620, 21662, 0, 194621, 21560, 0, 194622, 21576, 0, 194623, 21608, 0, 194624, 21666, 0,
+    194625, 21750, 0, 194626, 21776, 0, 194627, 21843, 0, 194628, 21859, 0, 194629, 21892, 0,
+    194630, 21892, 0, 194631, 21913, 0, 194632, 21931, 0, 194633, 21939, 0, 194634, 21954, 0,
+    194635, 22294, 0, 194636, 22022, 0, 194637, 22295, 0, 194638, 22097, 0, 194639, 22132, 0,
+    194640, 20999, 0, 194641, 22766, 0, 194642, 22478, 0, 194643, 22516, 0, 194644, 22541, 0,
+    194645, 22411, 0, 194646, 22578, 0, 194647, 22577, 0, 194648, 22700, 0, 194649, 136420, 0,
+    194650, 22770, 0, 194651, 22775, 0, 194652, 22790, 0, 194653, 22810, 0, 194654, 22818, 0,
+    194655, 22882, 0, 194656, 136872, 0, 194657, 136938, 0, 194658, 23020, 0, 194659, 23067, 0,
+    194660, 23079, 0, 194661, 23000, 0, 194662, 23142, 0, 194663, 14062, 0, 194664, 14076, 0,
+    194665, 23304, 0, 194666, 23358, 0, 194667, 23358, 0, 194668, 137672, 0, 194669, 23491, 0,
+    194670, 23512, 0, 194671, 23527, 0, 194672, 23539, 0, 194673, 138008, 0, 194674, 23551, 0,
+    194675, 23558, 0, 194676, 24403, 0, 194677, 23586, 0, 194678, 14209, 0, 194679, 23648, 0,
+    194680, 23662, 0, 194681, 23744, 0, 194682, 23693, 0, 194683, 138724, 0, 194684, 23875, 0,
+    194685, 138726, 0, 194686, 23918, 0, 194687, 23915, 0, 194688, 23932, 0, 194689, 24033, 0,
+    194690, 24034, 0, 194691, 14383, 0, 194692, 24061, 0, 194693, 24104, 0, 194694, 24125, 0,
+    194695, 24169, 0, 194696, 14434, 0, 194697, 139651, 0, 194698, 14460, 0, 194699, 24240, 0,
+    194700, 24243, 0, 194701, 24246, 0, 194702, 24266, 0, 194703, 172946, 0, 194704, 24318, 0,
+    194705, 140081, 0, 194706, 140081, 0, 194707, 33281, 0, 194708, 24354, 0, 194709, 24354, 0,
+    194710, 14535, 0, 194711, 144056, 0, 194712, 156122, 0, 194713, 24418, 0, 194714, 24427, 0,
+    194715, 14563, 0, 194716, 24474, 0, 194717, 24525, 0, 194718, 24535, 0, 194719, 24569, 0,
+    194720, 24705, 0, 194721, 14650, 0, 194722, 14620, 0, 194723, 24724, 0, 194724, 141012, 0,
+    194725, 24775, 0, 194726, 24904, 0, 194727, 24908, 0, 194728, 24910, 0, 194729, 24908, 0,
+    194730, 24954, 0, 194731, 24974, 0, 194732, 25010, 0, 194733, 24996, 0, 194734, 25007, 0,
+    194735, 25054, 0, 194736, 25074, 0, 194737, 25078, 0, 194738, 25104, 0, 194739, 25115, 0,
+    194740, 25181, 0, 194741, 25265, 0, 194742, 25300, 0, 194743, 25424, 0, 194744, 142092, 0,
+    194745, 25405, 0, 194746, 25340, 0, 194747, 25448, 0, 194748, 25475, 0, 194749, 25572, 0,
+    194750, 142321, 0, 194751, 25634, 0, 194752, 25541, 0, 194753, 25513, 0, 194754, 14894, 0,
+    194755, 25705, 0, 194756, 25726, 0, 194757, 25757, 0, 194758, 25719, 0, 194759, 14956, 0,
+    194760, 25935, 0, 194761, 25964, 0, 194762, 143370, 0, 194763, 26083, 0, 194764, 26360, 0,
+    194765, 26185, 0, 194766, 15129, 0, 194767, 26257, 0, 194768, 15112, 0, 194769, 15076, 0,
+    194770, 20882, 0, 194771, 20885, 0, 194772, 26368, 0, 194773, 26268, 0, 194774, 32941, 0,
+    194775, 17369, 0, 194776, 26391, 0, 194777, 26395, 0, 194778, 26401, 0, 194779, 26462, 0,
+    194780, 26451, 0, 194781, 144323, 0, 194782, 15177, 0, 194783, 26618, 0, 194784, 26501, 0,
+    194785, 26706, 0, 194786, 26757, 0, 194787, 144493, 0, 194788, 26766, 0, 194789, 26655, 0,
+    194790, 26900, 0, 194791, 15261, 0, 194792, 26946, 0, 194793, 27043, 0, 194794, 27114, 0,
+    194795, 27304, 0, 194796, 145059, 0, 194797, 27355, 0, 194798, 15384, 0, 194799, 27425, 0,
+    194800, 145575, 0, 194801, 27476, 0, 194802, 15438, 0, 194803, 27506, 0, 194804, 27551, 0,
+    194805, 27578, 0, 194806, 27579, 0, 194807, 146061, 0, 194808, 138507, 0, 194809, 146170, 0,
+    194810, 27726, 0, 194811, 146620, 0, 194812, 27839, 0, 194813, 27853, 0, 194814, 27751, 0,
+    194815, 27926, 0, 194816, 27966, 0, 194817, 28023, 0, 194818, 27969, 0, 194819, 28009, 0,
+    194820, 28024, 0, 194821, 28037, 0, 194822, 146718, 0, 194823, 27956, 0, 194824, 28207, 0,
+    194825, 28270, 0, 194826, 15667, 0, 194827, 28363, 0, 194828, 28359, 0, 194829, 147153, 0,
+    194830, 28153, 0, 194831, 28526, 0, 194832, 147294, 0, 194833, 147342, 0, 194834, 28614, 0,
+    194835, 28729, 0, 194836, 28702, 0, 194837, 28699, 0, 194838, 15766, 0, 194839, 28746, 0,
+    194840, 28797, 0, 194841, 28791, 0, 194842, 28845, 0, 194843, 132389, 0, 194844, 28997, 0,
+    194845, 148067, 0, 194846, 29084, 0, 194847, 148395, 0, 194848, 29224, 0, 194849, 29237, 0,
+    194850, 29264, 0, 194851, 149000, 0, 194852, 29312, 0, 194853, 29333, 0, 194854, 149301, 0,
+    194855, 149524, 0, 194856, 29562, 0, 194857, 29579, 0, 194858, 16044, 0, 194859, 29605, 0,
+    194860, 16056, 0, 194861, 16056, 0, 194862, 29767, 0, 194863, 29788, 0, 194864, 29809, 0,
+    194865, 29829, 0, 194866, 29898, 0, 194867, 16155, 0, 194868, 29988, 0, 194869, 150582, 0,
+    194870, 30014, 0, 194871, 150674, 0, 194872, 30064, 0, 194873, 139679, 0, 194874, 30224, 0,
+    194875, 151457, 0, 194876, 151480, 0, 194877, 151620, 0, 194878, 16380, 0, 194879, 16392, 0,
+    194880, 30452, 0, 194881, 151795, 0, 194882, 151794, 0, 194883, 151833, 0, 194884, 151859, 0,
+    194885, 30494, 0, 194886, 30495, 0, 194887, 30495, 0, 194888, 30538, 0, 194889, 16441, 0,
+    194890, 30603, 0, 194891, 16454, 0, 194892, 16534, 0, 194893, 152605, 0, 194894, 30798, 0,
+    194895, 30860, 0, 194896, 30924, 0, 194897, 16611, 0, 194898, 153126, 0, 194899, 31062, 0,
+    194900, 153242, 0, 194901, 153285, 0, 194902, 31119, 0, 194903, 31211, 0, 194904, 16687, 0,
+    194905, 31296, 0, 194906, 31306, 0, 194907, 31311, 0, 194908, 153980, 0, 194909, 154279, 0,
+    194910, 154279, 0, 194911, 31470, 0, 194912, 16898, 0, 194913, 154539, 0, 194914, 31686, 0,
+    194915, 31689, 0, 194916, 16935, 0, 194917, 154752, 0, 194918, 31954, 0, 194919, 17056, 0,
+    194920, 31976, 0, 194921, 31971, 0, 194922, 32000, 0, 194923, 155526, 0, 194924, 32099, 0,
+    194925, 17153, 0, 194926, 32199, 0, 194927, 32258, 0, 194928, 32325, 0, 194929, 17204, 0,
+    194930, 156200, 0, 194931, 156231, 0, 194932, 17241, 0, 194933, 156377, 0, 194934, 32634, 0,
+    194935, 156478, 0, 194936, 32661, 0, 194937, 32762, 0, 194938, 32773, 0, 194939, 156890, 0,
+    194940, 156963, 0, 194941, 32864, 0, 194942, 157096, 0, 194943, 32880, 0, 194944, 144223, 0,
+    194945, 17365, 0, 194946, 32946, 0, 194947, 33027, 0, 194948, 17419, 0, 194949, 33086, 0,
+    194950, 23221, 0, 194951, 157607, 0, 194952, 157621, 0, 194953, 144275, 0, 194954, 144284, 0,
+    194955, 33281, 0, 194956, 33284, 0, 194957, 36766, 0, 194958, 17515, 0, 194959, 33425, 0,
+    194960, 33419, 0, 194961, 33437, 0, 194962, 21171, 0, 194963, 33457, 0, 194964, 33459, 0,
+    194965, 33469, 0, 194966, 33510, 0, 194967, 158524, 0, 194968, 33509, 0, 194969, 33565, 0,
+    194970, 33635, 0, 194971, 33709, 0, 194972, 33571, 0, 194973, 33725, 0, 194974, 33767, 0,
+    194975, 33879, 0, 194976, 33619, 0, 194977, 33738, 0, 194978, 33740, 0, 194979, 33756, 0,
+    194980, 158774, 0, 194981, 159083, 0, 194982, 158933, 0, 194983, 17707, 0, 194984, 34033, 0,
+    194985, 34035, 0, 194986, 34070, 0, 194987, 160714, 0, 194988, 34148, 0, 194989, 159532, 0,
+    194990, 17757, 0, 194991, 17761, 0, 194992, 159665, 0, 194993, 159954, 0, 194994, 17771, 0,
+    194995, 34384, 0, 194996, 34396, 0, 194997, 34407, 0, 194998, 34409, 0, 194999, 34473, 0,
+    195000, 34440, 0, 195001, 34574, 0, 195002, 34530, 0, 195003, 34681, 0, 195004, 34600, 0,
+    195005, 34667, 0, 195006, 34694, 0, 195007, 17879, 0, 195008, 34785, 0, 195009, 34817, 0,
+    195010, 17913, 0, 195011, 34912, 0, 195012, 34915, 0, 195013, 161383, 0, 195014, 35031, 0,
+    195015, 35038, 0, 195016, 17973, 0, 195017, 35066, 0, 195018, 13499, 0, 195019, 161966, 0,
+    195020, 162150, 0, 195021, 18110, 0, 195022, 18119, 0, 195023, 35488, 0, 195024, 35565, 0,
+    195025, 35722, 0, 195026, 35925, 0, 195027, 162984, 0, 195028, 36011, 0, 195029, 36033, 0,
+    195030, 36123, 0, 195031, 36215, 0, 195032, 163631, 0, 195033, 133124, 0, 195034, 36299, 0,
+    195035, 36284, 0, 195036, 36336, 0, 195037, 133342, 0, 195038, 36564, 0, 195039, 36664, 0,
+    195040, 165330, 0, 195041, 165357, 0, 195042, 37012, 0, 195043, 37105, 0, 195044, 37137, 0,
+    195045, 165678, 0, 195046, 37147, 0, 195047, 37432, 0, 195048, 37591, 0, 195049, 37592, 0,
+    195050, 37500, 0, 195051, 37881, 0, 195052, 37909, 0, 195053, 166906, 0, 195054, 38283, 0,
+    195055, 18837, 0, 195056, 38327, 0, 195057, 167287, 0, 195058, 18918, 0, 195059, 38595, 0,
+    195060, 23986, 0, 195061, 38691, 0, 195062, 168261, 0, 195063, 168474, 0, 195064, 19054, 0,
+    195065, 19062, 0, 195066, 38880, 0, 195067, 168970, 0, 195068, 19122, 0, 195069, 169110, 0,
+    195070, 38923, 0, 195071, 38923, 0, 195072, 38953, 0, 195073, 169398, 0, 195074, 39138, 0,
+    195075, 19251, 0, 195076, 39209, 0, 195077, 39335, 0, 195078, 39362, 0, 195079, 39422, 0,
+    195080, 19406, 0, 195081, 170800, 0, 195082, 39698, 0, 195083, 40000, 0, 195084, 40189, 0,
+    195085, 19662, 0, 195086, 19693, 0, 195087, 40295, 0, 195088, 172238, 0, 195089, 19704, 0,
+    195090, 172293, 0, 195091, 172558, 0, 195092, 172689, 0, 195093, 40635, 0, 195094, 19798, 0,
+    195095, 40697, 0, 195096, 40702, 0, 195097, 40709, 0, 195098, 40719, 0, 195099, 40726, 0,
+    195100, 40763, 0, 195101, 173568, 0,
+]
+
+/// Rows of `NFC_DECOMPOSE` that recompose, sorted by `(first, second)`.
+const NFC_COMPOSE: [u16; 940] = [
+    912, 909, 913, 0, 1, 2, 3, 53, 55, 238, 4, 572, 5, 165, 208, 210, 570, 415, 57, 417, 419, 421,
+    59, 61, 63, 65, 6, 425, 67, 427, 431, 433, 429, 7, 8, 9, 598, 69, 71, 73, 10, 596, 77, 212, 214,
+    594, 240, 75, 439, 441, 445, 198, 79, 447, 81, 83, 187, 85, 87, 449, 453, 236, 451, 455, 457,
+    11, 12, 13, 89, 91, 93, 97, 14, 610, 167, 216, 218, 612, 95, 459, 98, 463, 189, 465, 100, 467,
+    102, 106, 469, 104, 475, 473, 477, 479, 481, 200, 108, 15, 483, 112, 485, 110, 489, 487, 16, 17,
+    18, 19, 114, 116, 246, 20, 616, 118, 169, 220, 222, 161, 614, 191, 499, 501, 120, 503, 124, 224,
+    226, 505, 122, 509, 126, 128, 511, 132, 513, 232, 130, 521, 136, 523, 234, 134, 527, 525, 21,
+    22, 23, 138, 140, 142, 24, 640, 144, 146, 171, 228, 230, 163, 638, 529, 148, 533, 531, 539, 541,
+    543, 545, 150, 549, 547, 551, 553, 555, 652, 25, 152, 658, 250, 557, 154, 656, 654, 155, 559,
+    157, 159, 561, 563, 26, 27, 28, 29, 54, 56, 239, 30, 573, 31, 166, 209, 211, 571, 416, 58, 418,
+    420, 422, 60, 62, 64, 66, 32, 426, 68, 428, 432, 434, 430, 33, 34, 35, 599, 70, 72, 74, 36, 597,
+    78, 213, 215, 595, 241, 76, 440, 442, 446, 199, 80, 448, 82, 84, 188, 86, 88, 450, 454, 237,
+    452, 456, 458, 565, 37, 38, 39, 90, 92, 94, 40, 611, 168, 217, 219, 613, 96, 460, 99, 197, 464,
+    190, 466, 101, 468, 103, 107, 470, 105, 476, 474, 478, 480, 482, 201, 109, 41, 484, 113, 486,
+    111, 490, 488, 42, 43, 44, 45, 115, 117, 247, 46, 617, 119, 170, 221, 223, 162, 615, 192, 500,
+    502, 121, 504, 125, 225, 227, 506, 123, 510, 127, 129, 512, 133, 514, 233, 131, 522, 566, 137,
+    524, 235, 135, 528, 526, 47, 48, 49, 139, 141, 143, 50, 641, 145, 147, 172, 229, 231, 164, 639,
+    530, 149, 534, 532, 540, 542, 544, 546, 151, 550, 548, 567, 552, 554, 556, 653, 51, 153, 659,
+    251, 558, 52, 657, 568, 655, 156, 560, 158, 160, 562, 564, 875, 258, 835, 576, 574, 580, 578,
+    181, 202, 204, 185, 423, 602, 600, 606, 604, 461, 620, 618, 624, 622, 491, 244, 493, 242, 206,
+    179, 175, 173, 177, 577, 575, 581, 579, 182, 203, 205, 186, 424, 603, 601, 607, 605, 462, 621,
+    619, 625, 623, 492, 245, 494, 243, 207, 180, 176, 174, 178, 586, 584, 590, 588, 587, 585, 591,
+    589, 435, 437, 436, 438, 495, 497, 496, 498, 515, 516, 517, 518, 535, 536, 537, 538, 569, 630,
+    628, 634, 632, 636, 631, 629, 635, 633, 637, 644, 642, 648, 646, 650, 645, 643, 649, 647, 651,
+    195, 193, 194, 183, 184, 443, 444, 248, 249, 196, 831, 259, 830, 829, 668, 669, 833, 841, 261,
+    682, 683, 843, 262, 696, 697, 845, 857, 263, 856, 855, 268, 712, 713, 883, 264, 726, 727, 874,
+    872, 265, 871, 870, 269, 740, 885, 266, 752, 753, 887, 826, 838, 760, 270, 823, 822, 660, 661,
+    827, 825, 762, 271, 676, 677, 764, 272, 688, 689, 839, 837, 766, 273, 850, 849, 275, 704, 705,
+    853, 768, 277, 720, 721, 866, 867, 770, 278, 863, 862, 276, 732, 733, 868, 772, 279, 744, 745,
+    881, 879, 851, 267, 854, 864, 274, 869, 880, 280, 281, 285, 302, 304, 284, 282, 306, 283, 300,
+    310, 312, 287, 314, 289, 316, 286, 318, 324, 288, 326, 328, 330, 332, 322, 303, 305, 293, 291,
+    307, 292, 301, 311, 313, 296, 315, 290, 317, 295, 319, 325, 297, 327, 329, 331, 333, 323, 294,
+    298, 299, 308, 309, 320, 321, 334, 335, 337, 336, 338, 340, 341, 339, 342, 343, 344, 353, 354,
+    365, 364, 366, 369, 370, 372, 371, 373, 374, 377, 375, 376, 378, 379, 381, 380, 382, 383, 385,
+    384, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 471, 472, 507, 508, 519, 520,
+    582, 592, 583, 593, 608, 609, 626, 627, 662, 664, 666, 774, 663, 665, 667, 775, 776, 777, 778,
+    779, 780, 781, 670, 672, 674, 782, 671, 673, 675, 783, 784, 785, 786, 787, 788, 789, 678, 680,
+    679, 681, 684, 686, 685, 687, 690, 692, 694, 790, 691, 693, 695, 791, 792, 793, 794, 795, 796,
+    797, 698, 700, 702, 798, 699, 701, 703, 799, 800, 801, 802, 803, 804, 805, 706, 708, 710, 707,
+    709, 711, 714, 716, 718, 715, 717, 719, 722, 724, 723, 725, 728, 730, 729, 731, 734, 736, 738,
+    735, 737, 739, 741, 742, 743, 746, 748, 750, 806, 747, 749, 751, 807, 808, 809, 810, 811, 812,
+    813, 754, 756, 758, 814, 755, 757, 759, 815, 816, 817, 818, 819, 820, 821, 824, 836, 878, 828,
+    846, 847, 848, 840, 882, 859, 860, 861, 894, 895, 896, 897, 899, 898, 900, 901, 902, 903, 904,
+    905, 906, 907, 908, 911, 910, 914, 915, 916, 917, 918, 919, 920, 921, 930, 931, 922, 923, 924,
+    925, 932, 933, 926, 927, 928, 929, 934, 935, 936, 937, 966, 941, 942, 943, 944, 945, 946, 947,
+    948, 949, 950, 951, 952, 953, 954, 955, 956, 957, 958, 959, 960, 961, 962, 963, 964, 965, 967,
+    993, 968, 969, 970, 971, 972, 973, 974, 975, 976, 977, 978, 979, 980, 981, 982, 983, 984, 985,
+    986, 987, 988, 989, 990, 991, 992, 994, 995, 996, 997, 998, 1493, 1494, 1495, 1496, 1497, 1498,
+    1499, 1501, 1500, 1502, 1503, 1504,
+]
+
+/// Non-zero combining classes as `(first char, count << 8 | class)` pairs sorted by `first char`.
+const NFC_CLASSES: [u32; 666] = [
+    768, 5606, 789, 488, 790, 1244, 794, 488, 795, 472, 796, 1500, 801, 714, 803, 1244, 807, 714,
+    809, 3036, 820, 1281, 825, 1244, 829, 2278, 837, 496, 838, 486, 839, 988, 842, 998, 845, 732,
+    848, 998, 851, 1244, 855, 486, 856, 488, 857, 732, 859, 486, 860, 489, 861, 746, 863, 489, 864,
+    746, 866, 489, 867, 3558, 1155, 1510, 1425, 476, 1426, 1254, 1430, 476, 1431, 998, 1434, 478,
+    1435, 476, 1436, 1766, 1442, 1756, 1448, 742, 1450, 476, 1451, 742, 1453, 478, 1454, 484, 1455,
+    486, 1456, 266, 1457, 267, 1458, 268, 1459, 269, 1460, 270, 1461, 271, 1462, 272, 1463, 273,
+    1464, 274, 1465, 531, 1467, 276, 1468, 277, 1469, 278, 1471, 279, 1473, 280, 1474, 281, 1476,
+    486, 1477, 476, 1479, 274, 1552, 2278, 1560, 286, 1561, 287, 1562, 288, 1611, 283, 1612, 284,
+    1613, 285, 1614, 286, 1615, 287, 1616, 288, 1617, 289, 1618, 290, 1619, 742, 1621, 732, 1623,
+    1510, 1628, 476, 1629, 742, 1631, 476, 1648, 291, 1750, 2022, 1759, 1254, 1763, 476, 1764, 486,
+    1767, 742, 1770, 476, 1771, 742, 1773, 476, 1809, 292, 1840, 486, 1841, 476, 1842, 742, 1844,
+    476, 1845, 742, 1847, 988, 1850, 486, 1851, 732, 1853, 486, 1854, 476, 1855, 998, 1858, 476,
+    1859, 486, 1860, 476, 1861, 486, 1862, 476, 1863, 486, 1864, 476, 1865, 742, 2027, 2022, 2034,
+    476, 2035, 486, 2070, 1254, 2075, 2534, 2085, 998, 2089, 1510, 2137, 988, 2260, 3814, 2275, 476,
+    2276, 742, 2278, 476, 2279, 742, 2281, 476, 2282, 998, 2285, 988, 2288, 283, 2289, 284, 2290,
+    285, 2291, 998, 2294, 476, 2295, 742, 2297, 732, 2299, 1510, 2364, 263, 2381, 265, 2385, 486,
+    2386, 476, 2387, 742, 2492, 263, 2509, 265, 2620, 263, 2637, 265, 2748, 263, 2765, 265, 2876,
+    263, 2893, 265, 3021, 265, 3149, 265, 3157, 340, 3158, 347, 3260, 263, 3277, 265, 3405, 265,
+    3530, 265, 3640, 615, 3642, 265, 3656, 1131, 3768, 630, 3784, 1146, 3864, 732, 3893, 476, 3895,
+    476, 3897, 472, 3953, 385, 3954, 386, 3956, 388, 3962, 1154, 3968, 386, 3970, 742, 3972, 265,
+    3974, 742, 4038, 476, 4151, 263, 4153, 521, 4237, 476, 4957, 998, 5908, 265, 5940, 265, 6098,
+    265, 6109, 486, 6313, 484, 6457, 478, 6458, 486, 6459, 476, 6679, 486, 6680, 476, 6752, 265,
+    6773, 2278, 6783, 476, 6832, 1510, 6837, 1756, 6843, 742, 6845, 476, 6964, 263, 6980, 265, 7019,
+    486, 7020, 476, 7021, 2022, 7082, 521, 7142, 263, 7154, 521, 7223, 263, 7376, 998, 7380, 257,
+    7381, 1500, 7386, 742, 7388, 1244, 7392, 486, 7394, 1793, 7405, 476, 7412, 486, 7416, 742, 7616,
+    742, 7618, 476, 7619, 2022, 7626, 476, 7627, 742, 7629, 490, 7630, 470, 7631, 476, 7632, 458,
+    7633, 9702, 7675, 486, 7676, 489, 7677, 476, 7678, 486, 7679, 476, 8400, 742, 8402, 513, 8404,
+    1254, 8408, 769, 8411, 742, 8417, 486, 8421, 513, 8423, 486, 8424, 476, 8425, 486, 8426, 513,
+    8428, 1244, 8432, 486, 11503, 998, 11647, 265, 11744, 8422, 12330, 474, 12331, 484, 12332, 488,
+    12333, 478, 12334, 736, 12441, 520, 42607, 486, 42612, 2790, 42654, 742, 42736, 742, 43014, 265,
+    43204, 265, 43232, 4838, 43307, 988, 43347, 265, 43443, 263, 43456, 265, 43696, 486, 43698, 742,
+    43700, 476, 43703, 742, 43710, 742, 43713, 486, 43766, 265, 44013, 265, 64286, 282, 65056, 2022,
+    65063, 2012, 65070, 742, 66045, 476, 66272, 476, 66422, 1510, 68109, 476, 68111, 486, 68152,
+    486, 68153, 257, 68154, 476, 68159, 265, 68325, 486, 68326, 476, 69702, 265, 69759, 265, 69817,
+    265, 69818, 263, 69888, 998, 69939, 521, 70003, 263, 70080, 265, 70090, 263, 70197, 265, 70198,
+    263, 70377, 263, 70378, 265, 70460, 263, 70477, 265, 70502, 2022, 70512, 1510, 70722, 265,
+    70726, 263, 70850, 265, 70851, 263, 71103, 265, 71104, 263, 71231, 265, 71350, 265, 71351, 263,
+    71467, 265, 72767, 265, 92912, 1281, 92976, 2022, 113822, 257, 119141, 728, 119143, 769, 119149,
+    482, 119150, 1496, 119163, 2268, 119173, 1510, 119178, 732, 119210, 1254, 119362, 998, 122880,
+    2022, 122888, 4582, 122907, 2022, 122915, 742, 122918, 1510, 125136, 2012, 125252, 1766, 125258,
+    263,
+]
+
+/// Inclusive `(first, last)` ranges of the chars that NFC can change, reorder or compose onto a
+/// previous char. Text without any of them is already NFC.
+const NFC_ACTIVE: [u32; 494] = [
+    768, 846, 848, 879, 884, 884, 894, 894, 903, 903, 1155, 1159, 1425, 1469, 1471, 1471, 1473,
+    1474, 1476, 1477, 1479, 1479, 1552, 1562, 1611, 1631, 1648, 1648, 1750, 1756, 1759, 1764, 1767,
+    1768, 1770, 1773, 1809, 1809, 1840, 1866, 2027, 2035, 2070, 2073, 2075, 2083, 2085, 2087, 2089,
+    2093, 2137, 2139, 2260, 2273, 2275, 2303, 2364, 2364, 2381, 2381, 2385, 2388, 2392, 2399, 2492,
+    2492, 2494, 2494, 2509, 2509, 2519, 2519, 2524, 2525, 2527, 2527, 2611, 2611, 2614, 2614, 2620,
+    2620, 2637, 2637, 2649, 2651, 2654, 2654, 2748, 2748, 2765, 2765, 2876, 2876, 2878, 2878, 2893,
+    2893, 2902, 2903, 2908, 2909, 3006, 3006, 3021, 3021, 3031, 3031, 3149, 3149, 3157, 3158, 3260,
+    3260, 3266, 3266, 3277, 3277, 3285, 3286, 3390, 3390, 3405, 3405, 3415, 3415, 3530, 3530, 3535,
+    3535, 3551, 3551, 3640, 3642, 3656, 3659, 3768, 3769, 3784, 3787, 3864, 3865, 3893, 3893, 3895,
+    3895, 3897, 3897, 3907, 3907, 3917, 3917, 3922, 3922, 3927, 3927, 3932, 3932, 3945, 3945, 3953,
+    3958, 3960, 3960, 3962, 3965, 3968, 3972, 3974, 3975, 3987, 3987, 3997, 3997, 4002, 4002, 4007,
+    4007, 4012, 4012, 4025, 4025, 4038, 4038, 4142, 4142, 4151, 4151, 4153, 4154, 4237, 4237, 4449,
+    4469, 4520, 4546, 4957, 4959, 5908, 5908, 5940, 5940, 6098, 6098, 6109, 6109, 6313, 6313, 6457,
+    6459, 6679, 6680, 6752, 6752, 6773, 6780, 6783, 6783, 6832, 6845, 6964, 6965, 6980, 6980, 7019,
+    7027, 7082, 7083, 7142, 7142, 7154, 7155, 7223, 7223, 7376, 7378, 7380, 7392, 7394, 7400, 7405,
+    7405, 7412, 7412, 7416, 7417, 7616, 7669, 7675, 7679, 8049, 8049, 8051, 8051, 8053, 8053, 8055,
+    8055, 8057, 8057, 8059, 8059, 8061, 8061, 8123, 8123, 8126, 8126, 8137, 8137, 8139, 8139, 8147,
+    8147, 8155, 8155, 8163, 8163, 8171, 8171, 8174, 8175, 8185, 8185, 8187, 8187, 8189, 8189, 8192,
+    8193, 8400, 8412, 8417, 8417, 8421, 8432, 8486, 8486, 8490, 8491, 9001, 9002, 10972, 10972,
+    11503, 11505, 11647, 11647, 11744, 11775, 12330, 12335, 12441, 12442, 42607, 42607, 42612,
+    42621, 42654, 42655, 42736, 42737, 43014, 43014, 43204, 43204, 43232, 43249, 43307, 43309,
+    43347, 43347, 43443, 43443, 43456, 43456, 43696, 43696, 43698, 43700, 43703, 43704, 43710,
+    43711, 43713, 43713, 43766, 43766, 44013, 44013, 63744, 64013, 64016, 64016, 64018, 64018,
+    64021, 64030, 64032, 64032, 64034, 64034, 64037, 64038, 64042, 64109, 64112, 64217, 64285,
+    64287, 64298, 64310, 64312, 64316, 64318, 64318, 64320, 64321, 64323, 64324, 64326, 64334,
+    65056, 65071, 66045, 66045, 66272, 66272, 66422, 66426, 68109, 68109, 68111, 68111, 68152,
+    68154, 68159, 68159, 68325, 68326, 69702, 69702, 69759, 69759, 69817, 69818, 69888, 69890,
+    69927, 69927, 69939, 69940, 70003, 70003, 70080, 70080, 70090, 70090, 70197, 70198, 70377,
+    70378, 70460, 70460, 70462, 70462, 70477, 70477, 70487, 70487, 70502, 70508, 70512, 70516,
+    70722, 70722, 70726, 70726, 70832, 70832, 70842, 70842, 70845, 70845, 70850, 70851, 71087,
+    71087, 71103, 71104, 71231, 71231, 71350, 71351, 71467, 71467, 72767, 72767, 92912, 92916,
+    92976, 92982, 113822, 113822, 119134, 119145, 119149, 119154, 119163, 119170, 119173, 119179,
+    119210, 119213, 119227, 119232, 119362, 119364, 122880, 122886, 122888, 122904, 122907, 122913,
+    122915, 122916, 122918, 122922, 125136, 125142, 125252, 125258, 194560, 195101,
+]

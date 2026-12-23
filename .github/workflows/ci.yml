@@ -11,69 +11,86 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_TERM_COLOR: always
   CUDA_VERSION: "12-9"
   CUDA_HOME: /usr/local/cuda-12.9
 
 jobs:
-  fmt:
-    name: rustfmt
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: rustfmt
-      - run: cargo fmt --all --check
-      - run: cargo fmt --manifest-path crates/tusk-kernels/Cargo.toml --check
-
   build-test:
-    name: build, clippy, test
+    name: check, lint, compile kernels, CPU tests
     runs-on: ubuntu-24.04
     env:
-      TUSK_CUDA_ARCHS: "86"
-      # cuda-oxide's codegen backend uses unstable rustc internals.
-      RUSTC_BOOTSTRAP: "1"
-      # Keep in step with crates/tusk-kernels/Cargo.toml.
-      CUDA_RUST_REV: 32b93c104dc6e6445a9884f8e16f4862f2da951f
+      TUSK_CUDA_ARCHS: "86;89;120"
     steps:
       - uses: actions/checkout@v4
 
-      # ptxas, fatbinary and libdevice come with cuda-nvcc. The CUDA driver, cuBLAS and cuBLASLt
-      # are loaded at run time (cudarc), so nothing else is needed to build.
-      - name: Install CUDA toolkit
+      - name: Install CUDA toolkit & LLVM 21
         run: |
           curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           rm cuda-keyring_1.1-1_all.deb
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-21.list >/dev/null
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             cuda-nvcc-"${CUDA_VERSION}" \
-            libffi-dev libxml2-dev libzstd-dev zlib1g-dev
+            libcublas-dev-"${CUDA_VERSION}" \
+            cuda-driver-dev-"${CUDA_VERSION}" \
+            clang-21 llvm-21 lld-21
+          # Expose the CUDA driver stub as libcuda.so.1 via ldconfig so native CPU test binaries
+          # linked against libcuda/libcublas start even when Blood clears LD_LIBRARY_PATH.
+          sudo ln -sf "${CUDA_HOME}/lib64/stubs/libcuda.so" "${CUDA_HOME}/lib64/stubs/libcuda.so.1"
+          printf '%s\n%s\n' "${CUDA_HOME}/lib64" "${CUDA_HOME}/lib64/stubs" \
+            | sudo tee /etc/ld.so.conf.d/cuda-ci.conf >/dev/null
+          sudo ldconfig
           echo "${CUDA_HOME}/bin" >> "$GITHUB_PATH"
 
-      # crates/tusk-kernels/rust-toolchain.toml pins 1.99.1 with rustc-dev and llvm-tools for cuda-oxide.
-      - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: rust-src, rustc-dev, llvm-tools, clippy
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-directories: ~/.cargo/cuda-oxide
-
-      - name: Install cargo-oxide
+      - name: Install Blood & fetch packages
         run: |
-          if ! command -v cargo-oxide >/dev/null; then
-            cargo install --locked --git https://github.com/NVIDIA/cuda-rust.git --rev "$CUDA_RUST_REV" cargo-oxide
-          fi
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          rm -f install.sh
+          echo "$HOME/.blood" >> "$GITHUB_PATH"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood:$HOME/.blood/bin:$PATH"
+          blood pkg fetch
 
-      - name: Clippy
-        run: cargo clippy --all-targets --locked
+      - name: Compile GPU kernels & check workspace
+        env:
+          BLOOD_CC: /usr/bin/clang-21
+          TUSK_OPT: /usr/bin/opt-21
+          TUSK_LLC: /usr/bin/llc-21
+          TUSK_LLVM_LINK: /usr/bin/llvm-link-21
+          TUSK_READELF: /usr/bin/llvm-readelf-21
+          TUSK_LLD: /usr/bin/ld.lld-21
+          CUDA_PTXAS: /usr/local/cuda-12.9/bin/ptxas
+          CUDA_FATBINARY: /usr/local/cuda-12.9/bin/fatbinary
+          LIBRARY_PATH: /usr/local/cuda-12.9/lib64/stubs:/usr/local/cuda-12.9/lib64
+        run: |
+          blood test pkg/tusk_gpu_cc
+          blood run tusk_gpu_cc.main -- \
+            --kernels-dir pkg/tusk_kernels \
+            --out-dir target/tusk_gpu_cc/cuda \
+            --emit-blood-dir pkg/tusk \
+            --emit-namespace tusk \
+            --archs "${TUSK_CUDA_ARCHS}"
+          blood check
+          mkdir -p target/release
+          blood build tusk.main --release -o target/release/tusk
 
-      - name: Build
-        run: cargo build --release --locked
-
-      # Hosted runners have no GPU, so the CUDA kernel tests are skipped here.
-      # Run `cargo test` on a GPU machine to cover them.
-      - name: Test (CPU only)
-        run: cargo test --locked -- --skip gpu_tests
+      - name: CPU unit tests
+        env:
+          BLOOD_CC: /usr/bin/clang-21
+          LIBRARY_PATH: /usr/local/cuda-12.9/lib64/stubs:/usr/local/cuda-12.9/lib64
+        run: |
+          (cd pkg/tusk_kernels && blood test)
+          blood test \
+            pkg/tusk/schema_tests.blood \
+            pkg/tusk/prompt_tests.blood \
+            pkg/tusk/media_tests.blood \
+            pkg/tusk/cache_tests.blood \
+            pkg/tusk/metrics_tests.blood \
+            pkg/tusk/cli_tests.blood \
+            pkg/tusk/scheduler_plan_tests.blood \
+            pkg/tusk/server_tests.blood \
+            pkg/tusk/verify_tests.blood

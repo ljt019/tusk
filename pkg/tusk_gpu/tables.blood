@@ -1,0 +1,310 @@
+namespace tusk_gpu
+
+// Index and pointer tables for ragged, gather and scatter kernels. Kernels index device memory with
+// these values unchecked, so every table is checked on the host before it is uploaded.
+
+/// Device row indices, all within `0..row_limit`.
+@derive(Copy)
+pub struct RowIndices {
+    priv table: DeviceView
+    pub row_limit: u64
+}
+
+/// Checks `indices` against `row_limit` and writes them to `dst` in stream order.
+pub fn RowIndices.write_into(
+    stream: Stream,
+    dst: DeviceBuf,
+    indices: [i32],
+    row_limit: u64,
+) -> RowIndices needs { CudaSys } fails { GpuError } {
+    check_row_indices(indices, row_limit)?
+    write_i32(stream, indices, dst.view_all())?
+    RowIndices { table: dst.slice_elems(4, 0, indices.len())?, row_limit }
+}
+
+pub fn RowIndices.len(r: RowIndices) -> u64 {
+    r.table.bytes / 4
+}
+
+pub fn RowIndices.dev_ptr(r: RowIndices) -> DevPtr {
+    r.table.dev_ptr()
+}
+
+/// `RowIndices` that own their buffer, for one-off uploads.
+pub struct RowIndicesBuf {
+    priv buf: DeviceBuf
+    pub row_limit: u64
+}
+
+pub fn RowIndicesBuf.upload(
+    rt: GpuRuntime,
+    stream: Stream,
+    indices: [i32],
+    row_limit: u64,
+) -> RowIndicesBuf needs { CudaSys } fails { GpuError } {
+    check_row_indices(indices, row_limit)?
+    RowIndicesBuf { buf: upload_i32(rt, stream, indices)?, row_limit }
+}
+
+pub fn RowIndicesBuf.indices(b: RowIndicesBuf) -> RowIndices {
+    RowIndices { table: b.buf.view_all(), row_limit: b.row_limit }
+}
+
+pub fn RowIndicesBuf.close(move b: RowIndicesBuf, rt: GpuRuntime) needs { CudaSys } {
+    free_buf(rt, move b.buf)
+}
+
+priv fn check_row_indices(indices: [i32], row_limit: u64) fails { GpuError } {
+    for i in 0..indices.len() {
+        let index = indices[i]
+        if index < 0 || index.to_u64() >= row_limit {
+            fail GpuError { msg: "row index[$i] = $index out of range 0..$row_limit" }
+        }
+    }
+}
+
+/// The shape of a `cu_seqlens` table.
+@derive(Copy, Eq)
+pub struct SeqShape {
+    pub num_seqs: u64
+    pub total_tokens: u64
+    pub max_seq_len: u64
+}
+
+/// Checks that `cu` starts at 0 and never decreases.
+pub fn check_cu_seqlens(cu: [i32]) -> SeqShape fails { GpuError } {
+    if cu.len() == 0 || cu[0] != 0 {
+        fail GpuError { msg: "cu_seqlens must start with 0" }
+    }
+    let max_seq_len: u64 = 0
+    for i in 1..cu.len() {
+        if cu[i] < cu[i - 1] {
+            fail GpuError { msg: "cu_seqlens is not monotonic: ${cu[i - 1]} -> ${cu[i]}" }
+        }
+        max_seq_len = std.num.max(max_seq_len, (cu[i] - cu[i - 1]).to_u64())
+    }
+    SeqShape { num_seqs: cu.len() - 1, total_tokens: cu[cu.len() - 1].to_u64(), max_seq_len }
+}
+
+/// Device `cu_seqlens` (`num_seqs + 1` offsets), starting at 0 and never decreasing.
+@derive(Copy)
+pub struct SeqLens {
+    priv table: DeviceView
+    pub shape: SeqShape
+}
+
+/// Checks `cu_seqlens` and writes it to `dst` in stream order.
+pub fn SeqLens.write_into(
+    stream: Stream,
+    dst: DeviceBuf,
+    cu_seqlens: [i32],
+) -> SeqLens needs { CudaSys } fails { GpuError } {
+    let shape = check_cu_seqlens(cu_seqlens)?
+    write_i32(stream, cu_seqlens, dst.view_all())?
+    SeqLens { table: dst.slice_elems(4, 0, cu_seqlens.len())?, shape }
+}
+
+pub fn SeqLens.num_seqs(s: SeqLens) -> u64 {
+    s.shape.num_seqs
+}
+
+pub fn SeqLens.total_tokens(s: SeqLens) -> u64 {
+    s.shape.total_tokens
+}
+
+pub fn SeqLens.max_seq_len(s: SeqLens) -> u64 {
+    s.shape.max_seq_len
+}
+
+pub fn SeqLens.dev_ptr(s: SeqLens) -> DevPtr {
+    s.table.dev_ptr()
+}
+
+/// `SeqLens` that own their buffer, for one-off uploads.
+pub struct SeqLensBuf {
+    priv buf: DeviceBuf
+    pub shape: SeqShape
+}
+
+pub fn SeqLensBuf.upload(
+    rt: GpuRuntime,
+    stream: Stream,
+    cu_seqlens: [i32],
+) -> SeqLensBuf needs { CudaSys } fails { GpuError } {
+    let shape = check_cu_seqlens(cu_seqlens)?
+    SeqLensBuf { buf: upload_i32(rt, stream, cu_seqlens)?, shape }
+}
+
+pub fn SeqLensBuf.seq_lens(b: SeqLensBuf) -> SeqLens {
+    SeqLens { table: b.buf.view_all(), shape: b.shape }
+}
+
+pub fn SeqLensBuf.close(move b: SeqLensBuf, rt: GpuRuntime) needs { CudaSys } {
+    free_buf(rt, move b.buf)
+}
+
+/// Device map from token to branch, matching a `cu_seqlens` layout.
+@derive(Copy)
+pub struct TokToBranch {
+    priv table: DeviceView
+    pub num_branches: u64
+}
+
+/// Checks `tok2br` against `cu_seqlens` and writes it to `dst` in stream order.
+pub fn TokToBranch.write_into(
+    stream: Stream,
+    dst: DeviceBuf,
+    cu_seqlens: [i32],
+    tok2br: [i32],
+) -> TokToBranch needs { CudaSys } fails { GpuError } {
+    let shape = check_cu_seqlens(cu_seqlens)?
+    if tok2br.len() != shape.total_tokens {
+        fail GpuError { msg: "token_to_branch len ${tok2br.len()} != cu_seqlens total ${shape.total_tokens}" }
+    }
+    for b in 0..shape.num_seqs {
+        for t in cu_seqlens[b].to_u64()..cu_seqlens[b + 1].to_u64() {
+            if tok2br[t] != b.to_i32() {
+                fail GpuError { msg: "token_to_branch disagrees with cu_seqlens at branch $b" }
+            }
+        }
+    }
+    write_i32(stream, tok2br, dst.view_all())?
+    TokToBranch { table: dst.slice_elems(4, 0, tok2br.len())?, num_branches: shape.num_seqs }
+}
+
+pub fn TokToBranch.len(t: TokToBranch) -> u64 {
+    t.table.bytes / 4
+}
+
+pub fn TokToBranch.dev_ptr(t: TokToBranch) -> DevPtr {
+    t.table.dev_ptr()
+}
+
+/// Device prefix lengths, one per branch and none negative, with the host lengths they came from,
+/// so `PtrPacker.push_scaled` checks buffers against exactly what was uploaded.
+@derive(Copy)
+pub struct PrefixLens {
+    priv table: DeviceView
+    priv host: [i32]
+}
+
+/// Checks `lens` and writes them to `dst` in stream order. The result borrows `lens`.
+pub fn PrefixLens.write_into(
+    stream: Stream,
+    dst: DeviceBuf,
+    lens: [i32],
+) -> PrefixLens from { lens } needs { CudaSys } fails { GpuError } {
+    for i in 0..lens.len() {
+        if lens[i] < 0 {
+            fail GpuError { msg: "negative prefix length ${lens[i]} at branch $i" }
+        }
+    }
+    write_i32(stream, lens, dst.view_all())?
+    PrefixLens { table: dst.slice_elems(4, 0, lens.len())?, host: lens }
+}
+
+pub fn PrefixLens.len(p: PrefixLens) -> u64 {
+    p.host.len()
+}
+
+pub fn PrefixLens.dev_ptr(p: PrefixLens) -> DevPtr {
+    p.table.dev_ptr()
+}
+
+/// One table inside a `PackedPtrs` upload.
+@derive(Copy)
+pub struct PtrSlot {
+    priv offset: u64
+    pub count: u64
+    /// Elements every target holds, or per prefix token for a `push_scaled` table.
+    pub min_elems: u64
+}
+
+/// Packs several per-branch address tables into one upload. Keep the pointed-to buffers alive until
+/// the last kernel that reads the tables has finished.
+pub struct PtrPacker {
+    priv addrs: Vec<u64>
+}
+
+pub fn PtrPacker.with_capacity(cap: u64) -> PtrPacker {
+    PtrPacker { addrs: Vec.with_capacity(cap) }
+}
+
+/// Empties the packer and keeps its storage, so one packer serves every request.
+pub fn PtrPacker.clear(mut p: PtrPacker) {
+    p.addrs.clear()
+}
+
+/// Appends one address per view. Every view must hold `min_elems` elements of `elem_size` bytes.
+pub fn PtrPacker.push_fixed(mut p: PtrPacker, views: [DeviceView], elem_size: u64, min_elems: u64) -> PtrSlot fails { GpuError } {
+    for i in 0..views.len() {
+        check_table_entry(i, views[i], elem_size, min_elems)?
+    }
+    let offset = p.addrs.len()
+    for v in views {
+        p.addrs.push(v.ptr)
+    }
+    PtrSlot { offset, count: views.len(), min_elems }
+}
+
+/// Appends one address per view. View `i` must hold `lens[i] * stride` elements of `elem_size`
+/// bytes, as per-branch K/V caches of differing prefix lengths do.
+pub fn PtrPacker.push_scaled(
+    mut p: PtrPacker,
+    views: [DeviceView],
+    elem_size: u64,
+    lens: PrefixLens,
+    stride: u64,
+) -> PtrSlot fails { GpuError } {
+    if views.len() != lens.host.len() {
+        fail GpuError { msg: "pointer table has ${views.len()} views, expected ${lens.host.len()}" }
+    }
+    for i in 0..views.len() {
+        check_table_entry(i, views[i], elem_size, lens.host[i].to_u64() * stride)?
+    }
+    let offset = p.addrs.len()
+    for v in views {
+        p.addrs.push(v.ptr)
+    }
+    PtrSlot { offset, count: views.len(), min_elems: stride }
+}
+
+priv fn check_table_entry(i: u64, v: DeviceView, elem_size: u64, need: u64) fails { GpuError } {
+    let have = v.bytes / elem_size
+    if have < need {
+        fail GpuError { msg: "pointer table entry $i has $have elements, needs $need" }
+    }
+}
+
+/// Uploads every packed table to `dst` in one stream-ordered copy.
+pub fn PtrPacker.write_into(p: PtrPacker, stream: Stream, dst: DeviceBuf) -> PackedPtrs needs { CudaSys } fails { GpuError } {
+    write_u64(stream, p.addrs, dst.view_all())?
+    PackedPtrs { table: dst.slice_elems(8, 0, p.addrs.len())? }
+}
+
+/// Address tables on the device, looked up by the `PtrSlot` that `push_*` returned.
+@derive(Copy)
+pub struct PackedPtrs {
+    priv table: DeviceView
+}
+
+/// The table for `slot`, which must come from the packer that wrote these tables.
+pub fn PackedPtrs.get(t: PackedPtrs, slot: PtrSlot) -> PtrTable fails { GpuError } {
+    PtrTable { table: t.table.slice_elems(8, slot.offset, slot.count)?, min_elems: slot.min_elems }
+}
+
+/// A device array of buffer addresses, each checked to hold `min_elems` elements, or
+/// `prefix_lens[i] * min_elems` for a `push_scaled` table.
+@derive(Copy)
+pub struct PtrTable {
+    priv table: DeviceView
+    pub min_elems: u64
+}
+
+pub fn PtrTable.len(t: PtrTable) -> u64 {
+    t.table.bytes / 8
+}
+
+pub fn PtrTable.dev_ptr(t: PtrTable) -> DevPtr {
+    t.table.dev_ptr()
+}

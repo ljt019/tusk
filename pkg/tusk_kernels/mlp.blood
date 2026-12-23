@@ -1,0 +1,373 @@
+/// MLP and embedding kernels: SwiGLU (+ per-token quantization), vision GELU + bias, embedding
+/// gather, vision-embedding scatter, final-norm gather and the fp32 slot readout.
+namespace tusk_kernels
+
+/// y = silu(gate) * up from concatenated `gate_up` `[M, 2 * inter]`, with optional per-token
+/// quantization and zeroed padding rows `[M, M_pad)`. Grid M_pad; block 512 when inter % 8 == 0 and
+/// inter <= 20480 (one pass in registers), else 256.
+@overflow(wrap)
+pub fn swiglu_quant_kernel(
+    p_gate_up: u64,
+    p_out_bf16: u64,
+    p_out_q: u64,
+    p_out_scales: u64,
+    m: i32,
+    m_pad: i32,
+    inter: i32,
+    quant_mode: i32,
+) needs { GpuDev } {
+    let row = bid_x()
+    if row >= m_pad {
+        return
+    }
+    if row >= m {
+        if quant_mode != QUANT_BF16 {
+            zero_pad_row(p_out_q, p_out_scales, row, inter)
+        }
+        return
+    }
+    let red = smem_alloc(0, 32 * 4)
+    let g_row = p_gate_up + row.to_u64() * (2 * inter).to_u64() * 2
+    let u_row = g_row + inter.to_u64() * 2
+    let roff = row.to_u64() * inter.to_u64()
+    let o_row = p_out_bf16 + roff * 2
+    let q_row = p_out_q + roff
+    let store_bf16 = p_out_bf16 != 0
+
+    if (inter & 7) == 0 && inter <= 20480 && ntid() == 512 {
+        let vec = inter >> 3
+        let regs: [[f32; 8]; 5] = [[0.0; 8]; 5]
+        let amax: f32 = 0.0
+        for s in 0u64..5 {
+            unroll()
+            let idx = tid() + s.to_i32() * 512
+            if idx < vec {
+                let at = idx.to_u64() * 8
+                let g = unpack8(ld4_u16(g_row, at))
+                let u = unpack8(ld4_u16(u_row, at))
+                let y: [f32; 8] = [0.0; 8]
+                for i in 0u64..8 {
+                    unroll()
+                    y[i] = silu(g[i]) * u[i]
+                }
+                let packed = pack8(y)
+                if quant_mode != QUANT_BF16 {
+                    regs[s] = unpack8(packed)
+                    amax = amax8(amax, regs[s])
+                }
+                if store_bf16 {
+                    st4_u16(o_row, at, packed)
+                }
+            }
+        }
+        if quant_mode == QUANT_BF16 {
+            return
+        }
+
+        let scale = quant_scale(block_max(amax, red), quant_max(quant_mode))
+        let inv_scale = 1.0 / scale
+        if tid() == 0 {
+            st_f32(p_out_scales, row.to_u64(), scale)
+        }
+        for s in 0u64..5 {
+            unroll()
+            let idx = tid() + s.to_i32() * 512
+            if idx < vec {
+                store_q8(quant_mode, q_row, idx.to_u64() * 8, regs[s], inv_scale)
+            }
+        }
+        return
+    }
+
+    // Any other width or block size.
+    let amax: f32 = 0.0
+    let i = tid()
+    while i < inter {
+        let at = i.to_u64()
+        let y = to_bf(silu(bf(ld_u16(g_row, at))) * bf(ld_u16(u_row, at)))
+        if store_bf16 {
+            st_u16(o_row, at, y)
+        }
+        amax = fmaxf(amax, f32_abs(bf(y)))
+        i += ntid()
+    }
+    if quant_mode == QUANT_BF16 {
+        return
+    }
+    let scale = quant_scale(block_max(amax, red), quant_max(quant_mode))
+    let inv_scale = 1.0 / scale
+    if tid() == 0 {
+        st_f32(p_out_scales, row.to_u64(), scale)
+    }
+    i = tid()
+    while i < inter {
+        let at = i.to_u64()
+        let y = if store_bf16 {
+            bf(ld_u16(o_row, at))
+        } else {
+            round_bf(silu(bf(ld_u16(g_row, at))) * bf(ld_u16(u_row, at)))
+        }
+        store_q1(quant_mode, q_row, i, y, inv_scale)
+        i += ntid()
+    }
+}
+
+/// GELU, exact or with PyTorch's tanh approximation.
+priv fn gelu(exact: bool, v: f32) -> f32 needs { GpuDev } {
+    if exact {
+        // 1 / sqrt(2)
+        0.5 * v * (1.0 + erff(v * 0.7071067811865475))
+    } else {
+        // sqrt(2 / pi)
+        0.5 * v * (1.0 + tanhf(0.7978845608028654 * (v + 0.044715 * v * v * v)))
+    }
+}
+
+/// x = bf16(gelu(x + bias)), 8 columns per thread; `p_bias` can be null.
+@overflow(wrap)
+priv fn gelu_bias_vec8(exact: bool, p_x: u64, p_bias: u64, m: i32, n: i32) needs { GpuDev } {
+    let row = bid_x()
+    let col8 = bid_y() * ntid() + tid()
+    if row >= m || col8 >= n >> 3 {
+        return
+    }
+    let col = col8.to_u64() * 8
+    let at = row.to_u64() * n.to_u64() + col
+    let x = unpack8(ld4_u16(p_x, at))
+    if p_bias != 0 {
+        let b = unpack8(ld4_u16(p_bias, col))
+        for i in 0u64..8 {
+            unroll()
+            x[i] = x[i] + b[i]
+        }
+    }
+    for i in 0u64..8 {
+        unroll()
+        x[i] = gelu(exact, x[i])
+    }
+    st4_u16(p_x, at, pack8(x))
+}
+
+/// `gelu_bias_vec8` for N % 8 != 0, one column per thread.
+@overflow(wrap)
+priv fn gelu_bias_scalar(exact: bool, p_x: u64, p_bias: u64, m: i32, n: i32) needs { GpuDev } {
+    let row = bid_x()
+    let col = bid_y() * ntid() + tid()
+    if row >= m || col >= n {
+        return
+    }
+    let at = row.to_u64() * n.to_u64() + col.to_u64()
+    let b: f32 = if p_bias != 0 { bf(ld_u16(p_bias, col.to_u64())) } else { 0.0 }
+    st_u16(p_x, at, to_bf(gelu(exact, bf(ld_u16(p_x, at)) + b)))
+}
+
+/// Vision GELU (tanh approximation) + optional bias in place, for N % 8 == 0.
+/// Grid (M, ceil(N/8/256)), block 256.
+pub fn gelu_tanh_bias_vec8_kernel(p_x: u64, p_bias: u64, m: i32, n: i32) needs { GpuDev } {
+    gelu_bias_vec8(false, p_x, p_bias, m, n)
+}
+
+/// Vision GELU (exact) + optional bias in place, for N % 8 == 0. Grid (M, ceil(N/8/256)), block 256.
+pub fn gelu_exact_bias_vec8_kernel(p_x: u64, p_bias: u64, m: i32, n: i32) needs { GpuDev } {
+    gelu_bias_vec8(true, p_x, p_bias, m, n)
+}
+
+/// Vision GELU (tanh approximation) + optional bias in place, any N. Grid (M, ceil(N/256)), block 256.
+pub fn gelu_tanh_bias_scalar_kernel(p_x: u64, p_bias: u64, m: i32, n: i32) needs { GpuDev } {
+    gelu_bias_scalar(false, p_x, p_bias, m, n)
+}
+
+/// Vision GELU (exact) + optional bias in place, any N. Grid (M, ceil(N/256)), block 256.
+pub fn gelu_exact_bias_scalar_kernel(p_x: u64, p_bias: u64, m: i32, n: i32) needs { GpuDev } {
+    gelu_bias_scalar(true, p_x, p_bias, m, n)
+}
+
+/// Copies `n` bf16 values, 16 bytes at a time when n % 8 == 0, spread over the block.
+@overflow(wrap)
+priv fn copy_row(p_dst: u64, p_src: u64, n: i32) needs { GpuDev } {
+    let i = tid()
+    if (n & 7) == 0 {
+        while i < n >> 3 {
+            let at = i.to_u64() * 8
+            st4_u16(p_dst, at, ld4_u16(p_src, at))
+            i += ntid()
+        }
+    } else {
+        while i < n {
+            st_u16(p_dst, i.to_u64(), ld_u16(p_src, i.to_u64()))
+            i += ntid()
+        }
+    }
+}
+
+/// out[t] = table[token_ids[t]] (zeros for ids outside the vocabulary). Grid T, block 256.
+@overflow(wrap)
+pub fn embed_gather_bf16_kernel(
+    p_table: u64,
+    p_token_ids: u64,
+    p_out: u64,
+    t_count: i32,
+    h: i32,
+    vocab_size: i32,
+) needs { GpuDev } {
+    let t = bid_x()
+    if t >= t_count {
+        return
+    }
+    let id = ld_u32(p_token_ids, t.to_u64())
+    let dst = p_out + t.to_u64() * h.to_u64() * 2
+    if id >= vocab_size.to_u32() {
+        let i = tid()
+        while i < h {
+            st_u16(dst, i.to_u64(), 0)
+            i += ntid()
+        }
+        return
+    }
+    copy_row(dst, p_table + id.to_u64() * h.to_u64() * 2, h)
+}
+
+/// prefix_embeds[vis_positions[i]] = vis_embeds[i]. Grid N_vis, block 256.
+@overflow(wrap)
+pub fn scatter_vision_embeds_kernel(
+    p_prefix_embeds: u64,
+    p_vis_embeds: u64,
+    p_vis_positions: u64,
+    n_vis: i32,
+    h: i32,
+) needs { GpuDev } {
+    let i = bid_x()
+    if i >= n_vis {
+        return
+    }
+    let pos = ld_i32(p_vis_positions, i.to_u64())
+    let row_bytes = h.to_u64() * 2
+    copy_row(p_prefix_embeds + pos.to_u64() * row_bytes, p_vis_embeds + i.to_u64() * row_bytes, h)
+}
+
+/// Gathers readout rows `end_indices[b]` (optional residual add, then the final zero-centered
+/// RMSNorm) into fp32 `[B, H]`. Grid B, block 256.
+@overflow(wrap)
+pub fn gather_final_norm_f32_kernel(
+    p_residual: u64,
+    p_delta: u64,
+    p_norm_w: u64,
+    p_end_indices: u64,
+    p_out_f32: u64,
+    b_count: i32,
+    h: i32,
+    eps: f32,
+) needs { GpuDev } {
+    let b = bid_x()
+    if b >= b_count {
+        return
+    }
+    let red = smem_alloc(0, 32 * 4)
+    let roff = ld_i32(p_end_indices, b.to_u64()).to_u64() * h.to_u64()
+    let r_row = p_residual + roff * 2
+    let d_row = p_delta + roff * 2
+    let o_row = p_out_f32 + b.to_u64() * h.to_u64() * 4
+
+    let sum_sq: f32 = 0.0
+    let i = tid()
+    while i < h {
+        let x = bf(ld_u16(r_row, i.to_u64()))
+        if p_delta != 0 {
+            x = round_bf(x + bf(ld_u16(d_row, i.to_u64())))
+        }
+        sum_sq += x * x
+        i += ntid()
+    }
+    let inv_rms = rsqrtf(block_sum(sum_sq, red) / h.to_f32() + eps)
+
+    i = tid()
+    while i < h {
+        let at = i.to_u64()
+        let x = bf(ld_u16(r_row, at))
+        if p_delta != 0 {
+            x = round_bf(x + bf(ld_u16(d_row, at)))
+        }
+        st_f32(o_row, at, round_bf((x * inv_rms) * (1.0 + bf(ld_u16(p_norm_w, at)))))
+        i += ntid()
+    }
+}
+
+/// Batch-invariant fp32 slot readout, logits[b, s] = dot(h[b], slot_w[s]). A block reads its
+/// `slot_w` row once for up to 4 branches and reduces each branch in a fixed order.
+/// Grid (N_slots, ceil(B / 4)), block 128.
+@overflow(wrap)
+pub fn slot_readout_f32_kernel(
+    p_h: u64,
+    p_slot_w: u64,
+    p_logits: u64,
+    b_count: i32,
+    n_slots: i32,
+    hdim: i32,
+) needs { GpuDev } {
+    let s = bid_x()
+    let b0 = bid_y() * 4
+    if s >= n_slots || b0 >= b_count {
+        return
+    }
+    let red = smem_alloc(0, 16 * 4)
+    let nb = if b_count - b0 < 4 { b_count - b0 } else { 4 }
+    let width = hdim.to_u64()
+    let h_rows = p_h + b0.to_u64() * width * 4
+    let w_row = p_slot_w + s.to_u64() * width * 4
+    let acc: [f32; 4] = [0.0; 4]
+
+    let i = tid()
+    if (hdim & 3) == 0 {
+        while i < hdim >> 2 {
+            let at = i.to_u64() * 4
+            let w = ld4_f32(w_row, at)
+            for k in 0u64..4 {
+                unroll()
+                if k.to_i32() < nb {
+                    let h = ld4_f32(h_rows, k * width + at)
+                    acc[k] += (h.a * w.a + h.b * w.b) + (h.c * w.c + h.d * w.d)
+                }
+            }
+            i += ntid()
+        }
+    } else {
+        while i < hdim {
+            let at = i.to_u64()
+            let w = ld_f32(w_row, at)
+            for k in 0u64..4 {
+                unroll()
+                if k.to_i32() < nb {
+                    acc[k] += ld_f32(h_rows, k * width + at) * w
+                }
+            }
+            i += ntid()
+        }
+    }
+
+    // One sum per branch and warp, then thread `k` adds branch `k`'s four.
+    let warp = (tid() >> 5).to_u64()
+    for k in 0u64..4 {
+        unroll()
+        if k.to_i32() < nb {
+            let v = warp_sum(acc[k])
+            if (tid() & 31) == 0 {
+                st_f32(red, k * 4 + warp, v)
+            }
+        }
+    }
+    sync()
+    if tid() < nb {
+        let k = tid().to_u64()
+        let sums = ld4_f32(red, k * 4)
+        st_f32(p_logits, (b0.to_u64() + k) * n_slots.to_u64() + s.to_u64(), (sums.a + sums.b) + (sums.c + sums.d))
+    }
+}
+
+/// dst[i] = bf16(src[i]) over `n` values. Grid ceil(n / 256), block 256.
+@overflow(wrap)
+pub fn f32_to_bf16_kernel(p_src: u64, p_dst: u64, n: i64) needs { GpuDev } {
+    let i = bid_x().to_i64() * ntid().to_i64() + tid().to_i64()
+    if i < n {
+        st_u16(p_dst, i.to_u64(), to_bf(ld_f32(p_src, i.to_u64())))
+    }
+}

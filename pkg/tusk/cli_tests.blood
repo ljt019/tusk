@@ -1,0 +1,352 @@
+namespace tusk
+
+priv fn clt_parse(args: [str]) -> CliCommand fails { CliError } { parse_cli_with_env(args, Map.new())? }
+
+/// Parses `args` with the one variable `name` set.
+priv fn clt_with(args: [str], name: str, value: str) -> CliCommand fails { CliError } {
+    let env: Map<str, str> = Map.new()
+    env.insert(name.clone(), value.clone())
+    parse_cli_with_env(args, env)?
+}
+
+/// The error `args` is refused with, or one saying "accepted".
+priv fn clt_refusal(args: [str]) -> CliError {
+    try {
+        let _ = clt_parse(args)?
+        CliError { msg: "accepted" }
+    } catch { e => e }
+}
+
+/// The message refusing `serve` with the one variable `name` set, or "accepted".
+priv fn clt_env_refusal(name: str, value: str) -> str {
+    try {
+        let _ = clt_with(["serve"], name, value)?
+        "accepted"
+    } catch { CliError { msg, .. } => msg }
+}
+
+priv fn clt_engine(command: CliCommand) -> EngineCliConfig {
+    match command {
+        .Serve { engine, .. } => engine.clone(),
+        .Ask { engine, .. } => engine.clone(),
+        .Bench { engine, .. } => engine.clone(),
+        .Verify { engine, .. } => engine.clone(),
+        .TuneGemm { .. } => clt_default_engine(),
+    }
+}
+
+priv fn clt_default_engine() -> EngineCliConfig {
+    EngineCliConfig {
+        model_spec: "baselabs/elephant-1",
+        device_id: 0,
+        quant: .Int8,
+        cpu_embed_override: .None,
+        load_vision: true,
+        gpu_memory_utilization: 0.90,
+        max_branch_tokens: 16_384,
+        max_batch_suffix_tokens: 8192,
+        max_request_tokens: 65_536,
+        prefix_cache_mb: .None,
+        media_root: .None,
+        allow_local_paths: false,
+        allow_remote_media: false,
+        max_image_bytes: 33_554_432,
+        calibration_path: .None,
+        fork_mode: .Auto,
+    }
+}
+
+test "every subcommand has the Rust defaults" {
+    let serve: CliCommand = .Serve {
+        engine: clt_default_engine(),
+        host: "0.0.0.0",
+        port: 8000,
+        model_name: .None,
+        aliases: [],
+        debias: 1,
+        max_batch_requests: 32,
+    }
+    assert clt_parse(["serve"])? == serve
+    let ask: CliCommand = .Ask { engine: clt_default_engine(), input: "-", debias: 1, debug: false }
+    assert clt_parse(["ask", "-"])? == ask
+    let bench: CliCommand = .Bench {
+        engine: clt_default_engine(), iters: 10, warmup: 2, no_vision_bench: false,
+    }
+    assert clt_parse(["bench"])? == bench
+    let verify: CliCommand = .Verify {
+        engine: clt_default_engine(), oracle: .None, max_logit_tol: 0.25, max_prob_tol: 0.03,
+    }
+    assert clt_parse(["verify"])? == verify
+    let tune: CliCommand = .TuneGemm { device: 0, out: .None }
+    assert clt_parse(["tune-gemm"])? == tune
+}
+
+test "engine flags in both spellings" {
+    let want = EngineCliConfig {
+        model_spec: "/models/a=b",
+        device_id: -1,
+        quant: .Bf16,
+        cpu_embed_override: .Some(true),
+        load_vision: false,
+        gpu_memory_utilization: 0.45,
+        max_branch_tokens: 4096,
+        max_batch_suffix_tokens: 2048,
+        max_request_tokens: 9000,
+        prefix_cache_mb: .Some(0),
+        media_root: .Some("/media"),
+        allow_local_paths: true,
+        allow_remote_media: true,
+        max_image_bytes: 1000,
+        calibration_path: .Some("cal.json"),
+        fork_mode: .Sequential,
+    }
+    let spaced = clt_parse([
+        "bench", "--model", "/models/a=b", "--device=-1", "--quant", "bf16", "--cpu-embed", "--no-vision",
+        "--gpu-memory-utilization", "0.45", "--max-branch-tokens", "4096",
+        "--max-batch-suffix-tokens", "2048", "--max-request-tokens", "9000", "--prefix-cache-mb", "0",
+        "--media-root", "/media", "--allow-local-paths", "--allow-remote-media",
+        "--max-image-bytes", "1000", "--calibration", "cal.json", "--fork-mode", "sequential",
+    ])?
+    assert clt_engine(spaced) == want
+    let joined = clt_parse([
+        "verify", "--model=/models/a=b", "--device=-1", "--quant=bf16", "--cpu-embed", "--no-vision",
+        "--gpu-memory-utilization=0.45", "--max-branch-tokens=4096",
+        "--max-batch-suffix-tokens=2048", "--max-request-tokens=9000", "--prefix-cache-mb=0",
+        "--media-root=/media", "--allow-local-paths", "--allow-remote-media",
+        "--max-image-bytes=1000", "--calibration=cal.json", "--fork-mode=sequential",
+    ])?
+    assert clt_engine(joined) == want
+}
+
+test "each subcommand's own flags" {
+    let serve: CliCommand = .Serve {
+        engine: clt_default_engine(),
+        host: "127.0.0.1",
+        port: 65_535,
+        model_name: .Some("m"),
+        aliases: [],
+        debias: 4,
+        max_batch_requests: 8,
+    }
+    assert clt_parse([
+        "serve", "--host", "127.0.0.1", "--port=65535", "--model-name", "m", "--debias", "4",
+        "--max-batch-requests=8",
+    ])? == serve
+    let ask: CliCommand = .Ask { engine: clt_default_engine(), input: "r.json", debias: 3, debug: true }
+    assert clt_parse(["ask", "--debug", "r.json", "--debias=3"])? == ask
+    let bench: CliCommand = .Bench {
+        engine: clt_default_engine(), iters: 5, warmup: 0, no_vision_bench: true,
+    }
+    assert clt_parse(["bench", "--iters", "5", "--warmup=0", "--no-vision-bench"])? == bench
+    let verify: CliCommand = .Verify {
+        engine: clt_default_engine(), oracle: .Some("o.json"), max_logit_tol: 0.5, max_prob_tol: 0.1,
+    }
+    assert clt_parse(["verify", "--oracle", "o.json", "--max-logit-tol=0.5", "--max-prob-tol", "0.1"])? == verify
+    let tune: CliCommand = .TuneGemm { device: 2, out: .Some("t.json") }
+    assert clt_parse(["tune-gemm", "--device", "2", "--out=t.json"])? == tune
+}
+
+test "batch suffix tokens follow the branch limit and stay at least 64" {
+    assert clt_engine(clt_parse(["bench", "--max-branch-tokens", "1000"])?).max_batch_suffix_tokens == 1000
+    assert clt_engine(clt_parse(["bench", "--max-branch-tokens", "10"])?).max_batch_suffix_tokens == 64
+    assert clt_engine(clt_parse(["bench", "--max-batch-suffix-tokens", "1"])?).max_batch_suffix_tokens == 64
+    // An explicit value may exceed the branch limit.
+    assert clt_engine(clt_parse(["bench", "--max-branch-tokens=100", "--max-batch-suffix-tokens=500"])?)
+        .max_batch_suffix_tokens == 500
+}
+
+/// Every variable `serve` reads.
+priv fn clt_full_env() -> Map<str, str> {
+    let env: Map<str, str> = Map.new()
+    env.insert("TUSK_MODEL", "env-model")
+    env.insert("TUSK_DEVICE", "3")
+    env.insert("TUSK_QUANT", "fp8")
+    env.insert("TUSK_GPU_MEMORY_UTILIZATION", "0.5")
+    env.insert("TUSK_MAX_BRANCH_TOKENS", "2000")
+    env.insert("TUSK_MAX_BATCH_SUFFIX_TOKENS", "300")
+    env.insert("TUSK_MAX_REQUEST_TOKENS", "4000")
+    env.insert("TUSK_PREFIX_CACHE_MB", "128")
+    env.insert("TUSK_MEDIA_ROOT", "/env-media")
+    env.insert("TUSK_ALLOW_REMOTE_MEDIA", "true")
+    env.insert("TUSK_MAX_IMAGE_BYTES", "77")
+    env.insert("TUSK_CALIBRATION", "env-cal.json")
+    env.insert("TUSK_FORK_MODE", "batched")
+    env.insert("TUSK_HOST", "::1")
+    env.insert("TUSK_PORT", "9001")
+    env.insert("TUSK_MODEL_NAME", "env-name")
+    env.insert("TUSK_DEBIAS", "5")
+    env.insert("TUSK_MAX_BATCH_REQUESTS", "6")
+    env
+}
+
+priv fn clt_env_engine() -> EngineCliConfig {
+    EngineCliConfig {
+        model_spec: "env-model",
+        device_id: 3,
+        quant: .Fp8,
+        cpu_embed_override: .None,
+        load_vision: true,
+        gpu_memory_utilization: 0.5,
+        max_branch_tokens: 2000,
+        max_batch_suffix_tokens: 300,
+        max_request_tokens: 4000,
+        prefix_cache_mb: .Some(128),
+        media_root: .Some("/env-media"),
+        allow_local_paths: false,
+        allow_remote_media: true,
+        max_image_bytes: 77,
+        calibration_path: .Some("env-cal.json"),
+        fork_mode: .Batched,
+    }
+}
+
+test "every variable supplies a default" {
+    let serve: CliCommand = .Serve {
+        engine: clt_env_engine(),
+        host: "::1",
+        port: 9001,
+        model_name: .Some("env-name"),
+        aliases: [],
+        debias: 5,
+        max_batch_requests: 6,
+    }
+    assert parse_cli_with_env(["serve"], clt_full_env())? == serve
+    // Only `serve` reads TUSK_DEBIAS.
+    let ask: CliCommand = .Ask { engine: clt_env_engine(), input: "-", debias: 1, debug: false }
+    assert parse_cli_with_env(["ask", "-"], clt_full_env())? == ask
+    let tune: CliCommand = .TuneGemm { device: 3, out: .None }
+    assert parse_cli_with_env(["tune-gemm"], clt_full_env())? == tune
+}
+
+test "flags override variables" {
+    let serve: CliCommand = .Serve {
+        engine: clt_default_engine(),
+        host: "h",
+        port: 1,
+        model_name: .Some("n"),
+        aliases: [],
+        debias: 2,
+        max_batch_requests: 3,
+    }
+    let env = clt_full_env()
+    let _ = env.remove("TUSK_PREFIX_CACHE_MB")
+    let _ = env.remove("TUSK_MEDIA_ROOT")
+    let _ = env.remove("TUSK_CALIBRATION")
+    env.insert("TUSK_ALLOW_REMOTE_MEDIA", "false")
+    // An overridden variable is not even parsed.
+    env.insert("TUSK_PORT", "bad")
+    assert parse_cli_with_env([
+        "serve", "--model", "baselabs/elephant-1", "--device", "0", "--quant", "int8",
+        "--gpu-memory-utilization", "0.9", "--max-branch-tokens", "16384",
+        "--max-batch-suffix-tokens", "8192", "--max-request-tokens", "65536",
+        "--max-image-bytes", "33554432", "--fork-mode", "auto", "--host", "h", "--port", "1",
+        "--model-name", "n", "--debias", "2", "--max-batch-requests", "3",
+    ], env)? == serve
+    let set = clt_with(["bench", "--allow-remote-media"], "TUSK_ALLOW_REMOTE_MEDIA", "false")?
+    assert clt_engine(set).allow_remote_media
+    let media = clt_with(["bench", "--media-root=/flag"], "TUSK_MEDIA_ROOT", "/env")?
+    assert clt_engine(media).media_root == .Some("/flag")
+}
+
+test "bad variables are refused by name" {
+    assert clt_env_refusal("TUSK_PORT", "70000") == "invalid value '70000' for TUSK_PORT: expected a port in 0..=65535"
+    assert clt_env_refusal("TUSK_QUANT", "INT8") == "invalid value 'INT8' for TUSK_QUANT: expected fp8, int8 or bf16"
+    assert clt_env_refusal("TUSK_ALLOW_REMOTE_MEDIA", "maybe")
+        == "invalid value 'maybe' for TUSK_ALLOW_REMOTE_MEDIA: expected true or false"
+    assert clt_env_refusal("TUSK_MEDIA_ROOT", "") == "invalid value '' for TUSK_MEDIA_ROOT: expected a path"
+}
+
+test "parse_cli reads the process environment" {
+    provide { std.sys.Host } {
+        let .TuneGemm { device, out } = parse_cli(["tune-gemm", "--device", "7", "--out", "x"])? else {
+            fail CliError { msg: "not tune-gemm" }
+        }
+        assert device == 7
+        assert out == .Some("x")
+    }
+}
+
+test "embedding placement" {
+    assert clt_engine(clt_parse(["serve", "--cpu-embed"])?).cpu_embed_override == .Some(true)
+    assert clt_engine(clt_parse(["serve", "--gpu-embed"])?).cpu_embed_override == .Some(false)
+    assert clt_refusal(["serve", "--cpu-embed", "--gpu-embed"]).msg == "--cpu-embed cannot be used with --gpu-embed"
+    assert clt_refusal(["ask", "-", "--gpu-embed", "--cpu-embed"]).msg
+        == "--cpu-embed cannot be used with --gpu-embed"
+}
+
+test "aliases repeat and split on commas" {
+    let .Serve { aliases, .. } = clt_parse(["serve", "--alias", "a,b", "--alias=c", "--alias", "d"])? else {
+        fail CliError { msg: "not serve" }
+    }
+    let want: Vec<str> = ["a", "b", "c", "d"]
+    assert aliases == want
+    assert clt_refusal(["bench", "--alias", "a"]).msg == "unexpected argument '--alias'"
+}
+
+test "malformed arguments are refused" {
+    assert clt_refusal(["fly"]).msg == "unrecognized subcommand 'fly'"
+    assert clt_refusal(["--model", "x", "serve"]).msg == "unexpected argument '--model'"
+    assert clt_refusal(["serve", "--nope"]).msg == "unexpected argument '--nope'"
+    assert clt_refusal(["serve", "--nope=1"]).msg == "unexpected argument '--nope'"
+    assert clt_refusal(["serve", "-p", "1"]).msg == "unexpected argument '-p'"
+    assert clt_refusal(["serve", "extra"]).msg == "unexpected argument 'extra'"
+    assert clt_refusal(["serve", "--debug"]).msg == "unexpected argument '--debug'"
+    assert clt_refusal(["tune-gemm", "--model", "x"]).msg == "unexpected argument '--model'"
+    assert clt_refusal(["ask"]).msg == "ask needs INPUT: a request file, or '-' for stdin"
+    assert clt_refusal(["ask", "a", "b"]).msg == "unexpected argument 'b'"
+    assert clt_refusal(["serve", "--port"]).msg.starts_with("--port needs a value")
+    assert clt_refusal(["serve", "--host", "--port", "1"]).msg.starts_with("--host needs a value")
+    assert clt_refusal(["serve", "--no-vision=true"]).msg == "--no-vision does not take a value"
+    assert clt_refusal(["serve", "--port", "1", "--port=2"]).msg == "--port was given more than once"
+    assert clt_refusal(["serve", "--no-vision", "--no-vision"]).msg == "--no-vision was given more than once"
+}
+
+test "malformed values are refused" {
+    assert clt_refusal(["serve", "--port", "65536"]).msg
+        == "invalid value '65536' for --port: expected a port in 0..=65535"
+    assert clt_refusal(["serve", "--device=2147483648"]).msg
+        == "invalid value '2147483648' for --device: expected a 32-bit integer"
+    assert clt_refusal(["bench", "--iters=-1"]).msg
+        == "invalid value '-1' for --iters: expected a non-negative integer"
+    assert clt_refusal(["bench", "--iters="]).msg == "invalid value '' for --iters: expected a non-negative integer"
+    assert clt_refusal(["verify", "--max-prob-tol", "x"]).msg == "invalid value 'x' for --max-prob-tol: expected a number"
+    assert clt_refusal(["verify", "--oracle="]).msg == "invalid value '' for --oracle: expected a path"
+    assert clt_refusal(["serve", "--fork-mode", "both"]).msg
+        == "invalid value 'both' for --fork-mode: expected auto, batched or sequential"
+}
+
+test "double dash ends the flags" {
+    let ask: CliCommand = .Ask { engine: clt_default_engine(), input: "--debug", debias: 1, debug: false }
+    assert clt_parse(["ask", "--", "--debug"])? == ask
+}
+
+test "help and version" {
+    let help = CliError { msg: "", show_help: true }
+    let version = CliError { msg: "", show_version: true }
+    for flag in ["-h", "--help"] {
+        assert clt_refusal([flag.clone()]) == help
+        // Help wins over the missing INPUT.
+        assert clt_refusal(["ask", flag.clone()]) == help
+    }
+    assert clt_refusal(["help"]) == help
+    for flag in ["-V", "--version"] {
+        assert clt_refusal([flag.clone()]) == version
+        assert clt_refusal(["serve", flag.clone()]) == version
+    }
+    assert clt_refusal([]) == CliError { msg: "a subcommand is required", show_help: true }
+}
+
+test "usage names every variable, flag and subcommand" {
+    let usage = cli_usage()
+    assert usage.starts_with("tusk $TUSK_VERSION\n")
+    assert usage.ends_with("Print version\n")
+    for name in CLI_ENV_VARS { assert usage.contains(name) }
+    for name in ENGINE_SWITCHES { assert usage.contains("  $name ") }
+    for name in ENGINE_OPTIONS { assert usage.contains("  $name <") }
+    for command in ["serve", "ask", "bench", "verify", "tune-gemm"] {
+        assert usage.contains("\n  $command ")
+        let .Some(shape) = cli_shape(command) else { fail NotFound {} }
+        for name in shape.switches { assert usage.contains("  $name ") }
+        for name in shape.options { assert usage.contains("  $name <") }
+    }
+}

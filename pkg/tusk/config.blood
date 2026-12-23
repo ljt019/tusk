@@ -1,0 +1,566 @@
+namespace tusk
+
+/// Why a model directory could not be used.
+pub struct ConfigError {
+    pub why: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum LayerType {
+    LinearAttention
+    FullAttention
+}
+
+@derive(Copy, Eq, Show)
+pub enum FullAttentionMode {
+    BlockBidirectional
+    Causal
+}
+
+pub struct RopeParameters {
+    pub mrope_interleaved: bool
+    pub mrope_section: [u64; 3]
+    pub partial_rotary_factor: f32
+    pub rope_theta: f64
+    pub rope_type: str
+}
+
+pub struct TextConfig {
+    pub hidden_size: u64
+    pub intermediate_size: u64
+    pub num_hidden_layers: u64
+    pub num_attention_heads: u64
+    pub num_key_value_heads: u64
+    pub head_dim: u64
+    pub vocab_size: u64
+    pub rms_norm_eps: f32
+    pub layer_types: Vec<LayerType>
+    pub linear_conv_kernel_dim: u64
+    pub linear_key_head_dim: u64
+    pub linear_num_key_heads: u64
+    pub linear_value_head_dim: u64
+    pub linear_num_value_heads: u64
+    pub attn_output_gate: bool
+    pub attention_bias: bool
+    pub partial_rotary_factor: f32
+    pub rope_parameters: RopeParameters
+    pub eos_token_id: u32
+    pub max_position_embeddings: u64
+}
+
+/// How many dimensions of each full-attention head are rotated.
+pub fn TextConfig.rotary_dim(c: TextConfig) -> u64 {
+    (c.head_dim.to_f32() * c.rope_parameters.partial_rotary_factor).round().to_u64()
+}
+
+pub fn TextConfig.num_full_attention_layers(c: TextConfig) -> u64 {
+    c.layer_types.count { t => t == LayerType.FullAttention }
+}
+
+pub fn TextConfig.num_linear_attention_layers(c: TextConfig) -> u64 {
+    c.layer_types.count { t => t == LayerType.LinearAttention }
+}
+
+pub fn TextConfig.gdn_key_dim(c: TextConfig) -> u64 { c.linear_num_key_heads * c.linear_key_head_dim }
+
+pub fn TextConfig.gdn_value_dim(c: TextConfig) -> u64 {
+    c.linear_num_value_heads * c.linear_value_head_dim
+}
+
+/// Channels of the linear-attention convolution: queries, keys and values.
+pub fn TextConfig.gdn_conv_dim(c: TextConfig) -> u64 { c.gdn_key_dim() * 2 + c.gdn_value_dim() }
+
+pub struct VisionRopeParameters {
+    pub rope_theta: f64 = 10_000.0
+    pub rope_type: str = "axial"
+}
+
+pub struct VisionConfig {
+    pub depth: u64
+    pub hidden_size: u64
+    pub intermediate_size: u64
+    pub num_heads: u64
+    pub in_channels: u64
+    pub patch_size: u64
+    pub temporal_patch_size: u64
+    pub spatial_merge_size: u64
+    pub num_position_embeddings: u64
+    pub out_hidden_size: u64
+    pub rope_parameters: VisionRopeParameters
+}
+
+pub fn VisionConfig.head_dim(c: VisionConfig) -> u64 { c.hidden_size / c.num_heads }
+
+pub fn VisionConfig.num_grid_per_side(c: VisionConfig) -> u64 {
+    c.num_position_embeddings.to_f64().sqrt().round().to_u64()
+}
+
+pub fn VisionConfig.patch_input_dim(c: VisionConfig) -> u64 {
+    c.in_channels * c.temporal_patch_size * c.patch_size * c.patch_size
+}
+
+pub fn VisionConfig.merger_in_dim(c: VisionConfig) -> u64 {
+    c.hidden_size * c.spatial_merge_size * c.spatial_merge_size
+}
+
+/// Pixel-count bounds that the processor resizes to.
+@derive(Copy, Eq)
+pub struct ImageProcessorSize {
+    pub shortest_edge: u64 = 65_536
+    pub longest_edge: u64 = 16_777_216
+}
+
+@derive(Copy)
+pub struct ImageProcessorConfig {
+    pub image_mean: [f32; 3] = [0.5, 0.5, 0.5]
+    pub image_std: [f32; 3] = [0.5, 0.5, 0.5]
+    pub patch_size: u64 = 16
+    pub merge_size: u64 = 2
+    pub temporal_patch_size: u64 = 2
+    pub size: ImageProcessorSize = ImageProcessorSize {}
+}
+
+/// The `video_processor` section of `processor_config.json` (transformers' Qwen3VLVideoProcessor).
+pub struct VideoProcessorConfig {
+    pub image_mean: [f32; 3] = [0.5, 0.5, 0.5]
+    pub image_std: [f32; 3] = [0.5, 0.5, 0.5]
+    pub patch_size: u64 = 16
+    pub merge_size: u64 = 2
+    pub temporal_patch_size: u64 = 2
+    pub size: ImageProcessorSize = ImageProcessorSize { shortest_edge: 4096, longest_edge: 25_165_824 }
+    /// Per-frame cap in merged vision tokens, applied with `cap_pixels_per_frame` (qev sets it).
+    pub max_video_tokens: u64 = 768
+}
+
+pub struct CalibrationConfig {
+    /// By question kind (`"choice"`) or kind and option count (`"choice:4"`).
+    pub temperatures: Map<str, f64>
+    /// The file the temperatures came from, or `"none"`.
+    pub source: str
+    /// Prompt version the temperatures were fitted against (written by qev's `Calibration.save`).
+    pub prompt_version: Option<str>
+}
+
+pub struct ModelConfig {
+    pub model_dir: str
+    pub model_type: str
+    pub text: TextConfig
+    pub vision: Option<VisionConfig>
+    pub image_processor: ImageProcessorConfig
+    pub video_processor: VideoProcessorConfig
+    pub image_token_id: u32
+    pub video_token_id: u32
+    pub vision_start_token_id: u32
+    pub vision_end_token_id: u32
+    pub full_attention_mode: FullAttentionMode
+    pub n_slots: u64
+    pub calibration: CalibrationConfig
+}
+
+/// Video frames per temporal patch that the vision kernels are built for.
+const CONFIG_VIDEO_TEMPORAL_PATCH: u64 = 2
+
+/// Loads a qev `calibration.json` (`{"temperatures": {"kind" | "kind:K": T}, ...}`), warning on
+/// stderr when it was fitted for another prompt version.
+pub fn CalibrationConfig.load(
+    path: str,
+) -> CalibrationConfig needs { std.sys.Fs, std.sys.Stdio } fails { ConfigError } {
+    let json = read_config_file(path)?
+    let c = match move (try parse_calibration(json, path)) {
+        .Ok(c) => c,
+        .Err(e) => fail unparsed(path, e),
+    }
+    for t in c.temperatures.values_view() {
+        if !(t.is_finite() && t > 0.0) {
+            fail ConfigError { why: "calibration $path: every temperature must be a positive number, got $t" }
+        }
+    }
+    if c.prompt_version is .Some(v) && v != PROMPT_VERSION {
+        std.sys.Stdio.eprintln(
+            "warning: calibration $path was fitted for prompt version $v, but tusk renders $PROMPT_VERSION"
+        )
+    }
+    c
+}
+
+priv fn parse_calibration(json: str, path: str) -> CalibrationConfig fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let temperatures: Map<str, f64> = Map.new()
+    if root.opt_field("temperatures")? is .Some(fields) {
+        while fields.next_field()? is .Some(f) { temperatures.insert(f.key_str()?, f.value.as_f64()?) }
+    }
+    CalibrationConfig { temperatures, source: path.clone(), prompt_version: root.opt_str("prompt_version")? }
+}
+
+/// No calibration: every temperature is 1.
+pub fn CalibrationConfig.none() -> CalibrationConfig {
+    CalibrationConfig { temperatures: Map.new(), source: "none", prompt_version: .None }
+}
+
+/// The temperature for questions of `kind` with `k` options.
+pub fn CalibrationConfig.temperature(c: CalibrationConfig, kind: str, k: u64) -> f64 {
+    c.temperatures.get_cloned("$kind:$k") ?? c.temperatures.get_cloned(kind) ?? 1.0
+}
+
+/// How answers are read out and which full-attention mask the model was trained with.
+priv struct ReadoutConfig {
+    readout: str = "slot_lm"
+    n_slots: u64 = 256
+    mode: FullAttentionMode = .Causal
+}
+
+/// Loads the model at `spec`, a local directory or a cached HuggingFace repo id, refusing one
+/// that the kernels do not support.
+pub fn ModelConfig.load(
+    spec: str,
+) -> ModelConfig needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ConfigError } {
+    let dir = resolve_model_dir(spec)?
+    let path = std.path.join(dir, "config.json")
+    let json = read_config_file(path)?
+    let root = std.json.Cursor.new(json)
+    let model_type = match move (try read_model_type(root)) {
+        .Ok(name) => name,
+        .Err(e) => fail unparsed(path, e),
+    }
+    if model_type != "qwen3_5" {
+        fail ConfigError {
+            why: "tusk is built for qwen3_5 (baselabs/elephant-1), got model_type=$model_type"
+        }
+    }
+    let config = match move (try parse_model_config(root, dir, model_type)) {
+        .Ok(config) => config,
+        .Err(e) => fail unparsed(path, e),
+    }
+    let layers = config.text.layer_types.len()
+    if layers != config.text.num_hidden_layers {
+        fail ConfigError {
+            why: "layer_types len $layers != num_hidden_layers ${config.text.num_hidden_layers}"
+        }
+    }
+
+    // Always read from the resolved directory; qev falls back to defaults when given a Hub id.
+    let readout = load_readout(root, path, std.path.join(dir, "readout.json"))?
+    if readout.readout != "slot_lm" {
+        fail ConfigError { why: "tusk supports slot_lm readout (elephant-1), got ${readout.readout}" }
+    }
+    config.full_attention_mode = readout.mode
+    config.n_slots = readout.n_slots
+
+    load_processors(mut config, std.path.join(dir, "processor_config.json"))?
+    let calibration = std.path.join(dir, "calibration.json")
+    if path_kind(calibration) is .Some(_) { config.calibration = CalibrationConfig.load(calibration)? }
+    check_supported(config)?
+    config
+}
+
+/// Refuses geometry that the kernels hard-code differently.
+priv fn check_supported(c: ModelConfig) fails { ConfigError } {
+    let video_patch = c.video_processor.temporal_patch_size
+    if video_patch != CONFIG_VIDEO_TEMPORAL_PATCH {
+        fail ConfigError {
+            why: "unsupported video temporal_patch_size $video_patch (tusk requires $CONFIG_VIDEO_TEMPORAL_PATCH)"
+        }
+    }
+    if !c.text.rope_parameters.mrope_interleaved {
+        fail ConfigError {
+            why: "mrope_interleaved=false is not supported; tusk kernels require Qwen3.5 interleaved M-RoPE"
+        }
+    }
+    if c.text.head_dim != 256 {
+        fail ConfigError {
+            why: "unsupported full-attention head_dim=${c.text.head_dim} (tusk attention kernels require 256)"
+        }
+    }
+    let (k_dim, v_dim) = (c.text.linear_key_head_dim, c.text.linear_value_head_dim)
+    let conv_k = c.text.linear_conv_kernel_dim
+    if k_dim != 128 || v_dim != 128 || conv_k != 4 {
+        fail ConfigError {
+            why: "unsupported GDN geometry (k_dim=$k_dim, v_dim=$v_dim, conv_k=$conv_k); tusk requires (128, 128, 4)"
+        }
+    }
+}
+
+priv fn unparsed(path: str, e: std.json.Bad) -> ConfigError {
+    ConfigError { why: "failed to parse $path: ${e.format()}" }
+}
+
+priv fn read_config_file(path: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail ConfigError { why: "failed to read $path: $kind" }
+        std.Malformed { .. } => fail ConfigError { why: "failed to read $path: not UTF-8" }
+    }
+}
+
+priv fn read_model_type(root: std.json.Cursor) -> str fails { std.json.Bad } {
+    root.field("model_type")?.as_str()?
+}
+
+/// `config.json` with the defaults of everything that the other files decide.
+priv fn parse_model_config(
+    root: std.json.Cursor, dir: str, model_type: str,
+) -> ModelConfig fails { std.json.Bad } {
+    let vision: Option<VisionConfig> = .None
+    let image_processor = ImageProcessorConfig {}
+    if root.opt_field("vision_config")? is .Some(v) {
+        let c = parse_vision_config(v)?
+        image_processor = ImageProcessorConfig {
+            patch_size: c.patch_size
+            merge_size: c.spatial_merge_size
+            temporal_patch_size: c.temporal_patch_size
+        }
+        vision = .Some(c)
+    }
+    ModelConfig {
+        model_dir: dir.clone()
+        model_type: model_type.clone()
+        text: parse_text_config(root.field("text_config")?)?
+        vision
+        image_processor
+        video_processor: VideoProcessorConfig {}
+        image_token_id: token_id_or(root, "image_token_id", 248_056)?
+        video_token_id: token_id_or(root, "video_token_id", 248_057)?
+        vision_start_token_id: token_id_or(root, "vision_start_token_id", 248_053)?
+        vision_end_token_id: token_id_or(root, "vision_end_token_id", 248_054)?
+        full_attention_mode: .Causal
+        n_slots: 256
+        calibration: CalibrationConfig.none()
+    }
+}
+
+priv fn token_id_or(c: std.json.Cursor, key: str, fallback: u32) -> u32 fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(id) { id.decode()? } else { fallback }
+}
+
+priv fn read_f32_or(c: std.json.Cursor, key: str, fallback: f32) -> f32 fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(x) { x.decode()? } else { fallback }
+}
+
+priv fn read_u64(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } { c.field(key)?.as_u64()? }
+
+priv fn parse_text_config(c: std.json.Cursor) -> TextConfig fails { std.json.Bad } {
+    let layer_types: Vec<LayerType> = []
+    let names = c.field("layer_types")?
+    while names.next_elem()? is .Some(name) {
+        let kind: LayerType = match name.as_str()? {
+            "linear_attention" => .LinearAttention,
+            "full_attention" => .FullAttention,
+            _ => fail std.json.Bad {
+                at: name.offset()
+                field: .Some("layer_types")
+                expected: "linear_attention or full_attention"
+                found: .Str
+            },
+        }
+        layer_types.push(kind)
+    }
+    let rope = c.field("rope_parameters")?
+    TextConfig {
+        hidden_size: read_u64(c, "hidden_size")?
+        intermediate_size: read_u64(c, "intermediate_size")?
+        num_hidden_layers: read_u64(c, "num_hidden_layers")?
+        num_attention_heads: read_u64(c, "num_attention_heads")?
+        num_key_value_heads: read_u64(c, "num_key_value_heads")?
+        head_dim: read_u64(c, "head_dim")?
+        vocab_size: read_u64(c, "vocab_size")?
+        rms_norm_eps: c.field("rms_norm_eps")?.decode()?
+        layer_types
+        linear_conv_kernel_dim: read_u64(c, "linear_conv_kernel_dim")?
+        linear_key_head_dim: read_u64(c, "linear_key_head_dim")?
+        linear_num_key_heads: read_u64(c, "linear_num_key_heads")?
+        linear_value_head_dim: read_u64(c, "linear_value_head_dim")?
+        linear_num_value_heads: read_u64(c, "linear_num_value_heads")?
+        attn_output_gate: c.bool_or("attn_output_gate", true)?
+        attention_bias: c.bool_or("attention_bias", false)?
+        partial_rotary_factor: read_f32_or(c, "partial_rotary_factor", 0.25)?
+        rope_parameters: RopeParameters {
+            mrope_interleaved: rope.bool_or("mrope_interleaved", true)?
+            mrope_section: read_mrope_section(rope)?
+            partial_rotary_factor: read_f32_or(rope, "partial_rotary_factor", 0.25)?
+            rope_theta: rope.f64_or("rope_theta", 10_000_000.0)?
+            rope_type: rope.str_or("rope_type", "default")?
+        }
+        eos_token_id: token_id_or(c, "eos_token_id", 248_044)?
+        max_position_embeddings: c.u64_or("max_position_embeddings", 262_144)?
+    }
+}
+
+priv fn not_a_triple(c: std.json.Cursor, key: str) -> std.json.Bad {
+    std.json.Bad { at: c.offset(), field: .Some(key.clone()), expected: "3 numbers", found: .OpenList }
+}
+
+priv fn read_mrope_section(rope: std.json.Cursor) -> [u64; 3] fails { std.json.Bad } {
+    let .Some(field) = rope.opt_field("mrope_section")? else { return [11, 11, 10] }
+    let v: Vec<u64> = field.decode()?
+    if v.len() != 3 { fail not_a_triple(field, "mrope_section") }
+    [v[0], v[1], v[2]]
+}
+
+priv fn read_channels(c: std.json.Cursor, key: str) -> [f32; 3] fails { std.json.Bad } {
+    let .Some(field) = c.opt_field(key)? else { return [0.5, 0.5, 0.5] }
+    let v: Vec<f32> = field.decode()?
+    if v.len() != 3 { fail not_a_triple(field, key) }
+    [v[0], v[1], v[2]]
+}
+
+priv fn parse_vision_config(c: std.json.Cursor) -> VisionConfig fails { std.json.Bad } {
+    let rope = VisionRopeParameters {}
+    if c.opt_field("rope_parameters")? is .Some(r) {
+        rope.rope_theta = r.f64_or("rope_theta", rope.rope_theta)?
+        rope.rope_type = r.str_or("rope_type", "axial")?
+    }
+    VisionConfig {
+        depth: read_u64(c, "depth")?
+        hidden_size: read_u64(c, "hidden_size")?
+        intermediate_size: read_u64(c, "intermediate_size")?
+        num_heads: read_u64(c, "num_heads")?
+        in_channels: read_u64(c, "in_channels")?
+        patch_size: read_u64(c, "patch_size")?
+        temporal_patch_size: read_u64(c, "temporal_patch_size")?
+        spatial_merge_size: read_u64(c, "spatial_merge_size")?
+        num_position_embeddings: read_u64(c, "num_position_embeddings")?
+        out_hidden_size: read_u64(c, "out_hidden_size")?
+        rope_parameters: rope
+    }
+}
+
+/// `modeling_overrides` of `config.json` decides the attention mode; `readout.json` wins on the
+/// readout itself, and decides everything when there are no overrides.
+priv fn load_readout(
+    root: std.json.Cursor, config_path: str, readout_path: str,
+) -> ReadoutConfig needs { std.sys.Fs } fails { ConfigError } {
+    let r = ReadoutConfig {}
+    let has_overrides = match move (try read_overrides(root, mut r)) {
+        .Ok(masks) => {
+            if masks is .Some(m) {
+                r.mode = match m.0 {
+                    "block_bidirectional" => .BlockBidirectional,
+                    "causal" => .Causal,
+                    _ => fail ConfigError {
+                        why: "unsupported modeling_overrides.attention.full_attention=${m.0}"
+                    },
+                }
+                if m.1 != "causal" {
+                    fail ConfigError { why: "unsupported linear_attention mask ${m.1} (expected causal)" }
+                }
+            }
+            masks.is_some()
+        }
+        .Err(e) => fail unparsed(config_path, e),
+    }
+    if path_kind(readout_path) is .Some(_) {
+        let json = read_config_file(readout_path)?
+        if (try read_readout(json, !has_overrides, mut r)) is .Err(e) { fail unparsed(readout_path, e) }
+    }
+    r
+}
+
+/// Reads `modeling_overrides` into `r`, returning its full- and linear-attention masks.
+priv fn read_overrides(
+    root: std.json.Cursor, mut r: ReadoutConfig,
+) -> Option<(str, str)> fails { std.json.Bad } {
+    let .Some(overrides) = root.opt_field("modeling_overrides")? else { return .None }
+    let attention = overrides.field("attention")?
+    r.readout = overrides.str_or("readout", "slot_lm")?
+    r.n_slots = overrides.u64_or("n_slots", 256)?
+    .Some((attention.field("full_attention")?.as_str()?, attention.str_or("linear_attention", "causal")?))
+}
+
+priv fn read_readout(json: str, sets_mode: bool, mut r: ReadoutConfig) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    r.readout = root.str_or("readout", "slot_lm")?
+    r.n_slots = root.u64_or("n_slots", 256)?
+    let attention = root.str_or("attention", "causal")?
+    if sets_mode && (attention == "noncausal" || attention == "block_bidirectional") {
+        r.mode = .BlockBidirectional
+    }
+}
+
+/// Reads `processor_config.json` into `config` when it exists.
+priv fn load_processors(
+    mut config: ModelConfig, path: str,
+) needs { std.sys.Fs } fails { ConfigError } {
+    if path_kind(path) is .None { return }
+    let json = read_config_file(path)?
+    if (try parse_processors(json, mut config)) is .Err(e) { fail unparsed(path, e) }
+}
+
+priv fn parse_processors(json: str, mut config: ModelConfig) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let image = root.field("image_processor")?
+    config.image_processor = ImageProcessorConfig {
+        image_mean: read_channels(image, "image_mean")?
+        image_std: read_channels(image, "image_std")?
+        patch_size: image.u64_or("patch_size", 16)?
+        merge_size: image.u64_or("merge_size", 2)?
+        temporal_patch_size: image.u64_or("temporal_patch_size", 2)?
+        size: read_size(image, ImageProcessorSize {})?
+    }
+    if root.opt_field("video_processor")? is .Some(video) {
+        let defaults = VideoProcessorConfig {}
+        config.video_processor = VideoProcessorConfig {
+            image_mean: read_channels(video, "image_mean")?
+            image_std: read_channels(video, "image_std")?
+            patch_size: video.u64_or("patch_size", 16)?
+            merge_size: video.u64_or("merge_size", 2)?
+            temporal_patch_size: video.u64_or("temporal_patch_size", 2)?
+            size: read_size(video, defaults.size)?
+            max_video_tokens: video.u64_or("max_video_tokens", defaults.max_video_tokens)?
+        }
+    }
+}
+
+/// `size` of a processor, or `absent` without one. An edge left out of a given `size` takes the
+/// image default even for video, as in the Rust engine.
+priv fn read_size(
+    c: std.json.Cursor, absent: ImageProcessorSize,
+) -> ImageProcessorSize fails { std.json.Bad } {
+    let .Some(size) = c.opt_field("size")? else { return absent }
+    let edges = ImageProcessorSize {}
+    ImageProcessorSize {
+        shortest_edge: size.u64_or("shortest_edge", edges.shortest_edge)?
+        longest_edge: size.u64_or("longest_edge", edges.longest_edge)?
+    }
+}
+
+/// What stands at `path`, following links, or `.None` when nothing readable does.
+priv fn path_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind) } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } { path_kind(path) is .Some(.Dir) }
+
+/// The local directory `spec`, or the snapshot of the HuggingFace repo `spec` (`org/repo`) cached
+/// in `$HF_HUB_CACHE`, `$HF_HOME/hub` or `~/.cache/huggingface/hub`: the one `refs/main` names,
+/// else the last by name.
+pub fn resolve_model_dir(
+    spec: str,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    if is_directory(spec) { return spec.clone() }
+    let hub = if std.sys.Env.var("HF_HUB_CACHE") is .Some(cache) {
+        cache
+    } else if std.sys.Env.var("HF_HOME") is .Some(home) {
+        std.path.join(home, "hub")
+    } else if std.sys.Env.var("HOME") is .Some(home) {
+        std.path.join(home, ".cache/huggingface/hub")
+    } else {
+        fail ConfigError { why: "cannot resolve HF cache directory for $spec" }
+    }
+    let repo = std.path.join(hub, "models--${spec.replace("/", "--")}")
+    let snapshots = std.path.join(repo, "snapshots")
+    let main_ref = std.path.join(repo, "refs/main")
+    if path_kind(main_ref) is .Some(_) {
+        let snapshot = std.path.join(snapshots, read_config_file(main_ref)?.trim())
+        if is_directory(snapshot) { return snapshot }
+    }
+    let latest: Option<str> = .None
+    for entry in std.sys.Fs.list(snapshots) ?? [] {
+        if latest is .Some(name) && entry.name <= name { continue }
+        if is_directory(std.path.join(snapshots, entry.name)) { latest = .Some(entry.name.clone()) }
+    }
+    if latest is .Some(name) { return std.path.join(snapshots, name) }
+    fail ConfigError {
+        why: "model $spec not found locally and not cached under $repo. Run `hf download $spec` first."
+    }
+}

@@ -1,0 +1,785 @@
+namespace tusk_gpu
+
+// GEMMs through cuBLASLt with cached plans, and one shared algorithm per shape for batch
+// invariance. The quantized paths stop at a 4-byte accumulator, which the caller's own kernel
+// rescales to BF16.
+
+/// How a model's weights are stored.
+@derive(Copy, Eq)
+pub enum QuantKind {
+    Bf16
+    Fp8
+    Int8
+}
+
+/// cuBLASLt workspace. Algorithms that need more are skipped.
+pub const WORKSPACE_BYTES: u64 = 33_554_432
+
+/// Cap on the fp32/int32 accumulator. Longer calls run in row chunks.
+pub const MAX_ACC_SCRATCH_BYTES: u64 = 67_108_864
+
+// The M a BF16 or FP8 outer-vector shape's shared algorithm is chosen at. These paths are not
+// chunked, and no smaller M falls outside what was validated here.
+priv const SHARED_ALGO_M_REF: u64 = 16_384
+
+// Bits of 1.0f, the unit alpha of a CUDA_R_32F scale type.
+priv const ONE_F32_BITS: u32 = 0x3f80_0000
+
+@derive(Copy, Eq, Hash)
+priv enum PlanKind {
+    /// INT8 x INT8 -> INT32.
+    Int8
+    /// FP8 with per-row and per-column scales -> BF16.
+    Fp8OuterVec
+    /// FP8 with unit scalar scales -> FP32.
+    Fp8Scalar
+    /// BF16 x BF16 -> BF16, accumulated in FP32.
+    Bf16
+}
+
+priv fn kind_name(kind: PlanKind) -> str {
+    match kind {
+        .Int8 => "Int8",
+        .Fp8OuterVec => "Fp8OuterVec",
+        .Fp8Scalar => "Fp8Scalar",
+        .Bf16 => "Bf16",
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct PlanKey {
+    kind: PlanKind
+    m_eff: u64
+    n: u64
+    k: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SharedKey {
+    kind: PlanKind
+    n: u64
+    k: u64
+}
+
+/// The matmul descriptor and the A/B/C layouts of one `PlanKey`, as cuBLASLt handles. cuBLASLt sees
+/// the row-major problem `y[m, n] = x[m, k] . w[n, k]^T` as column-major
+/// `y^T[n, m] = w[k, n]^T . x[k, m]`.
+@derive(Copy)
+priv struct Problem {
+    desc: u64
+    a: u64
+    b: u64
+    c: u64
+}
+
+priv struct Plan {
+    problem: Problem
+    algo: Option<MatmulAlgo>
+}
+
+/// One algorithm per (kind, N, K), shared by every M.
+priv struct SharedAlgo {
+    algo: Option<MatmulAlgo>
+    fast_accum: bool
+}
+
+/// One finished chunk of a quantized GEMM: `acc[rows, n]` holds the raw row-major products of rows
+/// `m0..m0 + rows`. The accumulator is reused by the next chunk, so rescale it on the same stream.
+@derive(Copy)
+pub struct AccChunk {
+    pub acc: DeviceView
+    pub m0: u64
+    pub rows: u64
+    pub n: u64
+}
+
+/// cuBLAS and cuBLASLt state for one device: handles, plans, shared algorithms and scratch. Use it
+/// from one thread at a time, on one stream (its scratch is shared by every call).
+pub struct BlasContext {
+    /// cuBLASLt can scale FP8 rows and columns itself on this GPU and driver.
+    pub fp8_outer_vec_supported: bool
+    /// Benchmarks: skip the fused W8A8 kernel. The caller owns that kernel, so it reads this.
+    pub force_blas: bool
+    /// Also log every algorithm choice (see `take_log`).
+    pub debug: bool
+    priv lt: u64
+    priv blas: u64
+    priv pref: u64
+    priv workspace: DeviceBuf
+    // A device-resident 1.0f, the unit scale of the FP8 scalar path.
+    priv one: DeviceBuf
+    priv plans: Map<PlanKey, Plan>
+    priv shared: Map<SharedKey, SharedAlgo>
+    priv acc_i32: DeviceBuf
+    priv acc_f32: DeviceBuf
+    priv pad_x: DeviceBuf
+    priv pad_sx: DeviceBuf
+    priv pad_y: DeviceBuf
+    priv blas_stream: u64
+    priv log: Vec<str>
+}
+
+/// Fails with `what` and cuBLAS's own text unless `status` is `CUBLAS_STATUS_SUCCESS`.
+priv fn blas_check(status: i32, what: str) needs { CudaSys } fails { GpuError } {
+    if status != 0 {
+        let detail = c_text(CudaSys.cublasGetStatusString(status))
+        fail GpuError { msg: "$what: cuBLAS status $status ($detail)" }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Descriptors and algorithms
+// ---------------------------------------------------------------------------------------------
+
+/// Sets a descriptor attribute whose documented type is `bytes` wide.
+priv fn set_desc(desc: u64, attribute: i32, value: u64, bytes: u64) needs { CudaSys } fails { GpuError } {
+    let status = CudaSys.cublasLtMatmulDescSetAttribute(desc, attribute, [value], bytes)
+    if status != 0 {
+        blas_check(status, "cuBLASLt matmul descriptor attribute $attribute")?
+    }
+}
+
+priv fn set_pref(pref: u64, attribute: i32, value: u64, bytes: u64) needs { CudaSys } fails { GpuError } {
+    let status = CudaSys.cublasLtMatmulPreferenceSetAttribute(pref, attribute, [value], bytes)
+    if status != 0 {
+        blas_check(status, "cuBLASLt preference attribute $attribute")?
+    }
+}
+
+priv fn new_pref() -> u64 needs { CudaSys } fails { GpuError } {
+    let pref: u64 = 0
+    blas_check(CudaSys.cublasLtMatmulPreferenceCreate(mut pref), "cublasLtMatmulPreferenceCreate")?
+    errdefer destroy_pref(pref)
+    set_pref(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, WORKSPACE_BYTES, 8)?
+    // Ban in-place split-K, whose fp32 atomic adds land in a different order on every run.
+    let reductions = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE | CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE
+    set_pref(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, reductions.to_u64(), 4)?
+    pref
+}
+
+priv fn destroy_pref(pref: u64) needs { CudaSys } {
+    let _ = CudaSys.cublasLtMatmulPreferenceDestroy(pref)
+}
+
+priv fn destroy_lt(handle: u64) needs { CudaSys } {
+    let _ = CudaSys.cublasLtDestroy(handle)
+}
+
+priv fn destroy_blas(handle: u64) needs { CudaSys } {
+    let _ = CudaSys.cublasDestroy(handle)
+}
+
+/// A column-major matrix layout.
+priv fn new_layout(data_type: i32, rows: u64, cols: u64, ld: u64) -> u64 needs { CudaSys } fails { GpuError } {
+    let layout: u64 = 0
+    let status = CudaSys.cublasLtMatrixLayoutCreate(mut layout, data_type, rows, cols, ld.to_i64())
+    blas_check(status, "cublasLtMatrixLayoutCreate")?
+    layout
+}
+
+priv fn destroy_layout(layout: u64) needs { CudaSys } {
+    let _ = CudaSys.cublasLtMatrixLayoutDestroy(layout)
+}
+
+priv fn destroy_desc(desc: u64) needs { CudaSys } {
+    let _ = CudaSys.cublasLtMatmulDescDestroy(desc)
+}
+
+/// Builds the descriptor and layouts for `key`. `aligned` is any 16-byte aligned device address,
+/// standing in for the outer-vector scales until a call sets the real ones, and `one` is a
+/// device-resident 1.0f.
+priv fn new_problem(key: PlanKey, aligned: u64, one: u64) -> Problem needs { CudaSys } fails { GpuError } {
+    let (compute, scale, ab, c_type) = match key.kind {
+        .Int8 => (CUBLAS_COMPUTE_32I, CUDA_R_32I, CUDA_R_8I, CUDA_R_32I),
+        .Fp8OuterVec => (CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_8F_E4M3, CUDA_R_16BF),
+        .Fp8Scalar => (CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_8F_E4M3, CUDA_R_32F),
+        .Bf16 => (CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16BF, CUDA_R_16BF),
+    }
+    let desc: u64 = 0
+    blas_check(CudaSys.cublasLtMatmulDescCreate(mut desc, compute, scale), "cublasLtMatmulDescCreate")?
+    errdefer destroy_desc(desc)
+    set_desc(desc, CUBLASLT_MATMUL_DESC_TRANSA, CUBLAS_OP_T.to_u64(), 4)?
+    set_desc(desc, CUBLASLT_MATMUL_DESC_TRANSB, CUBLAS_OP_N.to_u64(), 4)?
+    if key.kind is .Fp8OuterVec {
+        set_scales(desc, CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F, aligned, aligned)?
+    }
+    if key.kind is .Fp8Scalar {
+        set_scales(desc, CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F, one, one)?
+    }
+    let a = new_layout(ab, key.k, key.n, key.k)?
+    errdefer destroy_layout(a)
+    let b = new_layout(ab, key.k, key.m_eff, key.k)?
+    errdefer destroy_layout(b)
+    let c = new_layout(c_type, key.n, key.m_eff, key.n)?
+    Problem { desc, a, b, c }
+}
+
+priv fn set_scales(desc: u64, mode: u64, a_scale: u64, b_scale: u64) needs { CudaSys } fails { GpuError } {
+    set_desc(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, mode, 4)?
+    set_desc(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, mode, 4)?
+    set_desc(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, a_scale, 8)?
+    set_desc(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, b_scale, 8)?
+}
+
+priv fn destroy_problem(p: Problem) needs { CudaSys } {
+    destroy_layout(p.a)
+    destroy_layout(p.b)
+    destroy_layout(p.c)
+    destroy_desc(p.desc)
+}
+
+/// A 4-byte configuration attribute of `algo`: its id, tile, split-K count or reduction scheme.
+priv fn algo_attr(algo: MatmulAlgo, attribute: i32) -> Option<u32> needs { CudaSys } {
+    let value: u32 = 0
+    let written: u64 = 0
+    let status = CudaSys.cublasLtMatmulAlgoConfigGetAttribute(algo, attribute, mut value, 4, mut written)
+    if status == 0 { .Some(value) } else { .None }
+}
+
+/// The first heuristic candidate that avoids in-place split-K, which is not deterministic.
+priv fn deterministic_heuristic(lt: u64, pref: u64, p: Problem) -> Option<MatmulAlgo> needs { CudaSys } {
+    let found: [HeuristicResult; 8] = [
+        HeuristicResult.zeroed(),
+        HeuristicResult.zeroed(),
+        HeuristicResult.zeroed(),
+        HeuristicResult.zeroed(),
+        HeuristicResult.zeroed(),
+        HeuristicResult.zeroed(),
+        HeuristicResult.zeroed(),
+        HeuristicResult.zeroed(),
+    ]
+    let returned: i32 = 0
+    let status = CudaSys.cublasLtMatmulAlgoGetHeuristic(lt, p.desc, p.a, p.b, p.c, p.c, pref, 8, mut found, mut returned)
+    if status != 0 || returned <= 0 {
+        return .None
+    }
+    for i in 0..std.num.min(returned.to_u64(), 8) {
+        let reduction = algo_attr(found[i].algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME)
+        if found[i].state == 0 && (reduction ?? 0) != CUBLASLT_REDUCTION_SCHEME_INPLACE {
+            return .Some(found[i].algo)
+        }
+    }
+    .None
+}
+
+/// Rows per call of a path with an accumulator: a multiple of 16 that keeps `[rows, n]` 4-byte
+/// elements within `MAX_ACC_SCRATCH_BYTES`.
+pub fn acc_chunk_rows(n: u64) -> u64 {
+    std.num.max(MAX_ACC_SCRATCH_BYTES / (n * 4) / 16 * 16, 16)
+}
+
+priv fn round_up(x: u64, multiple: u64) -> u64 {
+    (x + multiple - 1) / multiple * multiple
+}
+
+// ---------------------------------------------------------------------------------------------
+// Context
+// ---------------------------------------------------------------------------------------------
+
+pub fn BlasContext.new(rt: GpuRuntime) -> BlasContext needs { CudaSys } fails { GpuError } {
+    let own = rt.new_stream()?
+    defer own.close()
+    let workspace = alloc_zeros(rt, own, WORKSPACE_BYTES)?
+    let workspace_ptr = workspace.ptr
+    errdefer free_raw(workspace_ptr)
+    let one = upload_f32(rt, own, [1.0])?
+    let one_ptr = one.ptr
+    errdefer free_raw(one_ptr)
+    // Later calls use these on their own streams, so finish the zeroing here.
+    own.synchronize()?
+    let lt: u64 = 0
+    blas_check(CudaSys.cublasLtCreate(mut lt), "cublasLtCreate")?
+    errdefer destroy_lt(lt)
+    let blas: u64 = 0
+    blas_check(CudaSys.cublasCreate(mut blas), "cublasCreate")?
+    errdefer destroy_blas(blas)
+    let pref = new_pref()?
+    errdefer destroy_pref(pref)
+    let cx = BlasContext {
+        fp8_outer_vec_supported: false,
+        force_blas: false,
+        debug: false,
+        lt,
+        blas,
+        pref,
+        workspace,
+        one,
+        plans: Map.new(),
+        shared: Map.new(),
+        acc_i32: alloc_empty(),
+        acc_f32: alloc_empty(),
+        pad_x: alloc_empty(),
+        pad_sx: alloc_empty(),
+        pad_y: alloc_empty(),
+        blas_stream: 0,
+        log: [],
+    }
+    if rt.info.supports_native_fp8() {
+        let key = PlanKey { kind: .Fp8OuterVec, m_eff: 16, n: 4096, k: 4096 }
+        ensure_plan(mut cx, key)?
+        cx.fp8_outer_vec_supported = plan_algo(cx, key).is_some()
+    }
+    cx
+}
+
+/// Destroys every handle and frees every buffer, after waiting for work that uses them.
+pub fn BlasContext.destroy(move cx: BlasContext, rt: GpuRuntime) needs { CudaSys } {
+    let _ = CudaSys.cuCtxSetCurrent(rt.ctx)
+    let _ = CudaSys.cuCtxSynchronize()
+    for plan in cx.plans.values_view() {
+        destroy_problem(plan.problem)
+    }
+    destroy_pref(cx.pref)
+    destroy_blas(cx.blas)
+    destroy_lt(cx.lt)
+    free_raw(cx.workspace.ptr)
+    free_raw(cx.one.ptr)
+    free_raw(cx.acc_i32.ptr)
+    free_raw(cx.acc_f32.ptr)
+    free_raw(cx.pad_x.ptr)
+    free_raw(cx.pad_sx.ptr)
+    free_raw(cx.pad_y.ptr)
+}
+
+/// Allocates the full accumulator `quant` can need, so no GEMM allocates after the VRAM seal.
+pub fn BlasContext.preallocate_scratch(mut cx: BlasContext, rt: GpuRuntime, quant: QuantKind, stream: Stream) needs { CudaSys } fails { GpuError } {
+    match quant {
+        .Int8 => grow(rt, stream, mut cx.acc_i32, MAX_ACC_SCRATCH_BYTES)?,
+        .Fp8 => grow(rt, stream, mut cx.acc_f32, MAX_ACC_SCRATCH_BYTES)?,
+        .Bf16 => {},
+    }
+}
+
+/// Device bytes this context owns.
+pub fn BlasContext.vram_bytes(cx: BlasContext) -> u64 {
+    cx.workspace.bytes + cx.one.bytes + cx.acc_i32.bytes + cx.acc_f32.bytes + cx.pad_x.bytes + cx.pad_sx.bytes + cx.pad_y.bytes
+}
+
+/// Takes the messages logged since the last call: a warning for every shape that lost batch
+/// invariance, and every algorithm choice when `debug` is set.
+pub fn BlasContext.take_log(mut cx: BlasContext) -> Vec<str> {
+    std.mem.take(mut cx.log)
+}
+
+priv fn log_algo(mut cx: BlasContext, what: str, key: PlanKey, algo: MatmulAlgo, fast_accum: bool) needs { CudaSys } {
+    if !cx.debug {
+        return
+    }
+    let id = algo_attr(algo, CUBLASLT_ALGO_CONFIG_ID) ?? 0
+    let tile = algo_attr(algo, CUBLASLT_ALGO_CONFIG_TILE_ID) ?? 0
+    let split_k = algo_attr(algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM) ?? 0
+    let reduction = algo_attr(algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME) ?? 0
+    let name = kind_name(key.kind)
+    cx.log.push("[tusk gemm] $what kind=$name M_eff=${key.m_eff} N=${key.n} K=${key.k} algo_id=$id tile=$tile splitk=$split_k reduction=$reduction fast_accum=$fast_accum")
+}
+
+/// Builds the plan for `key`, and chooses its algorithm, on first use.
+priv fn ensure_plan(mut cx: BlasContext, key: PlanKey) needs { CudaSys } fails { GpuError } {
+    if cx.plans.contains(key) {
+        return
+    }
+    let problem = new_problem(key, cx.workspace.ptr, cx.one.ptr)?
+    errdefer destroy_problem(problem)
+    // INT8 accumulates exactly in int32, so any algorithm gives the same result.
+    let algo = if key.kind is .Int8 {
+        deterministic_heuristic(cx.lt, cx.pref, problem)
+    } else {
+        shared_algo(mut cx, key, problem)?
+    }
+    cx.plans.insert(key, Plan { problem, algo })
+}
+
+priv fn plan_algo(cx: BlasContext, key: PlanKey) -> Option<MatmulAlgo> {
+    match cx.plans.get_view(key) {
+        .Some(plan) => plan.algo,
+        .None => .None,
+    }
+}
+
+priv fn plan_problem(cx: BlasContext, key: PlanKey) -> Problem fails { GpuError } {
+    match cx.plans.get_view(key) {
+        .Some(plan) => plan.problem,
+        .None => fail GpuError { msg: "cuBLASLt plan was not built" },
+    }
+}
+
+/// The algorithm for an FP8 or BF16 plan. Batch invariance: each (kind, N, K) gets one algorithm,
+/// chosen at a fixed reference M and reused for every M. Heuristics run per M pick different
+/// kernels (tile shape, split-K) for different batch sizes, which changes the order each output is
+/// summed in, so a token's result would depend on what else was batched with it.
+priv fn shared_algo(mut cx: BlasContext, key: PlanKey, problem: Problem) -> Option<MatmulAlgo> needs { CudaSys } fails { GpuError } {
+    let skey = SharedKey { kind: key.kind, n: key.n, k: key.k }
+    if !cx.shared.contains(skey) {
+        let chosen = choose_shared(mut cx, key)?
+        cx.shared.insert(skey, chosen)
+    }
+    let (choice, fast_accum) = match cx.shared.get_view(skey) {
+        .Some(s) => (s.algo, s.fast_accum),
+        .None => (Option<MatmulAlgo>.None, false),
+    }
+    let .Some(algo) = choice else {
+        return .None
+    }
+    if fast_accum {
+        set_desc(problem.desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, 1, 1)?
+    }
+    let checked = HeuristicResult.zeroed()
+    let status = CudaSys.cublasLtMatmulAlgoCheck(
+        cx.lt,
+        problem.desc,
+        problem.a,
+        problem.b,
+        problem.c,
+        problem.c,
+        algo,
+        mut checked,
+    )
+    if status == 0 && checked.workspace_size <= WORKSPACE_BYTES {
+        return .Some(algo)
+    }
+    // The shared algorithm cannot run this M. A per-M choice is correct but no longer
+    // batch-invariant, so say so.
+    let name = kind_name(key.kind)
+    cx.log.push("[tusk gemm] warning: shared algorithm ($name) rejected for M_eff=${key.m_eff} N=${key.n} K=${key.k} (status $status); using a per-M algorithm, results for this shape may vary with batch size")
+    let per_m = deterministic_heuristic(cx.lt, cx.pref, problem)
+    if per_m is .Some(a) {
+        log_algo(mut cx, "per-M fallback", key, a, fast_accum)
+    }
+    per_m
+}
+
+priv fn choose_shared(mut cx: BlasContext, key: PlanKey) -> SharedAlgo needs { CudaSys } fails { GpuError } {
+    let m_ref = if key.kind is .Fp8Scalar { acc_chunk_rows(key.n) } else { SHARED_ALGO_M_REF }
+    let ref_key = PlanKey { m_eff: m_ref, ..key }
+    let at_ref = new_problem(ref_key, cx.workspace.ptr, cx.one.ptr)?
+    defer destroy_problem(at_ref)
+    let algo = deterministic_heuristic(cx.lt, cx.pref, at_ref)
+    let fast_accum = false
+    // Some sm_89 and sm_120 cuBLASLt versions offer FP8 only with FAST_ACCUM=1.
+    if algo.is_none() && key.kind is .Fp8OuterVec | .Fp8Scalar {
+        let status = CudaSys.cublasLtMatmulDescSetAttribute(at_ref.desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, [1], 1)
+        if status == 0 {
+            algo = deterministic_heuristic(cx.lt, cx.pref, at_ref)
+            fast_accum = algo.is_some()
+        }
+    }
+    if algo is .Some(a) {
+        log_algo(mut cx, "shared", ref_key, a, fast_accum)
+    }
+    SharedAlgo { algo, fast_accum }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GEMMs
+// ---------------------------------------------------------------------------------------------
+
+/// Runs `y^T = w^T . x` for a plan whose layouts the three addresses match, and returns the raw
+/// cuBLAS status. `one_bits` is 1 in the plan's scale type.
+priv fn run_matmul(cx: BlasContext, p: Problem, algo: MatmulAlgo, one_bits: u32, w: u64, x: u64, y: u64, stream: Stream) -> i32 needs { CudaSys } {
+    CudaSys.cublasLtMatmul(
+        cx.lt,
+        p.desc,
+        [one_bits],
+        w,
+        p.a,
+        x,
+        p.b,
+        [0],
+        y,
+        p.c,
+        y,
+        p.c,
+        algo,
+        cx.workspace.ptr,
+        WORKSPACE_BYTES,
+        stream.raw,
+    )
+}
+
+/// The same product through plain cuBLAS, for shapes cuBLASLt has no algorithm for.
+priv fn gemm_ex(mut cx: BlasContext, key: PlanKey, one_bits: u32, w: u64, x: u64, y: u64, stream: Stream) needs { CudaSys } fails { GpuError } {
+    if cx.blas_stream != stream.raw {
+        blas_check(CudaSys.cublasSetStream(cx.blas, stream.raw), "cublasSetStream")?
+        cx.blas_stream = stream.raw
+    }
+    let (ab, c_type, compute) = if key.kind is .Int8 {
+        (CUDA_R_8I, CUDA_R_32I, CUBLAS_COMPUTE_32I)
+    } else {
+        (CUDA_R_16BF, CUDA_R_16BF, CUBLAS_COMPUTE_32F)
+    }
+    let (m, n, k) = (key.m_eff.to_i32(), key.n.to_i32(), key.k.to_i32())
+    let status = CudaSys.cublasGemmEx(
+        cx.blas,
+        CUBLAS_OP_T,
+        CUBLAS_OP_N,
+        n,
+        m,
+        k,
+        [one_bits],
+        w,
+        ab,
+        k,
+        x,
+        ab,
+        k,
+        [0],
+        y,
+        c_type,
+        n,
+        compute,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+    )
+    blas_check(status, "cublasGemmEx")?
+}
+
+/// Row-major BF16 GEMM `y[m, n] = x[m, k] . w[n, k]^T`, accumulated in fp32. One algorithm serves
+/// every `m`, so row `i` of `y` does not depend on how many rows were batched with it.
+pub fn BlasContext.gemm_bf16(
+    mut cx: BlasContext,
+    x: DeviceView,
+    w: DeviceView,
+    y: DeviceView,
+    m: u64,
+    n: u64,
+    k: u64,
+    stream: Stream,
+) needs { CudaSys } fails { GpuError } {
+    check_len("BF16 GEMM x", x, 2, m * k)?
+    check_len("BF16 GEMM w", w, 2, n * k)?
+    check_len("BF16 GEMM y", y, 2, m * n)?
+    if m == 0 || n == 0 || k == 0 {
+        return
+    }
+    stream.bind()?
+    let key = PlanKey { kind: .Bf16, m_eff: m, n, k }
+    ensure_plan(mut cx, key)?
+    if plan_algo(cx, key) is .Some(algo) {
+        let status = run_matmul(cx, plan_problem(cx, key)?, algo, ONE_F32_BITS, w.ptr, x.ptr, y.ptr, stream)
+        blas_check(status, "BF16 cublasLtMatmul")?
+    } else {
+        gemm_ex(mut cx, key, ONE_F32_BITS, w.ptr, x.ptr, y.ptr, stream)?
+    }
+}
+
+/// The address of `x` with at least `m_eff` rows of `k` bytes: `x` itself when it is long enough
+/// (`m_cap` rows, the spare ones zeroed), else a zero-padded copy in scratch.
+priv fn padded_x(mut cx: BlasContext, rt: GpuRuntime, x: DeviceView, m: u64, m_eff: u64, m_cap: u64, k: u64, stream: Stream) -> u64 needs { CudaSys } fails { GpuError } {
+    if m_cap >= m_eff {
+        return x.ptr
+    }
+    grow(rt, stream, mut cx.pad_x, m_eff * k)?
+    let pad = cx.pad_x.view_all()
+    copy_bytes(stream, x.slice_bytes(0, m * k)?, pad)?
+    zero_bytes(stream, pad.slice_bytes(m * k, (m_eff - m) * k)?)?
+    pad.ptr
+}
+
+/// `acc[m, n] = xq[m, k] . wq[n, k]^T` for one chunk of INT8 rows, exact in int32. `x` holds `m_cap`
+/// rows, those past `m` zeroed, and `m` is at most `acc_chunk_rows(n)`. The returned `[m, n]` i32
+/// view is scratch: consume it on `stream` before the next call.
+pub fn BlasContext.gemm_int8_chunk(
+    mut cx: BlasContext,
+    rt: GpuRuntime,
+    x: DeviceView,
+    w: DeviceView,
+    m: u64,
+    m_cap: u64,
+    n: u64,
+    k: u64,
+    stream: Stream,
+) -> DeviceView needs { CudaSys } fails { GpuError } {
+    check_acc_chunk("INT8 GEMM", x, w, m, m_cap, n, k)?
+    if m == 0 || n == 0 || k == 0 {
+        return DeviceView.empty()
+    }
+    stream.bind()?
+    let m_eff = round_up(m, 4)
+    let key = PlanKey { kind: .Int8, m_eff, n, k }
+    ensure_plan(mut cx, key)?
+    let x_ptr = padded_x(mut cx, rt, x, m, m_eff, std.num.max(m, m_cap), k, stream)?
+    grow(rt, stream, mut cx.acc_i32, m_eff * n * 4)?
+    let acc = cx.acc_i32.view_all()
+    if plan_algo(cx, key) is .Some(algo) {
+        let status = run_matmul(cx, plan_problem(cx, key)?, algo, 1, w.ptr, x_ptr, acc.ptr, stream)
+        blas_check(status, "INT8 cublasLtMatmul")?
+    } else {
+        gemm_ex(mut cx, key, 1, w.ptr, x_ptr, acc.ptr, stream)?
+    }
+    acc.slice_bytes(0, m * n * 4)?
+}
+
+/// `acc[m, n] = x[m, k] . w[n, k]^T` for one chunk of FP8 (e4m3) rows, in fp32 with no scales
+/// applied. Same contract as `gemm_int8_chunk`, returning f32. Fails when cuBLASLt has no FP8
+/// algorithm, as on every GPU before sm_89.
+pub fn BlasContext.gemm_fp8_scalar_chunk(
+    mut cx: BlasContext,
+    rt: GpuRuntime,
+    x: DeviceView,
+    w: DeviceView,
+    m: u64,
+    m_cap: u64,
+    n: u64,
+    k: u64,
+    stream: Stream,
+) -> DeviceView needs { CudaSys } fails { GpuError } {
+    check_acc_chunk("FP8 GEMM", x, w, m, m_cap, n, k)?
+    if m == 0 || n == 0 || k == 0 {
+        return DeviceView.empty()
+    }
+    stream.bind()?
+    let m_eff = round_up(m, 16)
+    let key = PlanKey { kind: .Fp8Scalar, m_eff, n, k }
+    ensure_plan(mut cx, key)?
+    let .Some(algo) = plan_algo(cx, key) else {
+        fail GpuError { msg: "FP8 GEMM: no cuBLASLt algorithm for M_eff=$m_eff N=$n K=$k" }
+    }
+    let x_ptr = padded_x(mut cx, rt, x, m, m_eff, std.num.max(m, m_cap), k, stream)?
+    grow(rt, stream, mut cx.acc_f32, m_eff * n * 4)?
+    let acc = cx.acc_f32.view_all()
+    let status = run_matmul(cx, plan_problem(cx, key)?, algo, ONE_F32_BITS, w.ptr, x_ptr, acc.ptr, stream)
+    blas_check(status, "FP8 cublasLtMatmul")?
+    acc.slice_bytes(0, m * n * 4)?
+}
+
+priv fn check_acc_chunk(what: str, x: DeviceView, w: DeviceView, m: u64, m_cap: u64, n: u64, k: u64) fails { GpuError } {
+    let rows = std.num.max(m, m_cap)
+    if x.bytes < rows * k {
+        fail GpuError { msg: "$what x: device buffer has ${x.bytes} elements, needs ${rows * k}" }
+    }
+    if w.bytes < n * k {
+        fail GpuError { msg: "$what w: device buffer has ${w.bytes} elements, needs ${n * k}" }
+    }
+    if n > 0 && m > acc_chunk_rows(n) {
+        fail GpuError { msg: "$what: chunk of $m rows, at most ${acc_chunk_rows(n)} for N=$n" }
+    }
+}
+
+/// Row-major INT8 GEMM over any number of rows. Runs `xq[m, k] . wq[n, k]^T` in chunks and hands
+/// each int32 accumulator to `rescale`, which queues the dequantization on the same stream:
+///
+///   cx.gemm_int8_raw<tusk_gpu.GpuError>(rt, x, w, m, m_cap, n, k, stream) { c => dequant(c, ..)? }?
+///
+/// `rescale` cannot touch the struct that holds `cx`, which this call borrows mutably. When the
+/// kernels and stream live in that struct too, loop over `gemm_int8_chunk` instead:
+///
+///   let acc = e.cx.gemm_int8_chunk(e.rt, x.tail_bytes(m0 * k)?, w, rows, m_cap - m0, n, k, e.stream)?
+pub fn BlasContext.gemm_int8_raw<E>(
+    mut cx: BlasContext,
+    rt: GpuRuntime,
+    x: DeviceView,
+    w: DeviceView,
+    m: u64,
+    m_cap: u64,
+    n: u64,
+    k: u64,
+    stream: Stream,
+    rescale: AccChunk -> () from {} fails E,
+) needs { CudaSys } fails { GpuError, E } {
+    if m == 0 || n == 0 || k == 0 {
+        return
+    }
+    let cap = std.num.max(m, m_cap)
+    let step = acc_chunk_rows(n)
+    let m0: u64 = 0
+    while m0 < m {
+        let rows = std.num.min(m - m0, step)
+        let acc = cx.gemm_int8_chunk(rt, x.tail_bytes(m0 * k)?, w, rows, cap - m0, n, k, stream)?
+        rescale(AccChunk { acc, m0, rows, n })?
+        m0 += rows
+    }
+}
+
+/// `gemm_int8_raw` for FP8 operands, with fp32 accumulators.
+pub fn BlasContext.gemm_fp8_scalar_raw<E>(
+    mut cx: BlasContext,
+    rt: GpuRuntime,
+    x: DeviceView,
+    w: DeviceView,
+    m: u64,
+    m_cap: u64,
+    n: u64,
+    k: u64,
+    stream: Stream,
+    rescale: AccChunk -> () from {} fails E,
+) needs { CudaSys } fails { GpuError, E } {
+    if m == 0 || n == 0 || k == 0 {
+        return
+    }
+    let cap = std.num.max(m, m_cap)
+    let step = acc_chunk_rows(n)
+    let m0: u64 = 0
+    while m0 < m {
+        let rows = std.num.min(m - m0, step)
+        let acc = cx.gemm_fp8_scalar_chunk(rt, x.tail_bytes(m0 * k)?, w, rows, cap - m0, n, k, stream)?
+        rescale(AccChunk { acc, m0, rows, n })?
+        m0 += rows
+    }
+}
+
+/// Row-major FP8 GEMM `y[m, n] = bf16((x[m, k] . w[n, k]^T) * sx[m] * sw[n])`, scaled inside
+/// cuBLASLt. `x`, `sx` and `y` hold `m_cap >= m` rows, and `x` and `sx` are zero past `m`. Returns
+/// `false`, with `y` untouched, when this GPU or shape needs `gemm_fp8_scalar_raw` instead.
+pub fn BlasContext.gemm_fp8_outer_vec(
+    mut cx: BlasContext,
+    rt: GpuRuntime,
+    x: DeviceView,
+    sx: DeviceView,
+    w: DeviceView,
+    sw: DeviceView,
+    y: DeviceView,
+    m: u64,
+    m_cap: u64,
+    n: u64,
+    k: u64,
+    stream: Stream,
+) -> bool needs { CudaSys } fails { GpuError } {
+    let cap = std.num.max(m, m_cap)
+    check_len("FP8 GEMM x", x, 1, cap * k)?
+    check_len("FP8 GEMM sx", sx, 4, cap)?
+    check_len("FP8 GEMM w", w, 1, n * k)?
+    check_len("FP8 GEMM sw", sw, 4, n)?
+    check_len("FP8 GEMM y", y, 2, cap * n)?
+    if m == 0 || n == 0 || k == 0 {
+        return true
+    }
+    if !cx.fp8_outer_vec_supported {
+        return false
+    }
+    stream.bind()?
+    let m_eff = round_up(m, 16)
+    let key = PlanKey { kind: .Fp8OuterVec, m_eff, n, k }
+    ensure_plan(mut cx, key)?
+    let .Some(algo) = plan_algo(cx, key) else {
+        return false
+    }
+    // Without room for the padding rows, run on zero-padded copies into a padded y.
+    let copy_back = cap < m_eff
+    let x_ptr = padded_x(mut cx, rt, x, m, m_eff, cap, k, stream)?
+    let sx_ptr = sx.ptr
+    let y_ptr = y.ptr
+    if copy_back {
+        grow(rt, stream, mut cx.pad_sx, m_eff * 4)?
+        let pad_sx = cx.pad_sx.view_all()
+        copy_bytes(stream, sx.slice_bytes(0, m * 4)?, pad_sx)?
+        zero_bytes(stream, pad_sx.slice_bytes(m * 4, (m_eff - m) * 4)?)?
+        grow(rt, stream, mut cx.pad_y, m_eff * n * 2)?
+        sx_ptr = pad_sx.ptr
+        y_ptr = cx.pad_y.ptr
+    }
+    let problem = plan_problem(cx, key)?
+    set_desc(problem.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, sw.ptr, 8)?
+    set_desc(problem.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, sx_ptr, 8)?
+    let status = run_matmul(cx, problem, algo, ONE_F32_BITS, w.ptr, x_ptr, y_ptr, stream)
+    if status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH {
+        // Send this shape to the scalar path from now on.
+        cx.plans.insert(key, Plan { problem, algo: .None })
+        return false
+    }
+    if status != 0 {
+        blas_check(status, "FP8 cublasLtMatmul (M=$m N=$n K=$k)")?
+    }
+    if copy_back {
+        copy_bytes(stream, cx.pad_y.slice_bytes(0, m * n * 2)?, y)?
+    }
+    true
+}

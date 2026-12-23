@@ -1,0 +1,88 @@
+/// `tusk_gpu_cc` compiles a Blood kernel package to a CUDA fatbin or a ROCm code object, with no
+/// compiler but Blood, LLVM and the vendor's assembler.
+namespace tusk_gpu_cc
+
+/// Compile Blood GPU kernels to a CUDA fatbin or a ROCm code object, and write the Blood files a host program loads them with.
+@derive(cli.Command)
+@cli.Command(name: "tusk_gpu_cc")
+pub struct Args {
+    @cli.Command(help: "The kernel package's directory", default: "pkg/tusk_kernels")
+    kernels_dir: str,
+    @cli.Command(help: "Where intermediate files and the image go (default: target/tusk_gpu_cc/<target>)", default: "")
+    out_dir: str,
+    @cli.Command(help: "cuda or rocm", default: "cuda")
+    target: str,
+    @cli.Command(help: "CUDA architectures, such as 86;89;120 (default: $$TUSK_CUDA_ARCHS, or 86;89;120)", default: "")
+    archs: str,
+    @cli.Command(help: "ROCm architecture (default: $$TUSK_ROCM_ARCH, or gfx1151)", default: "")
+    arch: str,
+    @cli.Command(help: "Where kernels_gen.blood and fatbin_data.blood go (default: <out-dir>/host)", default: "")
+    emit_blood_dir: str,
+    @cli.Command(help: "The namespace of the generated Blood files", default: "tusk.kernels")
+    emit_namespace: str,
+    @cli.Command(help: "Print what ptxas -v printed")
+    verbose: bool,
+}
+
+/// `86;89;120`, also with commas, spaces or `sm_` prefixes, as ascending architecture numbers.
+pub fn parse_archs(text: str) -> Vec<u64> fails { CcError } {
+    let out: Vec<u64> = []
+    for word in text.replace(",", ";").replace(" ", ";").split(";") {
+        if word == "" {
+            continue
+        }
+        let number = std.text.strip_prefix(word, "sm_") ?? word.clone()
+        let arch = std.text.parse_u64(number) catch {
+            std.Malformed { .. } => fail CcError { msg: "$word is not a CUDA architecture; write 86, 89 or 120" },
+            std.Overflow { .. } => fail CcError { msg: "$word is not a CUDA architecture; write 86, 89 or 120" },
+        }
+        if arch < 86 {
+            fail CcError { msg: "sm_$arch is not supported: the bf16 kernels need sm_86 or newer" }
+        }
+        if !out.contains(arch) {
+            out.push(arch)
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn build(a: Args) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CcError, std.sys.IoError } {
+    if a.target != "cuda" && a.target != "rocm" {
+        fail CcError { msg: "--target is cuda or rocm, not ${a.target}" }
+    }
+    let archs = if a.archs != "" { a.archs.clone() } else { std.sys.Env.var("TUSK_CUDA_ARCHS") ?? "86;89;120" }
+    let opts = Options {
+        kernels_dir: a.kernels_dir.clone(),
+        out_dir: if a.out_dir != "" { a.out_dir.clone() } else { "target/tusk_gpu_cc/${a.target}" },
+        rocm: a.target == "rocm",
+        cuda_archs: parse_archs(archs)?,
+        rocm_arch: if a.arch != "" { a.arch.clone() } else { std.sys.Env.var("TUSK_ROCM_ARCH") ?? "gfx1151" },
+    }
+    let built = compile(Tools.find(), opts)?
+    let host = if a.emit_blood_dir != "" { a.emit_blood_dir.clone() } else { "${opts.out_dir}/host" }
+    emit_host_files(built, host, a.emit_namespace)?
+    if a.verbose {
+        std.sys.Stdio.write_out(std.bytes.of_str(built.ptxas_log))?
+    }
+    for s in built.stats {
+        if s.spills() {
+            std.sys.Stdio.eprintln("warning: ${s.name} spills registers on ${s.arch}: ${s.spill_stores} stores, ${s.spill_loads} loads")
+        }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("${built.kernels.len()} kernels: ${built.image}\nhost files: $host\n"))?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        build(cli.parse<Args>(std.os.args())?)?
+        0
+    } catch {
+        CcError { msg } => {
+            std.sys.Stdio.eprintln("tusk_gpu_cc: $msg")
+            1
+        }
+        std.sys.IoError { .. } => 1,
+        u => cli.report(u),
+    }
+}

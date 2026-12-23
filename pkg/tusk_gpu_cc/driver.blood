@@ -1,0 +1,284 @@
+/// Running the toolchain: Blood to host IR, LLVM to PTX or AMDGCN, and NVIDIA's `ptxas` and
+/// `fatbinary` or `ld.lld` to the image a driver loads.
+namespace tusk_gpu_cc
+
+/// What to build and where.
+pub struct Options {
+    /// The kernel package's directory.
+    pub kernels_dir: str
+    /// Where intermediate files and the image go.
+    pub out_dir: str
+    pub rocm: bool
+    /// The `sm_*` numbers to compile for.
+    pub cuda_archs: Vec<u64>
+    /// The ROCm processor, such as `gfx1151`.
+    pub rocm_arch: str
+}
+
+/// A finished build.
+pub struct Artifact {
+    /// The `.fatbin` or `.hsaco`.
+    pub image: str
+    pub kernels: Vec<HostKernel>
+    pub stats: Vec<KernelStats>
+    /// Everything `ptxas -v` printed; empty on ROCm.
+    pub ptxas_log: str
+}
+
+/// The programs a build runs.
+pub struct Tools {
+    pub blood: str
+    pub opt: str
+    pub llc: str
+    pub llvm_link: str
+    pub readelf: str
+    pub lld: str
+    pub ptxas: str
+    pub fatbinary: str
+    pub libdevice: str
+}
+
+/// An LLVM tool that has no variable of its own: the one beside `opt`.
+priv fn beside(opt: str, name: str) -> str {
+    if !opt.contains("/") {
+        return name.clone()
+    }
+    std.path.join(std.path.parent(opt) ?? "", name)
+}
+
+/// Finds every tool: its variable first (as `flake.nix` sets them), then `$CUDA_HOME/bin`, then
+/// `PATH`.
+pub fn Tools.find() -> Tools needs { std.sys.Env, std.sys.Fs } {
+    let opt = std.sys.Env.var("TUSK_OPT") ?? "opt"
+    let cuda = std.sys.Env.var("CUDA_HOME") ?? "/usr/local/cuda"
+    Tools {
+        blood: std.sys.Env.var("TUSK_BLOOD") ?? "blood",
+        llc: std.sys.Env.var("TUSK_LLC") ?? beside(opt, "llc"),
+        llvm_link: std.sys.Env.var("TUSK_LLVM_LINK") ?? beside(opt, "llvm-link"),
+        readelf: std.sys.Env.var("TUSK_READELF") ?? beside(opt, "llvm-readelf"),
+        opt,
+        lld: std.sys.Env.var("TUSK_LLD") ?? "ld.lld",
+        ptxas: std.sys.Env.var("CUDA_PTXAS") ?? cuda_tool(cuda, "ptxas"),
+        fatbinary: std.sys.Env.var("CUDA_FATBINARY") ?? cuda_tool(cuda, "fatbinary"),
+        libdevice: "$cuda/nvvm/libdevice/libdevice.10.bc",
+    }
+}
+
+priv fn cuda_tool(cuda: str, name: str) -> str needs { std.sys.Fs } {
+    let path = "$cuda/bin/$name"
+    if std.sys.Fs.exists(path) ?? false { path } else { name.clone() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Processes and files
+// ---------------------------------------------------------------------------------------------
+
+priv fn command(program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd
+}
+
+/// Runs `cmds` side by side and fails with the first error's output.
+priv fn run_all(cmds: Vec<std.sys.Command>) -> Vec<std.sys.Output> needs { std.sys.Process } fails { CcError } {
+    let outs = std.sys.run_batch(cmds, 8) catch {
+        std.sys.IoError { path, .. } => fail CcError { msg: "cannot run $path; is it installed? `nix develop` provides every tool" },
+    }
+    for i in 0..outs.len() {
+        if !(outs[i].status is .Code(0)) {
+            let line = "${cmds[i].program} ${std.text.join(cmds[i].args, " ")}"
+            fail CcError { msg: "command failed: $line\n${outs[i].stderr}${outs[i].stdout}" }
+        }
+    }
+    outs
+}
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { CcError } {
+    std.sys.write_text(path, text) catch { std.sys.IoError { .. } => fail CcError { msg: "cannot write $path" } }
+}
+
+/// Creates `dir` and returns its absolute path.
+pub fn ensure_dir(dir: str) -> str needs { std.sys.Fs } fails { CcError } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.path.resolve(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail CcError { msg: "cannot create the directory $dir" },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stages
+// ---------------------------------------------------------------------------------------------
+
+/// The kernel package's host IR and kernel signatures. Its store is kept in `out`, apart from the
+/// checkout's own.
+priv fn emit_host_ir(tools: Tools, kernels_dir: str, package: str, out: str) -> (IrModule, Vec<KernelSig>) needs { std.sys.Fs, std.sys.Process } fails { CcError } {
+    let ir = "$out/ir"
+    let build = command(tools.blood, ["--db", "$out/blood-db", "build", "$package.main", "--emit", "ir", "-o", ir.clone()])
+    std.sys.in_dir(mut build, kernels_dir)
+    let _ = run_all([build])?
+    let map = command(tools.blood, ["--db", "$out/blood-db", "--json", "map", "--sig", "$package.*"])
+    std.sys.in_dir(mut map, kernels_dir)
+    let printed = run_all([map])?
+    (read_ir_dir(ir)?, parse_signatures(printed[0].stdout)?)
+}
+
+/// Inlines every helper into its kernel and folds what that exposes, so directives see constants
+/// and addresses see where they came from. No loop pass runs yet.
+const INLINE_PASSES: str = "always-inline,globaldce,function(sroa<modify-cfg>,early-cse<memssa>,instcombine<no-verify-fixpoint>,simplifycfg,sccp,instcombine<no-verify-fixpoint>,simplifycfg),globaldce"
+
+/// One module on its way through LLVM.
+priv struct Variant {
+    target: Target
+    /// The processor `opt` and `llc` compile for, and the prefix of the variant's files.
+    cpu: str
+    attrs: Vec<str>
+    stem: str
+    kernels: Vec<KernelSig>
+}
+
+/// Compiles every variant from host IR to `<stem>.opt.ll`.
+priv fn optimize(tools: Tools, m: IrModule, package: str, variants: Vec<Variant>) needs { std.sys.Fs, std.sys.Process } fails { CcError } {
+    let inline: Vec<std.sys.Command> = []
+    for v in variants {
+        write_text("${v.stem}.pre.ll", device_module(m, package, v.kernels, v.target)?)?
+        inline.push(command(tools.opt, ["-S", "-mcpu=${v.cpu}", "-passes=$INLINE_PASSES", "${v.stem}.pre.ll", "-o", "${v.stem}.inlined.ll"]))
+    }
+    let _ = run_all(inline)?
+
+    let link: Vec<std.sys.Command> = []
+    let finish: Vec<std.sys.Command> = []
+    for v in variants {
+        let text = lower_kernels(read_text("${v.stem}.inlined.ll")?, v.target)?
+        write_text("${v.stem}.lowered.ll", text)?
+        let input = "${v.stem}.lowered.ll"
+        if text.contains("@__nv_") {
+            let linked = "${v.stem}.linked.bc"
+            link.push(command(tools.llvm_link, ["--only-needed", "--internalize", "--suppress-warnings", input, tools.libdevice.clone(), "-o", linked.clone()]))
+            input = linked
+        }
+        let args: Vec<str> = ["-S", "-mcpu=${v.cpu}", "-passes=default<O3>", "-unroll-threshold=4000", input, "-o", "${v.stem}.opt.ll"]
+        args.append_cloned(v.attrs)
+        finish.push(command(tools.opt, args))
+    }
+    let _ = run_all(link)?
+    let _ = run_all(finish)?
+    for v in variants {
+        for line in read_text("${v.stem}.opt.ll")?.lines() {
+            if line.starts_with("declare ") && !line.contains("@llvm.") {
+                fail CcError { msg: "device code still needs a host symbol: $line" }
+            }
+        }
+    }
+}
+
+/// Builds `<package>.fatbin` for every architecture in `options.cuda_archs`.
+priv fn build_cuda(tools: Tools, options: Options, m: IrModule, sigs: Vec<KernelSig>, package: str, out: str) -> Artifact needs { std.sys.Fs, std.sys.Process } fails { CcError } {
+    if options.cuda_archs.len() == 0 {
+        fail CcError { msg: "no CUDA architecture to build for" }
+    }
+    // Two PTX modules cover every GPU: sm_89 is the first with FP8.
+    let variants: Vec<Variant> = []
+    for base in [86u64, 89] {
+        let fp8 = base == 89
+        if options.cuda_archs.find_index({ a => (a >= 89) == fp8 }) is .None {
+            continue
+        }
+        let target = Target.Cuda { fp8 }
+        variants.push(Variant {
+            target,
+            cpu: "sm_$base",
+            // `cvt.rn.satfinite.e4m3x2.f32` and the E4M3 `mma` need PTX 8.4.
+            attrs: if fp8 { ["-mattr=+ptx84"] } else { ["-mattr=+ptx78"] },
+            stem: "$out/${package}_sm$base",
+            kernels: kernels_for(sigs, target)?,
+        })
+    }
+    optimize(tools, m, package, variants)?
+
+    let llc: Vec<std.sys.Command> = []
+    for v in variants {
+        let args: Vec<str> = ["-O3", "-march=nvptx64", "-mcpu=${v.cpu}", "-fp-contract=fast", "${v.stem}.opt.ll", "-o", "${v.stem}.ptx"]
+        args.append_cloned(v.attrs)
+        llc.push(command(tools.llc, args))
+    }
+    let _ = run_all(llc)?
+    for v in variants {
+        check_entries(v.kernels, parse_ptx_entries(read_text("${v.stem}.ptx")?)?, v.cpu)?
+    }
+
+    let assemble: Vec<std.sys.Command> = []
+    let images: Vec<str> = []
+    for arch in options.cuda_archs {
+        let ptx = "$out/${package}_sm${if arch >= 89 { 89u64 } else { 86 }}.ptx"
+        let cubin = "$out/${package}_sm$arch.cubin"
+        assemble.push(command(tools.ptxas, ["-arch=sm_$arch", "-O3", "-v", ptx, "-o", cubin.clone()]))
+        images.push("--image3=kind=elf,sm=$arch,file=$cubin")
+    }
+    let log = ""
+    for o in run_all(assemble)? {
+        log.push(o.stderr)
+        log.push(o.stdout)
+    }
+    // The newest PTX lets the driver compile for a GPU no cubin matches.
+    let newest = variants.len() - 1
+    let newest_sm = if variants[newest].target.has_fp8() { 89u64 } else { 86 }
+    images.push("--image3=kind=ptx,sm=$newest_sm,file=${variants[newest].stem}.ptx")
+    let fatbin = "$out/$package.fatbin"
+    let fat: Vec<str> = ["-64", "--create=$fatbin"]
+    fat.append_cloned(images)
+    let _ = run_all([command(tools.fatbinary, fat)])?
+
+    Artifact { image: fatbin, kernels: cuda_host_kernels(sigs)?, stats: parse_ptxas_stats(log), ptxas_log: log }
+}
+
+/// Every CUDA kernel, whatever architectures were built, so host code that names an FP8-only one
+/// compiles against a fatbin without it.
+pub fn cuda_host_kernels(sigs: Vec<KernelSig>) -> Vec<HostKernel> fails { CcError } {
+    let everywhere = kernels_for(sigs, .Cuda { fp8: false })?
+    let out: Vec<HostKernel> = []
+    for k in kernels_for(sigs, .Cuda { fp8: true })? {
+        out.push(HostKernel { sig: k.clone(), fp8_only: !everywhere.contains(k) })
+    }
+    out
+}
+
+/// Builds `<package>.hsaco` for `options.rocm_arch`.
+priv fn build_rocm(tools: Tools, options: Options, m: IrModule, sigs: Vec<KernelSig>, package: str, out: str) -> Artifact needs { std.sys.Fs, std.sys.Process } fails { CcError } {
+    let stem = "$out/${package}_${options.rocm_arch}"
+    let kernels = kernels_for(sigs, .Rocm)?
+    let v = Variant { target: .Rocm, cpu: options.rocm_arch.clone(), attrs: [], stem: stem.clone(), kernels: kernels.clone() }
+    optimize(tools, m, package, [v])?
+    check_entries(kernels, parse_amdgpu_entries(read_text("$stem.opt.ll")?)?, options.rocm_arch)?
+    let _ = run_all([command(tools.llc, ["-O3", "-march=amdgcn", "-mcpu=${options.rocm_arch}", "-fp-contract=fast", "-filetype=obj", "$stem.opt.ll", "-o", "$stem.o"])])?
+    let hsaco = "$out/$package.hsaco"
+    let _ = run_all([command(tools.lld, ["-shared", "$stem.o", "-o", hsaco.clone()])])?
+    let notes = run_all([command(tools.readelf, ["--notes", hsaco.clone()])])?
+    let host: Vec<HostKernel> = [HostKernel { sig: k.clone(), fp8_only: false } for k in kernels]
+    Artifact { image: hsaco, kernels: host, stats: parse_hsaco_stats(notes[0].stdout, options.rocm_arch), ptxas_log: "" }
+}
+
+/// Compiles the kernel package at `options.kernels_dir`. Its name is the directory's.
+pub fn compile(tools: Tools, options: Options) -> Artifact needs { std.sys.Fs, std.sys.Process } fails { CcError } {
+    if !(std.sys.Fs.exists("${options.kernels_dir}/package.blood") ?? false) {
+        fail CcError { msg: "no kernel package at ${options.kernels_dir}" }
+    }
+    let kernels_dir = std.path.resolve(options.kernels_dir) catch {
+        std.sys.IoError { .. } => fail CcError { msg: "cannot resolve ${options.kernels_dir}" },
+    }
+    let package = kernels_dir[(std.text.rfind(kernels_dir, "/") ?? fail CcError { msg: "no package name in $kernels_dir" }) + 1..].clone()
+    let out = ensure_dir(options.out_dir)?
+    let (m, sigs) = emit_host_ir(tools, kernels_dir, package, out)?
+    if options.rocm { build_rocm(tools, options, m, sigs, package, out)? } else { build_cuda(tools, options, m, sigs, package, out)? }
+}
+
+/// Writes `kernels_gen.blood` and `fatbin_data.blood` for `a` into `dir`.
+pub fn emit_host_files(a: Artifact, dir: str, namespace_: str) needs { std.sys.Fs } fails { CcError } {
+    let to = ensure_dir(dir)?
+    let image = std.sys.Fs.read(a.image) catch { std.sys.IoError { .. } => fail CcError { msg: "cannot read ${a.image}" } }
+    write_text("$to/kernels_gen.blood", host_launchers(a.kernels, namespace_))?
+    write_text("$to/fatbin_data.blood", image_source(image, namespace_))?
+}
