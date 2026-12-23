@@ -9,7 +9,7 @@ pub enum QuantMode {
     Int8
 }
 
-/// The code that the kernels take (`QUANT_*` in crates/tusk-kernels/src/common.rs).
+/// The code that the kernels take (`QUANT_*` in pkg/tusk_kernels/common.blood).
 pub fn QuantMode.kernel_code(m: QuantMode) -> i32 {
     match m {
         .Bf16 => 0,

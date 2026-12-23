@@ -1,5 +1,5 @@
-/// The token ids here come from the HuggingFace `tokenizers` 0.23.2 crate and the Rust
-/// `crates/tusk/src/prompt.rs` this package ports. The tests named "elephant-1" need
+/// The token ids here come from HuggingFace `tokenizers` 0.23.2 and the reference v0.3.2
+/// prompt renderer. The tests named "elephant-1" need
 /// `baselabs/elephant-1` in the HuggingFace cache and fail without it.
 namespace tusk
 
@@ -418,7 +418,7 @@ test "elephant-1 token ids and offsets match HuggingFace" {
     }
 }
 
-/// `crates/tusk/src/verify.rs:sample_text_request`.
+/// Same ticket as `sample_text_request` in `pkg/tusk/engine.blood`.
 const PRT_SAMPLE_TEXT_REQUEST: str = r#"{"model":"elephant-1","state":{"channel":"support_chat","customer_message":"Hi, my card was charged twice for invoice #4821 this morning ($199 x 2). Please refund the duplicate charge right away!"},"questions":{"refund_needed":{"type":"noul","instructions":"Does the customer explicitly ask for a refund?","criteria":{"true":"The customer asks for their money back or a refund.","false":"The customer is not asking for a refund."}},"route":{"type":"choice","instructions":"Which support team should handle this ticket?","criteria":{"billing":"Charges, invoices, refunds, or payment methods","technical":"Bugs, crashes, login failures, or API errors","shipping":"Delivery delays, tracking, or damaged packages","other":"General inquiry not covered above"}},"urgency":{"type":"score","instructions":"How urgent is the customer's issue?","criteria":["Low urgency, casual question","Moderate urgency, normal support timeline","High urgency, customer blocked or frustrated about money"]}}}"#
 
 test "elephant-1 splits a three-question request at the noncausal boundary" {

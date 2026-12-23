@@ -1,4 +1,4 @@
-/// The digests here were computed with the Rust `crates/tusk/src/media.rs` this file ports, on the
+/// The digests here were computed with the reference v0.3.2 media preprocessor on the
 /// same pseudo-random inputs.
 namespace tusk
 
