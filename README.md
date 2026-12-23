@@ -17,15 +17,6 @@ GPU inference engine for host runtime, written in [Blood](https://github.com/ano
 | NVIDIA Blackwell | `sm_120` | CUDA fatbin (PTX 8.4) | INT8, FP8, BF16 |
 | AMD Strix Halo (RDNA 3.5) | `gfx1151` | AMDGCN HSACO (ROCm 7) | INT8, BF16 |
 
-## Pure-Blood architecture
-
-The workspace consists of four packages under `pkg/`:
-
-- **`pkg/tusk_gpu`**: Pure-Blood CUDA, cuBLAS, and cuBLASLt host driver via `extern service CudaSys` (direct FFI to `libcuda`, `libcublas`, `libcublasLt` — no C wrapper code, no `std.Unsafe`). Manages device contexts, streams, sealed VRAM budgets, pinned host DMA buffers, pointer tables, and deterministic cuBLASLt GEMM plans.
-- **`pkg/tusk_gpu_cc`**: Zero-fork pure-Blood GPU compiler. Invokes `blood build tusk_kernels.main --emit ir`, rewrites Blood's LLVM IR shards to `nvptx64-nvidia-cuda` or `amdgcn-amd-amdhsa` (lowering `GpuDev` ops, per-kernel `addrspace(3)` shared memory, `launch_bounds`, `unroll()`, and `libdevice.10.bc`), runs LLVM 21 `opt`/`llc` (with `-fp-contract=fast`) + `ptxas`/`fatbinary` (CUDA) or `ld.lld` (ROCm), verifies 0 register spills, and emits typed host launchers (`pkg/tusk/kernels_gen.blood`) + embedded fatbin (`pkg/tusk/fatbin_data.blood`).
-- **`pkg/tusk_kernels`**: All 92 CUDA (`sm_86`, `sm_89`, `sm_120`) and 68 ROCm (`gfx1151`) GPU kernels written in pure Blood — Gated DeltaNet (GDN) recurrence & causal conv1d, Tensor Core (`mma.sync` / `v_wmma`) FlashAttention-2 and ViT bidirectional attention, fused W8A8 INT8/FP8 GEMM (36 CUDA + 14 ROCm tile configs), zero-centered RMSNorm, fused Hadamard + dynamic quantization, 3D M-RoPE, SwiGLU, and FP32 slot readout — all compiling with **0 register spills** across every target.
-- **`pkg/tusk`**: Inference engine (`ElephantEngine`), safetensors weight loader with parallel CPU `lm_head` allowed-token mass, prefix slab pool with pin-safe LRU eviction, byte-level BPE tokenizer, image/video media processor (with SSRF-protected remote fetching), continuous-batching scheduler (`BatchScheduler`), multithreaded HTTP server (`/v1/systemone`, `/v1/models`, `/health`, `/metrics`), built-in `verify` / `bench` / `tune-gemm` suites, and CLI.
-
 ## Quick start
 
 ### Prerequisites
